@@ -139,19 +139,20 @@ def zone_script(z):
     ])
 
 
-def rack_script(r, z, core_n):
-    # CRS326-24S+2Q+: qsfpplus1-1(26) + qsfpplus2-1(27) в 2x40G LACP (802.3ad) -> CORE
+def rack_script(r, z):
+    # CRS326-24S+2Q+: qsfpplus1-1(26)->CORE1, qsfpplus2-1(27)->CORE2 (RSTP dual-homing)
     vid = 100 + z
+    up = 'qsfpplus1-1,qsfpplus2-1'
     return ros([
         f'/system/identity/set name=R{r}-CRS326',
-        '/interface/bonding/add name=bond-up slaves=qsfpplus1-1,qsfpplus2-1 mode=802.3ad lacp-rate=1sec transmit-hash-policy=layer-2-and-3',
         '/interface/bridge/add name=br-rack vlan-filtering=no protocol-mode=rstp priority=0x8000',
-        f'/interface/bridge/port/add bridge=br-rack interface=bond-up comment=LACP-to-CORE{core_n}',
+        '/interface/bridge/port/add bridge=br-rack interface=qsfpplus1-1 comment=to-CORE1',
+        '/interface/bridge/port/add bridge=br-rack interface=qsfpplus2-1 comment=to-CORE2',
         f'/interface/bridge/port/add bridge=br-rack interface=sfp-sfpplus1 pvid={vid} comment=Users',
         '/interface/bridge/port/add bridge=br-rack interface=sfp-sfpplus2 pvid=20 comment=Servers',
-        '/interface/bridge/vlan/add bridge=br-rack vlan-ids=99 tagged=bond-up,br-rack',
-        f'/interface/bridge/vlan/add bridge=br-rack vlan-ids={vid} tagged=bond-up untagged=sfp-sfpplus1',
-        '/interface/bridge/vlan/add bridge=br-rack vlan-ids=20 tagged=bond-up untagged=sfp-sfpplus2',
+        f'/interface/bridge/vlan/add bridge=br-rack vlan-ids=99 tagged={up},br-rack',
+        f'/interface/bridge/vlan/add bridge=br-rack vlan-ids={vid} tagged={up} untagged=sfp-sfpplus1',
+        f'/interface/bridge/vlan/add bridge=br-rack vlan-ids=20 tagged={up} untagged=sfp-sfpplus2',
         '/interface/vlan/add name=mgmt99 vlan-id=99 interface=br-rack',
         f'/ip/address/add address=10.99.0.{20 + r}/24 interface=mgmt99',
         '/ip/route/add dst-address=0.0.0.0/0 gateway=10.99.0.1',
@@ -159,8 +160,8 @@ def rack_script(r, z, core_n):
     ])
 
 
-# 5 шкафов ЦОД: R1..R3 -> LACP в CORE1, R4..R5 -> LACP в CORE2
-RACK_CFG = {1: (1, 1), 2: (2, 1), 3: (3, 1), 4: (4, 2), 5: (5, 2)}
+# 5 шкафов ЦОД: каждый подключён к обоим CORE (CORE1 + CORE2)
+RACK_CFG = {1: 1, 2: 2, 3: 3, 4: 4, 5: 5}
 
 NODES = [
     ('NAT1', 'nat', None, 1, 40, 200, 'ISP1 (VLAN 2001)', None, 128),
@@ -175,9 +176,9 @@ for z in range(1, 9):
     NODES.append((f'Z{z}', 'router', 'CRS510-8XS-2XQ', 11, 800, 60 + (z - 1) * 115,
                   f'Здание/склад {z} (VLAN {100 + z}, MGMT 10.99.0.{10 + z})', zone_script(z), 128))
 
-for r, (z, cn) in RACK_CFG.items():
+for r, z in RACK_CFG.items():
     NODES.append((f'R{r}', 'router', 'CRS326-24S+2Q+', 27, 800, 980 + (r - 1) * 105,
-                  f'Шкаф ЦОД {r} -> CORE{cn} (2x40G LACP, VLAN {100 + z})', rack_script(r, z, cn), 128))
+                  f'Шкаф ЦОД {r} -> CORE1 + CORE2 (2x40G, VLAN {100 + z})', rack_script(r, z), 256))
 
 LINKS = [
     ('NAT1', 1, 'SW-WAN', 1),
@@ -192,17 +193,10 @@ for z in range(1, 9):
     LINKS.append(('CORE1', 1 + z, f'Z{z}', 2))  # qsfp28-1..8 -> qsfp28-1-1
     LINKS.append(('CORE2', 1 + z, f'Z{z}', 3))  # qsfp28-1..8 -> qsfp28-2-1
 
-# R1..R3 -> CORE1 qsfp28-(9,10), (11,12), (13,14); R4..R5 -> CORE2 qsfp28-(9,10), (11,12)
-RACK_LINKS = {
-    1: ('CORE1', 10, 11),
-    2: ('CORE1', 12, 13),
-    3: ('CORE1', 14, 15),
-    4: ('CORE2', 10, 11),
-    5: ('CORE2', 12, 13),
-}
-for r, (core_name, p1, p2) in RACK_LINKS.items():
-    LINKS.append((core_name, p1, f'R{r}', 26))
-    LINKS.append((core_name, p2, f'R{r}', 27))
+# R1..R5: qsfpplus1-1(26)->CORE1 qsfp28-9..13 (ports 10..14), qsfpplus2-1(27)->CORE2 qsfp28-9..13 (ports 10..14)
+for r in range(1, 6):
+    LINKS.append(('CORE1', 9 + r, f'R{r}', 26))
+    LINKS.append(('CORE2', 9 + r, f'R{r}', 27))
 
 
 def main():
