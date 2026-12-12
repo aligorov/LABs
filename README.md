@@ -48,6 +48,26 @@ python3 -B /opt/mikrotik-lab-web/lab.py --configure --gateway-port 8089
 
 Перезапустите сервис после изменения. Gateway хранит свои профили и политики в `gateway.db`.
 
+## LXC-шаблон для Proxmox VE
+
+Выполните на узле Proxmox от `root`. Укажите свободный VMID и мост тестовой сети.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/aligorov/LABs/main/create-pve-template.sh |
+  bash -s -- --vmid 9000 --rootfs-storage local-lvm \
+    --net0 'name=eth0,bridge=vmbr0,ip=dhcp'
+```
+
+Скрипт загружает Debian 12 amd64 через `pveam`, устанавливает MikroTik Lab из GitHub, подключает KVM и TUN, проверяет панель, Gateway, QEMU и запуск тестового ПК. В SQLite шаблона сохраняются настройки панели. Каждый клон при первом запуске получает пустую топологию и собственные токены. Для хостов без KVM передайте `--tcg`. Параметр `--ref` задаёт ветку, тег или SHA коммита приложения.
+
+```bash
+pct clone 9000 9010 --full 1 --storage local-lvm --hostname mikrotik-lab
+pct start 9010
+pct exec 9010 -- ip -4 -br address show dev eth0
+```
+
+Панель клона доступна по `http://<IP-клона>:8088`. При статическом IPv4 назначьте клону собственный адрес через `pct set 9010 --net0 ...` до его запуска.
+
 ## Требования к ВМ
 - Debian 12/13 или Ubuntu 22.04/24.04 (`x86_64`), желательно с включённой аппаратной виртуализацией (`/dev/kvm` / `host` CPU в Proxmox).
 - Для запуска полного 21-узлового стенда рекомендуется от `4 vCPU` и `8 GiB RAM` (в работе занимает ~`3.5 GiB RAM`).
