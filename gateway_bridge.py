@@ -1,34 +1,33 @@
 """Embedded manager and MCP/Dashboard bridge for Rust mikrotik-mcp-gateway."""
 
 import json
+from contextlib import closing
+from datetime import datetime, timezone
+import hashlib
 import os
 from pathlib import Path
 import secrets
 import shutil
-import socket
+import sqlite3
 import subprocess
 import threading
 import time
 import urllib.error
 import urllib.request
 
+from lab_store import LabStore
+
 
 class GatewayBridge:
-    def __init__(self, asset_dir, state_dir):
-        self.asset_dir = Path(asset_dir)
-        self.state_dir = Path(state_dir)
-        self.port = int(os.environ.get('LAB_GATEWAY_PORT', '8089'))
-        token_file = self.state_dir / '.gateway.token'
-        saved = token_file.read_text(encoding='utf-8').strip() if token_file.is_file() else ''
-        if saved:
-            self.token = saved
-        else:
-            # Remove orphaned DB without matching token file so gateway SQLite SSoT matches token
-            (self.state_dir / 'gateway.db').unlink(missing_ok=True)
-            self.token = secrets.token_hex(24)
-            self.state_dir.mkdir(parents=True, exist_ok=True)
-            token_file.write_text(self.token + '\n', encoding='utf-8')
-            os.chmod(token_file, 0o600)
+    def __init__(self, asset_dir, state_dir, store=None):
+        self.asset_dir = Path(asset_dir).resolve()
+        self.state_dir = Path(state_dir).resolve()
+        self.store = store if store is not None else LabStore(self.state_dir)
+        self.db_path = self.state_dir / 'gateway.db'
+        self.port = self.store.get('web', {}).get('gateway_port')
+        if self.port is None:
+            self.port = self.store.seed('gateway_port', self._initial_port)
+        self.token = self.store.seed('gateway_token', self._initial_token)
         self.binary = self._find_binary()
         self.process = None
         self.lock = threading.RLock()
@@ -36,6 +35,47 @@ class GatewayBridge:
         self.tools_cache = None
         self.last_routers = {}
         self.ready = False
+
+    def _initial_port(self):
+        if self.db_path.is_file():
+            with closing(sqlite3.connect(self.db_path)) as db:
+                table = db.execute("SELECT name FROM sqlite_master WHERE name='gateway_settings'").fetchone()
+                if table:
+                    row = db.execute("SELECT value_json FROM gateway_settings WHERE key='runtime_settings'").fetchone()
+                    if row:
+                        port = json.loads(row[0]).get('httpPort')
+                        if type(port) is int and 1 <= port <= 65535:
+                            return port
+        return 8089
+
+    def _initial_token(self):
+        try:
+            token = (self.state_dir / '.gateway.token').read_text(encoding='utf-8').strip()
+        except FileNotFoundError:
+            token = ''
+        return token or secrets.token_hex(24)
+
+    def _ensure_policy(self):
+        now = datetime.now(timezone.utc).isoformat()
+        with closing(sqlite3.connect(self.db_path, timeout=10)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            digest = hashlib.sha256(self.token.encode('utf-8')).hexdigest()
+            policy = db.execute('SELECT id, role, enabled FROM access_policies WHERE token_hash=?',
+                                (digest,)).fetchone()
+            if policy and policy[0] != 'lab-bridge' and policy[1:] != ('admin', 1):
+                self.token = secrets.token_hex(24)
+                self.store.set('gateway_token', self.token)
+                digest = hashlib.sha256(self.token.encode('utf-8')).hexdigest()
+                policy = None
+            if not policy or policy[0] == 'lab-bridge':
+                db.execute("""
+                    INSERT INTO access_policies
+                        (id, label, token_hash, role, deny_power_actions, enabled, created_at, updated_at)
+                    VALUES ('lab-bridge', 'MikroTik Lab', ?, 'admin', 0, 1, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET token_hash=excluded.token_hash, role='admin',
+                        enabled=1, updated_at=excluded.updated_at
+                """, (digest, now, now))
+            db.execute("INSERT OR IGNORE INTO schema_meta VALUES ('setup_completed', ?)", (now,))
 
     def _find_binary(self):
         candidates = [
@@ -54,51 +94,48 @@ class GatewayBridge:
             return False
         with self.lock:
             if self.process and self.process.poll() is None:
-                return True
-            db_path = self.state_dir / 'gateway.db'
+                return self.ready
+            self.ready = False
+            self.session_id = None
+            self.tools_cache = None
             snap_dir = self.state_dir / 'gateway-snapshots'
             snap_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             log_path = self.state_dir / 'gateway.log'
-            env = {
-                'PATH': os.environ.get('PATH', '/usr/local/bin:/usr/bin:/bin'),
-                'HOME': str(self.state_dir),
-                'MCP_HOST': '127.0.0.1',
-                'MCP_PORT': str(self.port),
-                'MCP_TRANSPORT': 'http',
-                'MCP_BEARER_TOKEN': self.token,
-                'MCP_ALLOWED_HOSTS': '*',
-                'MCP_ALLOW_INSECURE_NO_AUTH': 'false',
-                'MCP_DASHBOARD_ENABLED': 'true',
-                'MCP_DASHBOARD_ALLOWED_IPS': '127.0.0.1/32,::1/128',
-                'MCP_DB_PATH': str(db_path),
-                'MCP_SNAPSHOT_DIR': str(snap_dir),
-                'MCP_HEALTH_STATE_FILE': str(self.state_dir / '.gateway.health'),
-            }
-            log_file = log_path.open('ab')
-            self.process = subprocess.Popen(
-                [str(self.binary)],
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=log_file,
-                stderr=log_file,
-                start_new_session=True,
-            )
-            log_file.close()
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            try:
-                with socket.create_connection(('127.0.0.1', self.port), timeout=0.5):
-                    self.ready = True
-                    return True
-            except OSError:
+            argv = [str(self.binary), '--http', '--host', '127.0.0.1', '--port', str(self.port),
+                    '--db-path', str(self.db_path), '--snapshot-dir', str(snap_dir),
+                    '--dashboard-allowed-ips', '127.0.0.1/32,::1/128']
+            with log_path.open('ab') as log_file:
+                try:
+                    subprocess.run([*argv, '--container-import'], cwd=self.state_dir, env={},
+                                   stdin=subprocess.DEVNULL, stdout=log_file, stderr=log_file,
+                                   check=True, timeout=10)
+                    self._ensure_policy()
+                    self.process = subprocess.Popen(argv, cwd=self.state_dir, env={},
+                                                    stdin=subprocess.DEVNULL, stdout=log_file,
+                                                    stderr=log_file, start_new_session=True)
+                except (OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+                    log_file.write(f'Gateway: {exc}\n'.encode())
+                    return False
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
                 if self.process.poll() is not None:
                     break
+                try:
+                    health, _ = self._http_json('/healthz', timeout=0.5)
+                    if isinstance(health, dict) and self.process.poll() is None:
+                        self.ready = True
+                        return True
+                except (OSError, ValueError):
+                    pass
                 time.sleep(0.2)
-        return False
+            self.stop()
+            return False
 
     def stop(self):
         with self.lock:
             self.ready = False
+            self.session_id = None
+            self.tools_cache = None
             proc = self.process
             self.process = None
             if proc and proc.poll() is None:

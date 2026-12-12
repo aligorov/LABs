@@ -1,7 +1,6 @@
 """RouterOS CHR firmware catalog, resumable downloader, and local image store."""
 
 from datetime import datetime, timezone
-import hashlib
 import json
 from pathlib import Path
 import re
@@ -12,6 +11,7 @@ import urllib.error
 import urllib.request
 from zipfile import BadZipFile, ZipFile
 
+from lab_store import LabStore, legacy_json, sha256_file
 
 VERSION_RE = re.compile(r'^[0-9]+\.[0-9]+(?:\.[0-9]+|(?:rc|beta|alpha)[0-9]+)?$')
 IMAGE_ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,80}$')
@@ -42,8 +42,7 @@ class ImageError(ValueError):
 
 
 def file_sha256(path):
-    with path.open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+    return sha256_file(path)
 
 
 def verify_disk_image(path):
@@ -64,13 +63,14 @@ def safe_image_id(stem):
 
 
 class ImageManager:
-    def __init__(self, state, requested_image=None):
+    def __init__(self, state, requested_image=None, store=None):
         self.state = state
         self.directory = state / 'images'
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.packages_dir = self.directory / 'packages'
         self.packages_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.settings_path = self.directory / '.settings.json'
+        self.store = store if store is not None else LabStore(state)
+        self.store.seed('image_settings', lambda: self._legacy_dict(self.directory / '.settings.json'))
         self.lock = threading.RLock()
         self.downloads = {}
         self.feeds_cache = None
@@ -79,30 +79,27 @@ class ImageManager:
         self.requested_image = requested_image
         self._bootstrap_existing()
 
-    def _read_settings(self):
+    @staticmethod
+    def _legacy_dict(path):
         try:
-            data = json.loads(self.settings_path.read_text(encoding='utf-8'))
+            data = legacy_json(path, {})
             if isinstance(data, dict):
                 return data
         except (FileNotFoundError, ValueError, OSError):
             pass
         return {}
 
-    def _write_settings(self, data):
-        tmp = self.directory / '.settings.json.tmp'
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-        tmp.replace(self.settings_path)
+    def _read_settings(self):
+        return self.store.get('image_settings')
 
-    def _metadata_path(self, image_id):
-        return self.directory / f'{image_id}.json'
+    def _write_settings(self, data):
+        self.store.set('image_settings', data)
 
     def _image_path(self, image_id):
         return self.directory / f'{image_id}.img'
 
     def _write_metadata(self, image_id, meta):
-        tmp = self.directory / f'.{image_id}.json.tmp'
-        tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-        tmp.replace(self._metadata_path(image_id))
+        self.store.set(f'image:{image_id}', meta)
 
     def _bootstrap_existing(self):
         with self.lock:
@@ -140,19 +137,17 @@ class ImageManager:
 
             for img in sorted(self.directory.glob('*.img')):
                 image_id = img.stem
-                meta_path = self._metadata_path(image_id)
-                if not meta_path.is_file():
-                    version_match = re.match(r'^chr-(.+)$', image_id)
-                    self._write_metadata(image_id, {
-                        'id': image_id,
-                        'filename': img.name,
-                        'version': version_match.group(1) if version_match else image_id,
-                        'channel': 'custom',
-                        'source': 'local',
-                        'sha256': file_sha256(img),
-                        'size': img.stat().st_size,
-                        'created': datetime.now(timezone.utc).isoformat(),
-                    })
+                key = f'image:{image_id}'
+                if self.store.get(key) is not None:
+                    continue
+                meta = self._legacy_dict(self.directory / f'{image_id}.json')
+                if not meta:
+                    meta = {
+                        'id': image_id, 'filename': img.name, 'version': image_id.removeprefix('chr-'),
+                        'channel': 'custom', 'source': 'local', 'sha256': file_sha256(img),
+                        'size': img.stat().st_size, 'created': datetime.now(timezone.utc).isoformat(),
+                    }
+                self._write_metadata(image_id, meta)
             # Clean incomplete temp files from previous crash
             for stale in self.directory.glob('*.part'):
                 stale.unlink(missing_ok=True)
@@ -173,13 +168,7 @@ class ImageManager:
                 image_id = img.stem
                 if not IMAGE_ID_RE.fullmatch(image_id):
                     continue
-                meta = {}
-                meta_path = self._metadata_path(image_id)
-                if meta_path.is_file():
-                    try:
-                        meta = json.loads(meta_path.read_text(encoding='utf-8'))
-                    except (ValueError, OSError):
-                        meta = {}
+                meta = self.store.get(f'image:{image_id}', {})
                 stat = img.stat()
                 result.append({
                     'id': image_id,
@@ -231,7 +220,7 @@ class ImageManager:
             if not path.is_file():
                 raise ImageError('Образ не найден', 404)
             path.unlink()
-            self._metadata_path(image_id).unlink(missing_ok=True)
+            self.store.delete(f'image:{image_id}')
             settings = self._read_settings()
             if settings.get('default') == image_id:
                 remaining = self.list_images()

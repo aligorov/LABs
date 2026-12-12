@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="${LABS_REPO:-aligorov/LABs}"
-BRANCH="${LABS_BRANCH:-main}"
-INSTALL_DIR="${LABS_INSTALL_DIR:-/opt/mikrotik-lab-web}"
-SERVICE_USER="${LABS_USER:-lab}"
-TOPOLOGY_PRESET="empty"
+REPO="aligorov/LABs"
+BRANCH="main"
+INSTALL_DIR="/opt/mikrotik-lab-web"
+SERVICE_USER="lab"
+TOPOLOGY_PRESET=""
 BIND_ADDR=""
-PORT="${LABS_PORT:-8088}"
+PORT=""
 
 usage() {
   cat <<'EOF'
@@ -23,6 +23,8 @@ Options:
   --port <PORT>                  Web UI port (default: 8088)
   --repo <owner/name>            GitHub repository when piped via curl (default: aligorov/LABs)
   --branch <branch>              GitHub branch (default: main)
+  --install-dir <path>           Installation directory (default: /opt/mikrotik-lab-web)
+  --user <name>                  Service user (default: lab)
   -h, --help                     Show this help
 EOF
 }
@@ -49,6 +51,14 @@ while [[ $# -gt 0 ]]; do
       BRANCH="${2:-}"
       shift 2
       ;;
+    --install-dir)
+      INSTALL_DIR="${2:-}"
+      shift 2
+      ;;
+    --user)
+      SERVICE_USER="${2:-}"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -61,8 +71,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ "$TOPOLOGY_PRESET" != "empty" && "$TOPOLOGY_PRESET" != "enterprise" ]]; then
+if [[ -n "$TOPOLOGY_PRESET" && "$TOPOLOGY_PRESET" != "empty" && "$TOPOLOGY_PRESET" != "enterprise" ]]; then
   echo "Invalid --topology '$TOPOLOGY_PRESET' (expected 'empty' or 'enterprise')." >&2
+  exit 1
+fi
+if [[ ! "$INSTALL_DIR" =~ ^(/[a-zA-Z0-9_.-]+)+$ || "$INSTALL_DIR" =~ (^|/)\.\.?(/|$) || ! "$SERVICE_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+  echo "Invalid installation directory or service user." >&2
   exit 1
 fi
 
@@ -80,11 +94,48 @@ log() {
   printf '\033[1;36m[LABs]\033[0m %s\n' "$*"
 }
 
-TMP_DIR=""
+TMP_DIR="$(mktemp -d)"
+STAGING=""
+DEPLOYING=false
+HAD_SERVICE=false
+SETTINGS_WRITTEN=false
+UNIT="mikrotik-lab-web.service"
+UNIT_PATH="/etc/systemd/system/$UNIT"
 cleanup() {
-  if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
-    rm -rf "$TMP_DIR"
+  local status=$?
+  local rollback_failed=false
+  if (( status != 0 )) && [[ "$DEPLOYING" == true ]]; then
+    set +e
+    log "Restoring the previous installation after a failed upgrade..."
+    systemctl stop "$UNIT" || true
+    if [[ "$SETTINGS_WRITTEN" == true ]]; then
+      runuser -u "$SERVICE_USER" -- python3 -B "$INSTALL_DIR/lab.py" --state "$DATA_DIR" --configure \
+        --bind "$OLD_BIND" --port "$OLD_PORT" --topology "$OLD_PRESET" >/dev/null || rollback_failed=true
+    fi
+    if [[ -e "$STAGING/previous" ]]; then
+      if ! rm -rf -- "$INSTALL_DIR" || ! mv -- "$STAGING/previous" "$INSTALL_DIR"; then
+        rollback_failed=true
+      fi
+    elif [[ ! -e "$STAGING/release" ]]; then
+      rm -rf -- "$INSTALL_DIR"
+    fi
+    if [[ -f "$TMP_DIR/previous.service" ]]; then
+      install -m 644 "$TMP_DIR/previous.service" "$UNIT_PATH" || rollback_failed=true
+    else
+      rm -f -- "$UNIT_PATH"
+    fi
+    systemctl daemon-reload || rollback_failed=true
+    if [[ "$HAD_SERVICE" == true ]]; then
+      systemctl start "$UNIT" || rollback_failed=true
+    fi
   fi
+  if [[ "$rollback_failed" == true ]]; then
+    echo "Automatic rollback was incomplete. Recovery files remain in $STAGING and $TMP_DIR." >&2
+  else
+    [[ -z "$STAGING" ]] || rm -rf -- "$STAGING"
+    rm -rf -- "$TMP_DIR"
+  fi
+  exit "$status"
 }
 trap cleanup EXIT
 
@@ -97,7 +148,6 @@ if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/lab.py" && -d "$SCRIPT_DIR/ui" ]]; the
   SRC_DIR="$SCRIPT_DIR"
   log "Using local repository files from $SRC_DIR"
 else
-  TMP_DIR="$(mktemp -d)"
   TARBALL="$TMP_DIR/labs.tar.gz"
   URL="https://github.com/${REPO}/archive/refs/heads/${BRANCH}.tar.gz"
   log "Downloading $REPO ($BRANCH) from $URL..."
@@ -115,16 +165,18 @@ else
 fi
 
 log "Installing OS dependencies (QEMU, Python 3, SSH, tools)..."
-export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
 apt-get install -y --no-install-recommends \
   qemu-system-x86 \
   qemu-utils \
   python3 \
   openssh-client \
+  sshpass \
   curl \
   unzip \
   iproute2 \
+  iputils-ping \
+  traceroute \
   ca-certificates
 
 if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
@@ -142,51 +194,76 @@ fi
 SERVICE_HOME="$(getent passwd "$SERVICE_USER" | cut -d: -f6)"
 DATA_DIR="$SERVICE_HOME/.local/share/mikrotik-lab-web"
 
-if systemctl is-active --quiet mikrotik-lab-web.service 2>/dev/null; then
-  log "Stopping existing mikrotik-lab-web.service for clean upgrade..."
-  systemctl stop mikrotik-lab-web.service
+if [[ -e "$INSTALL_DIR" && ! -f "$INSTALL_DIR/lab.py" ]]; then
+  echo "The installation directory already exists and does not contain MikroTik Lab." >&2
+  exit 1
 fi
 
-log "Deploying MikroTik Lab to $INSTALL_DIR..."
-mkdir -p "$INSTALL_DIR"
-cp -a "$SRC_DIR/." "$INSTALL_DIR/"
-rm -rf "$INSTALL_DIR/.git" "$INSTALL_DIR/__pycache__"
-find "$INSTALL_DIR" -name '._*' -delete
-chown -R root:root "$INSTALL_DIR"
-chmod 755 "$INSTALL_DIR" "$INSTALL_DIR/start-web.sh" "$INSTALL_DIR/ssh-askpass.sh"
+log "Preparing the installation before stopping the service..."
+mkdir -p "$(dirname "$INSTALL_DIR")"
+STAGING="$(mktemp -d "$(dirname "$INSTALL_DIR")/.mikrotik-lab.XXXXXX")"
+RELEASE="$STAGING/release"
+mkdir "$RELEASE"
+cp -a "$SRC_DIR/"*.py "$SRC_DIR/start-web.sh" "$SRC_DIR/topology.json" "$SRC_DIR/"{ui,examples,configs} "$RELEASE/"
+find "$RELEASE" -name '._*' -delete
+python3 -B -c 'import sys; from pathlib import Path; [compile(p.read_bytes(), str(p), "exec") for p in Path(sys.argv[1]).glob("*.py")]' "$RELEASE"
 
-mkdir -p "$INSTALL_DIR/bin"
-GW_BIN="$INSTALL_DIR/bin/mikrotik-mcp-gateway"
+mkdir -p "$RELEASE/bin"
+GW_BIN="$RELEASE/bin/mikrotik-mcp-gateway"
 if [[ -f "$SRC_DIR/bin/mikrotik-mcp-gateway-linux-amd64" ]]; then
-  cp "$SRC_DIR/bin/mikrotik-mcp-gateway-linux-amd64" "$GW_BIN"
-  chmod 755 "$GW_BIN"
+  install -m 755 "$SRC_DIR/bin/mikrotik-mcp-gateway-linux-amd64" "$GW_BIN"
 elif [[ "$(uname -m)" == "x86_64" ]]; then
-  GW_URL="https://github.com/${REPO}/releases/latest/download/mikrotik-mcp-gateway-linux-amd64"
-  log "Downloading mikrotik-mcp-gateway from $GW_URL (56 MikroTik tools + Dashboard)..."
-  if curl -fsSL "$GW_URL" -o "${GW_BIN}.tmp"; then
-    mv "${GW_BIN}.tmp" "$GW_BIN"
-    chmod 755 "$GW_BIN"
+  GW_ASSET="mikrotik-mcp-gateway-linux-amd64"
+  RELEASE_API="https://api.github.com/repos/$REPO/releases/latest"
+  if curl -fsSL --max-time 20 "$RELEASE_API" -o "$TMP_DIR/release.json" &&
+    GW_DIGEST="$(python3 -c 'import json, sys; print(next((a.get("digest") for a in json.load(open(sys.argv[1]))["assets"] if a["name"] == sys.argv[2]), ""))' "$TMP_DIR/release.json" "$GW_ASSET")" &&
+    [[ "$GW_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] &&
+    curl -fsSL --max-time 60 "https://github.com/$REPO/releases/latest/download/$GW_ASSET" -o "$TMP_DIR/gateway" &&
+    printf '%s  %s\n' "${GW_DIGEST#sha256:}" "$TMP_DIR/gateway" | sha256sum --check --status; then
+    install -m 755 "$TMP_DIR/gateway" "$GW_BIN"
+  elif [[ -x "$INSTALL_DIR/bin/mikrotik-mcp-gateway" ]]; then
+    install -m 755 "$INSTALL_DIR/bin/mikrotik-mcp-gateway" "$GW_BIN"
+    log "Using the previously installed Gateway."
   else
-    rm -f "${GW_BIN}.tmp"
-    log "Note: mikrotik-mcp-gateway binary download skipped (fallback built-in MCP remains active)."
+    log "Gateway release could not be verified. The integrated Python MCP remains available."
   fi
 fi
 
+chown -R root:root "$RELEASE"
+chmod 755 "$RELEASE" "$RELEASE/start-web.sh"
 install -d -m 700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$DATA_DIR"
-if [[ "$TOPOLOGY_PRESET" == "enterprise" && ! -f "$DATA_DIR/topology.json" && -f "$INSTALL_DIR/examples/enterprise-21-topology.json" ]]; then
-  log "Seeding 21-node Enterprise topology into $DATA_DIR/topology.json..."
-  install -m 600 -o "$SERVICE_USER" -g "$SERVICE_USER" \
-    "$INSTALL_DIR/examples/enterprise-21-topology.json" "$DATA_DIR/topology.json"
+DEFAULT_BIND="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1; i<NF; i++) if ($i=="src") {print $(i+1); exit}}' || true)"
+if [[ -z "$DEFAULT_BIND" ]]; then
+  DEFAULT_BIND="127.0.0.1"
 fi
+if [[ -e "$UNIT_PATH" ]]; then
+  cp "$UNIT_PATH" "$TMP_DIR/previous.service"
+fi
+if systemctl is-active --quiet "$UNIT"; then
+  HAD_SERVICE=true
+fi
+DEPLOYING=true
+if [[ "$HAD_SERVICE" == true ]]; then
+  log "Stopping existing $UNIT..."
+  systemctl stop "$UNIT"
+fi
+if [[ -e "$INSTALL_DIR" ]]; then
+  mv -- "$INSTALL_DIR" "$STAGING/previous"
+fi
+mv -- "$RELEASE" "$INSTALL_DIR"
 
-cat > /etc/default/mikrotik-lab-web <<EOF
-# Optional overrides for MikroTik Lab Web
-LAB_WEB_BIND=${BIND_ADDR}
-LAB_WEB_PORT=${PORT}
-EOF
-chmod 644 /etc/default/mikrotik-lab-web
+CONFIGURE=(runuser -u "$SERVICE_USER" -- python3 -B "$INSTALL_DIR/lab.py" --state "$DATA_DIR"
+           --configure --default-bind "$DEFAULT_BIND" --legacy-web-settings /etc/default/mikrotik-lab-web)
+OLD_SETTINGS="$("${CONFIGURE[@]}")"
+read -r OLD_BIND OLD_PORT OLD_PRESET <<< "$OLD_SETTINGS"
+if [[ -n "$BIND_ADDR" ]]; then CONFIGURE+=(--bind "$BIND_ADDR"); fi
+if [[ -n "$PORT" ]]; then CONFIGURE+=(--port "$PORT"); fi
+if [[ -n "$TOPOLOGY_PRESET" ]]; then CONFIGURE+=(--topology "$TOPOLOGY_PRESET"); fi
+NEW_SETTINGS="$("${CONFIGURE[@]}")"
+SETTINGS_WRITTEN=true
+read -r BIND_ADDR PORT _ <<< "$NEW_SETTINGS"
 
-cat > /etc/systemd/system/mikrotik-lab-web.service <<EOF
+cat > "$TMP_DIR/new.service" <<EOF
 [Unit]
 Description=MikroTik CHR web lab
 Wants=network-online.target
@@ -198,43 +275,42 @@ Type=simple
 User=${SERVICE_USER}
 Group=${SERVICE_USER}
 WorkingDirectory=${INSTALL_DIR}
-Environment=HOME=${SERVICE_HOME}
-Environment=PYTHONDONTWRITEBYTECODE=1
-EnvironmentFile=-/etc/default/mikrotik-lab-web
-ExecStart=/bin/sh -c 'exec ${INSTALL_DIR}/start-web.sh --port "\${LAB_WEB_PORT:-8088}"'
+ExecStart=${INSTALL_DIR}/start-web.sh --state "${DATA_DIR}"
 Restart=on-failure
 RestartSec=3s
 KillMode=mixed
 TimeoutStopSec=150s
+LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
-mkdir -p /etc/systemd/system/mikrotik-lab-web.service.d
-cat > /etc/systemd/system/mikrotik-lab-web.service.d/limits.conf <<'EOF'
-[Service]
-LimitNOFILE=65536
-EOF
-
-log "Enabling and starting mikrotik-lab-web.service..."
+install -m 644 "$TMP_DIR/new.service" "$UNIT_PATH"
+log "Starting $UNIT..."
 systemctl daemon-reload
-systemctl enable mikrotik-lab-web.service
-systemctl restart mikrotik-lab-web.service
+systemctl start "$UNIT"
 
 DETECTED_IP="$BIND_ADDR"
-if [[ -z "$DETECTED_IP" || "$DETECTED_IP" == "0.0.0.0" ]]; then
-  DETECTED_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1; i<NF; i++) if ($i=="src") {print $(i+1); exit}}')"
-  [[ -z "$DETECTED_IP" ]] && DETECTED_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
-  [[ -z "$DETECTED_IP" ]] && DETECTED_IP="127.0.0.1"
+CHECK_IP="$BIND_ADDR"
+if [[ "$BIND_ADDR" == "0.0.0.0" ]]; then
+  DETECTED_IP="$DEFAULT_BIND"
+  CHECK_IP="127.0.0.1"
 fi
 
+READY=false
 for _ in $(seq 1 15); do
-  if curl -fsS "http://${DETECTED_IP}:${PORT}/api/models" >/dev/null 2>&1 || curl -fsS "http://127.0.0.1:${PORT}/api/models" >/dev/null 2>&1; then
+  if systemctl is-active --quiet "$UNIT" && curl -fsS --noproxy '*' --max-time 1 "http://$CHECK_IP:$PORT/api/models" >/dev/null 2>&1; then
+    READY=true
     break
   fi
   sleep 1
 done
+if [[ "$READY" != true ]]; then
+  echo "MikroTik Lab did not pass the HTTP readiness check." >&2
+  exit 1
+fi
+systemctl enable "$UNIT"
 
 cat <<EOF
 

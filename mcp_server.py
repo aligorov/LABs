@@ -2,10 +2,10 @@
 
 import base64
 import json
-from pathlib import Path
 import queue
 import secrets
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -14,9 +14,18 @@ import urllib.request
 
 
 from capsman import apply_wifi_action, get_wifi_state
+from lab_store import LabStore, legacy_json
 
 PROTOCOL_VERSION = '2025-03-26'
-ASKPASS = Path(__file__).resolve().parent / 'ssh-askpass.sh'
+
+
+def run_password_ssh(command, password, timeout):
+    with tempfile.TemporaryFile() as secret:
+        secret.write(password.encode('utf-8') + b'\n')
+        secret.seek(0)
+        fd = secret.fileno()
+        return subprocess.run(['/usr/bin/sshpass', '-d', str(fd), *command], pass_fds=(fd,),
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
 
 TOOLS = [
     {
@@ -170,40 +179,27 @@ class McpError(Exception):
 class McpServer:
     def __init__(self, lab):
         self.lab = lab
-        self.config_path = lab.state / 'mcp_config.json'
+        self.store = lab.store if hasattr(lab, 'store') else LabStore(lab.state)
         self.lock = threading.Lock()
         self.sessions = {}
-        self._ensure_config()
+        self.store.seed('mcp', self._initial_config)
 
-    def _ensure_config(self):
-        with self.lock:
-            if not self.config_path.is_file():
-                cfg = {'enabled': True, 'require_auth': True, 'token': secrets.token_urlsafe(24)}
-                self._write_config(cfg)
-                return cfg
-            try:
-                cfg = json.loads(self.config_path.read_text(encoding='utf-8'))
-                if not isinstance(cfg, dict) or not isinstance(cfg.get('token'), str) or len(cfg['token']) < 16:
-                    raise ValueError()
-                cfg.setdefault('enabled', True)
-                cfg.setdefault('require_auth', True)
-                return cfg
-            except (ValueError, OSError):
-                cfg = {'enabled': True, 'require_auth': True, 'token': secrets.token_urlsafe(24)}
-                self._write_config(cfg)
-                return cfg
-
-    def _write_config(self, cfg):
-        tmp = self.config_path.with_suffix('.json.tmp')
-        tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-        tmp.replace(self.config_path)
+    def _initial_config(self):
+        try:
+            cfg = legacy_json(self.lab.state / 'mcp_config.json', {})
+        except ValueError:
+            cfg = {}
+        if isinstance(cfg, dict) and isinstance(cfg.get('token'), str) and len(cfg['token']) >= 16:
+            return {'enabled': cfg.get('enabled', True), 'require_auth': cfg.get('require_auth', True),
+                    'token': cfg['token']}
+        return {'enabled': True, 'require_auth': True, 'token': secrets.token_urlsafe(24)}
 
     def get_config(self):
-        return self._ensure_config()
+        return self.store.get('mcp')
 
     def update_config(self, enabled=None, require_auth=None):
         with self.lock:
-            cfg = self._ensure_config()
+            cfg = self.get_config()
             if enabled is not None:
                 if type(enabled) is not bool:
                     raise ValueError('enabled must be boolean')
@@ -212,14 +208,14 @@ class McpServer:
                 if type(require_auth) is not bool:
                     raise ValueError('require_auth must be boolean')
                 cfg['require_auth'] = require_auth
-            self._write_config(cfg)
+            self.store.set('mcp', cfg)
             return cfg
 
     def regenerate_token(self):
         with self.lock:
-            cfg = self._ensure_config()
+            cfg = self.get_config()
             cfg['token'] = secrets.token_urlsafe(24)
-            self._write_config(cfg)
+            self.store.set('mcp', cfg)
             return cfg
 
     def is_authorized(self, headers, query):
@@ -492,14 +488,6 @@ class McpServer:
 
     def _ssh_exec(self, slot, username, password, command, timeout=25):
         port = self._internal_ssh_port(slot)
-        env = {
-            'PATH': '/usr/bin:/bin',
-            'LANG': 'C.UTF-8',
-            'SSH_ASKPASS': str(ASKPASS),
-            'SSH_ASKPASS_REQUIRE': 'force',
-            'DISPLAY': 'none',
-            'LAB_SSH_PW': password,
-        }
         cmd = [
             '/usr/bin/ssh',
             '-o', 'StrictHostKeyChecking=no',
@@ -512,10 +500,10 @@ class McpServer:
             f'{username}@127.0.0.1',
             command,
         ]
-        res = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, text=True, timeout=timeout)
-        if res.returncode != 0 and not res.stdout.strip():
-            raise RuntimeError(f'SSH exited with status {res.returncode}')
+        res = run_password_ssh(cmd, password, timeout)
+        if res.returncode:
+            reason = (res.stderr or res.stdout).strip()
+            raise RuntimeError(f'SSH завершился с кодом {res.returncode}' + (f': {reason}' if reason else ''))
         return res.stdout.replace('\r\n', '\n')
 
     def _call_tool(self, name, args):

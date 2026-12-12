@@ -97,7 +97,8 @@ MIKROTIK_MODELS = {
         '54 порта: 48×1G Ethernet + 4×10G SFP+ + 2×40G QSFP+. Задействует два PCI-моста QEMU (br1 + br2).',
         {'realPorts': '48×1G + 4×SFP+ + 2×QSFP+', 'switchChip': '98DX3257 (CHR: CPU)', 'l3hw': False, 'mlag': False},
         category='Коммутаторы (CRS4xx / CRS3xx)',
-        default_ram=256,
+        default_ram=512,
+        default_cpus=2,
     ),
     'CRS328-24P-4S+RM': _model(
         'CRS328-24P-4S+RM',

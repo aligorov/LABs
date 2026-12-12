@@ -2546,8 +2546,13 @@ async function openSettings(id, mode) {
   }
   if (mode === 'resources') {
     const m = modelById(modelOf(node) || 'CHR');
-    $('#settings-ram-select').value = String(node.ram || m?.defaultRam || 256);
-    $('#settings-cpus-select').value = String(node.cpus || m?.defaultCpus || 1);
+    const ram = $('#settings-ram-select');
+    const cpus = $('#settings-cpus-select');
+    const large = node.ports.length > 27;
+    for (const option of ram.options) option.disabled = large && Number(option.value) < 512;
+    for (const option of cpus.options) option.disabled = large && Number(option.value) < 2;
+    ram.value = String(node.ram || m?.defaultRam || 256);
+    cpus.value = String(node.cpus || m?.defaultCpus || 1);
   }
   dialog.showModal();
   if (mode === 'name') name.select();
@@ -2582,6 +2587,9 @@ $('#settings-form').addEventListener('submit', async (event) => {
       settings = { script: $('#script-content').value };
   }
   try {
+    if (settings.script !== undefined && new TextEncoder().encode(settings.script).length > 65536) {
+      throw new Error('Скрипт должен занимать до 64 КиБ текста');
+    }
     await change(`/api/nodes/${dialog.dataset.id}/settings`, 'PATCH', settings, false);
     dialog.close();
   } catch (failure) {

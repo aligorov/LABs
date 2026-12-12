@@ -16,9 +16,9 @@ from routeros import IMAGE_RAW_HASH
 
 
 MAX_ARCHIVE = 9 * 1024**3
-MAX_GRAPH = 512 * 1024
-MAX_DISK = 256 * 1024**2
-DISK_CAPACITY = 128 * 1024**2
+MAX_GRAPH = 10 * 1024**2
+MAX_DISK = 576 * 1024**2
+MAX_DISK_CAPACITY = 512 * 1024**2
 RESTORE = '.restore-lab'
 
 
@@ -60,11 +60,16 @@ def describe(archive):
 
 def create_archive(destination, graph, runtime, name):
     details = manifest(name)
+    topology = json.dumps(graph, ensure_ascii=False).encode('utf-8')
+    if len(topology) > MAX_GRAPH:
+        raise ArchiveError('Слишком большой файл с данными архива')
+    manifest_data = json.dumps(details, ensure_ascii=False).encode('utf-8')
+    total = len(topology) + len(manifest_data)
     with tempfile.TemporaryDirectory(dir=runtime.parent, prefix='.archive-') as scratch:
         disk_copy = Path(scratch) / 'disk.qcow2'
         with ZipFile(destination, 'w', compression=ZIP_DEFLATED, compresslevel=3) as archive:
-            archive.writestr('manifest.json', json.dumps(details, ensure_ascii=False))
-            archive.writestr('topology.json', json.dumps(graph, ensure_ascii=False))
+            archive.writestr('manifest.json', manifest_data)
+            archive.writestr('topology.json', topology)
             for node in graph['nodes']:
                 if node.get('kind', 'router') != 'router':
                     continue
@@ -77,16 +82,25 @@ def create_archive(destination, graph, runtime, name):
                     raise ArchiveError(f'{node["name"]}: не найден диск или маркер готовности CHR')
                 subprocess.run(['qemu-img', 'convert', '-f', 'qcow2', '-O', 'qcow2', str(overlay), str(disk_copy)],
                                check=True, timeout=90, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-                archive.write(disk_copy, f'run/{slot}.qcow2')
-                disk_copy.unlink()
-                archive.write(ready, f'run/{slot}.ready')
+                if disk_copy.stat().st_size > MAX_DISK:
+                    raise ArchiveError(f'{node["name"]}: размер диска CHR превышает допустимый')
+                validate_disk_header(disk_copy)
                 hardware = runtime / f'{slot}.hardware.json'
+                files = [(disk_copy, 'qcow2'), (ready, 'ready')]
                 if hardware.is_file():
-                    archive.write(hardware, f'run/{slot}.hardware.json')
+                    files.append((hardware, 'hardware.json'))
+                for path, extension in files:
+                    total += path.stat().st_size
+                    if total > MAX_ARCHIVE:
+                        raise ArchiveError('Размер данных стенда превышает допустимый для архива')
+                    archive.write(path, f'run/{slot}.{extension}')
+                disk_copy.unlink()
+    if destination.tell() > MAX_ARCHIVE:
+        raise ArchiveError('Размер архива превышает допустимый')
     return details
 
 
-def validate_disk(path):
+def validate_disk_header(path):
     with path.open('rb') as source:
         header = source.read(104)
     if len(header) != 104:
@@ -94,8 +108,12 @@ def validate_disk(path):
     magic, version, backing, length, bits, capacity, encryption = struct.unpack_from('>4sIQIIQI', header)
     incompatible, = struct.unpack_from('>Q', header, 72)
     if (magic != b'QFI\xfb' or version != 3 or backing or length or not 9 <= bits <= 21
-            or capacity != DISK_CAPACITY or encryption or incompatible):
+            or not 0 < capacity <= MAX_DISK_CAPACITY or encryption or incompatible):
         raise ArchiveError('В архиве нужен автономный диск CHR без внешних зависимостей')
+
+
+def validate_disk(path):
+    validate_disk_header(path)
     subprocess.run(['qemu-img', 'check', '-q', '-f', 'qcow2', str(path)], check=True, timeout=60,
                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
@@ -143,7 +161,8 @@ def stage_archive(file, workspace, validate_graph):
                 else:
                     data = read_json(archive, entry.filename, 4096)
                     if (not isinstance(data, dict) or not {'ports', 'management'} <= set(data)
-                            or not set(data) <= {'ports', 'portNames', 'management', 'services', 'image'}
+                            or not set(data) <= {'ports', 'portNames', 'management', 'services', 'image', 'nicDriver'}
+                            or data.get('nicDriver', 'virtio-net-pci') not in ('virtio-net-pci', 'e1000')
                             or not isinstance(data['ports'], list) or not 1 <= len(data['ports']) <= 54
                             or any(type(port) is not int or not 1 <= port <= 54 for port in data['ports'])
                             or len(set(data['ports'])) != len(data['ports'])
@@ -169,11 +188,16 @@ def sync_directory(path):
         os.close(descriptor)
 
 
-def recover_restore(state):
+def recover_restore(state, committed_restore=None):
     transaction = state / RESTORE
     if not transaction.exists():
         return
-    if not (transaction / 'complete').is_file():
+    marker = transaction / 'restore-id'
+    if marker.is_file():
+        complete = json.loads(marker.read_text(encoding='ascii')) == committed_restore
+    else:
+        complete = (transaction / 'complete').is_file()
+    if not complete:
         for name in ('topology.json', 'run'):
             original = transaction / ('previous-' + name)
             current = state / name
@@ -181,6 +205,7 @@ def recover_restore(state):
                 if current.exists():
                     current.rename(transaction / ('replaced-' + name))
                 original.rename(current)
+        sync_directory(transaction)
     sync_directory(state)
     # Remove the recovery marker and its contents from the active namespace
     # together: interruption during recursive cleanup must not trigger rollback.

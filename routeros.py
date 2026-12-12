@@ -1,4 +1,3 @@
-import hashlib
 import json
 from pathlib import Path
 import re
@@ -9,6 +8,7 @@ import tempfile
 import time
 import zipfile
 
+from lab_store import sha256_file
 from rsc_adapt import adapt_rsc_for_chr
 
 
@@ -21,8 +21,59 @@ PROMPT = re.compile(rb'\[[^@\r\n\]]+@[^\r\n\]]+\] [^\r\n]*> *$')
 
 
 def sha256(path):
-    with path.open('rb') as current:
-        return hashlib.file_digest(current, 'sha256').hexdigest()
+    return sha256_file(path)
+
+
+def portable_export(raw):
+    """Keep user commands intact and remove the management items provisioned by the lab."""
+    output, pending, section = [], [], ''
+    tokens = re.compile(r'(?:[^\s"]|"(?:\\.|[^"\\])*")+')
+    virtual = re.compile(r'lab-mgmt|lab-(?:dummy|tmp)-\d+')
+    management_services = {'www': '80', 'www-ssl': '443', 'winbox': '8291',
+                           'api': '8728', 'api-ssl': '8729', 'ssh': '22'}
+    for line in raw.splitlines():
+        pending.append(line)
+        if line.endswith('\\'):
+            continue
+        logical = ' '.join(part[:-1].rstrip() if part.endswith('\\') else part.strip() for part in pending)
+        original, pending = pending, []
+        if re.fullmatch(r'/[a-z][\w-]*(?:[ /][a-z][\w-]*)*', logical):
+            section = logical.replace('/', ' ').strip()
+            output.extend(original)
+            continue
+        if logical.startswith('#'):
+            if not re.match(r'^# (?:serial number|software id)\b|^# .* by RouterOS\b', logical):
+                output.extend(original)
+            continue
+        words = tokens.findall(logical)
+        fields = {key: value.strip('"') for word in words if '=' in word for key, value in [word.split('=', 1)]}
+        if section == 'interface ethernet' and virtual.fullmatch(fields.get('name', '')):
+            continue
+        if section == 'ip address' and fields.get('interface') == 'lab-mgmt' and fields.get('address') == '10.77.0.15/24':
+            continue
+        if section == 'certificate' and fields.get('name') in ('lab-ca', 'lab-web'):
+            continue
+        if section == 'file' and re.fullmatch(r'lab-start(?:-p\d+)?\.rsc', fields.get('name', '')):
+            continue
+        if section == 'ip service' and len(words) > 1 and words[0] == 'set' and words[1] in management_services:
+            addresses = fields.get('address', '').split(',')
+            if '10.77.0.2/32' in addresses or fields.get('certificate') == 'lab-web':
+                updated = words[:2]
+                for word in words[2:]:
+                    if word.startswith('address=') and '10.77.0.2/32' in addresses:
+                        remaining = ','.join(a for a in addresses if a != '10.77.0.2/32')
+                        if remaining:
+                            updated.append(f'address={remaining}')
+                    elif word.startswith('certificate=') and fields.get('certificate') == 'lab-web':
+                        continue
+                    else:
+                        updated.append(word)
+                defaults = {'disabled=no', f'port={management_services[words[1]]}'}
+                if any(word not in defaults for word in updated[2:]):
+                    output.append(' '.join(updated))
+                continue
+        output.extend(original)
+    return output + pending
 
 
 def ensure_image(state, archive):
@@ -130,10 +181,15 @@ class RouterConsole:
                 self.socket.sendall(b'\r')
         raise RuntimeError(f'{self.node}: no RouterOS console prompt ({last[-200:]!r})')
 
-    def run(self, command, timeout=40):
+    def run(self, command, timeout=40, result_prefix=None):
+        def complete(data):
+            if b'\n' not in data or not PROMPT.search(data):
+                return False
+            return result_prefix is None or any(line.startswith(result_prefix) for line in data.splitlines())
+
         self.socket.sendall(command.encode() + b'\r')
-        result = self.read(lambda data: b'\n' in data and PROMPT.search(data), timeout)
-        if not PROMPT.search(result):
+        result = self.read(complete, timeout)
+        if not complete(result):
             raise RuntimeError(f'{self.node}: command timed out: {command.split()[0]}')
         return result.decode(errors='replace').replace('\r', '')
 
@@ -154,20 +210,22 @@ class RouterConsole:
             time.sleep(2)
         raise RuntimeError(f'{self.node}: {name} signing did not finish')
 
+    def wait_for_nics(self, count):
+        for _ in range(50):
+            info = self.run(':put ("LAB-" . "NICS=" . [:len [/interface/ethernet/find where !(mac-address~"52:54:00:FE:")]])',
+                            result_prefix=b'LAB-NICS=')
+            if f'LAB-NICS={count}' in info.splitlines():
+                return
+            time.sleep(2)
+        raise RuntimeError(f'{self.node}: CHR не обнаружил {count} Ethernet-интерфейсов')
+
     def configure_ports(self, ports, management_mac, port_names=None):
         names = port_names or {}
         interfaces = {
             'lab-mgmt': management_mac,
             **{names.get(str(port)) or names.get(port) or f'ether{port}': mac for port, mac in ports.items()},
         }
-        for _ in range(50):
-            info = self.run(':put ("LAB-NICS=" . [:len [/interface/ethernet/find where !(mac-address~"52:54:00:FE:")]])')
-            if f'LAB-NICS={len(interfaces)}' in info.splitlines():
-                break
-            time.sleep(2)
-        else:
-            raise RuntimeError(f'{self.node}: CHR не обнаружил {len(interfaces)} Ethernet-интерфейсов')
-
+        self.wait_for_nics(len(interfaces))
         self.expect(':do { :local d 0; :foreach i in=[/interface/ethernet/find where mac-address~"52:54:00:FE:"] '
                     'do={ :set d ($d + 1); /interface/ethernet/set $i name=("lab-dummy-" . $d) disabled=yes }; '
                     ':put "LAB-OK" }', 'LAB-OK')
@@ -219,15 +277,25 @@ class RouterConsole:
             length = self.run(f':put ("LAB-IMPORT=" . [:len [/file/get {existing} contents]])')
             if f'LAB-IMPORT={len(source.encode("utf-8"))}' not in length.splitlines():
                 raise RuntimeError(f'не удалось загрузить весь файл {filename} в RouterOS')
-            result = self.run(f'/import file-name={filename}', timeout=300)
-            if 'successfully' not in result:
-                if filename == 'lab-start.rsc':
-                    errors = [line.strip() for line in result.splitlines()
-                              if line.strip().lower().startswith(('failure', 'expected', 'syntax', 'bad command'))]
-                    raise RuntimeError(errors[0] if errors else 'RouterOS вернул ошибку при импорте .rsc')
-                raise RuntimeError(f'ошибка импорта {filename}: {result[-500:]}')
+            self.import_rsc(filename)
         finally:
             self.run(f':if ([:len {existing}] > 0) do={{ /file/remove {existing} }}')
+
+    def import_rsc(self, filename):
+        prefix = 'LAB-IMPORT-RESULT='
+        # The serial console echoes and wraps commands. Only the output may spell the complete prefix.
+        command = (f':onerror importErr in={{ /import file-name={filename}; :put ("LAB-IMPORT-" . "RESULT=ok") }} '
+                   'do={ :put ("LAB-IMPORT-" . "RESULT=error: " . $importErr) }')
+        result = self.run(command, timeout=300, result_prefix=prefix.encode())
+        outcome = next(line[len(prefix):] for line in result.splitlines() if line.startswith(prefix))
+        if outcome != 'ok':
+            raise RuntimeError(f'ошибка импорта {filename}: {outcome}')
+
+    def import_uploaded_script(self, filename):
+        try:
+            self.import_rsc(filename)
+        finally:
+            self.run(f'/file/remove [find name={filename}]')
 
     def import_script(self, source, filename):
         max_part = 24000

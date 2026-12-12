@@ -18,6 +18,7 @@ import secrets
 import shutil
 import signal
 import socket
+import sqlite3
 import ssl
 import subprocess
 import tempfile
@@ -25,7 +26,8 @@ import threading
 import time
 import unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from zipfile import BadZipFile, ZipFile
+from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
+import io
 
 from archive_store import (MAX_ARCHIVE, MAX_GRAPH, RESTORE, ArchiveError, configuration_name, create_archive, describe,
                            read_json as archive_json, recover_restore, stage_archive, sync_directory)
@@ -33,11 +35,12 @@ from capsman import apply_wifi_action, get_wifi_state
 from fabric import PC_NETWORK, Fabric, TestPc
 from gateway_bridge import GatewayBridge
 from images import IMAGE_ID_RE, ImageError, ImageManager
-from mcp_server import ASKPASS, McpServer
+from lab_store import LabStore, legacy_json
+from mcp_server import McpServer, run_password_ssh
 from models_catalog import MIKROTIK_MODELS
 import queue
 from serial_console import SerialSession
-from routeros import IMAGE_FILE, IMAGE_RAW_HASH, RouterConsole, ensure_image, qmp, sha256
+from routeros import RouterConsole, portable_export, qmp
 from urllib.parse import parse_qs, unquote, urlsplit
 
 
@@ -50,7 +53,10 @@ MAX_PORTS = 54
 PORT_NAME_RE = re.compile(r'^[A-Za-z0-9._-]{1,32}$')
 VALID_RAM = (128, 256, 512, 1024, 2048, 4096)
 VALID_CPUS = (1, 2, 4)
-MAX_SCRIPT = 4096
+MAX_SCRIPT = 65536
+MAX_JSON = 32768
+# A single byte can take six JSON bytes (for example, an escaped newline).
+MAX_SETTINGS_JSON = MAX_JSON + 6 * MAX_SCRIPT
 MAX_COMMENT = 500
 KINDS = ('router', 'switch', 'nat', 'pc')
 SINGLE_PORT = ('nat', 'pc')
@@ -58,7 +64,7 @@ STARTABLE = ('router', 'pc')
 FOLDER_NAME = re.compile(r'[\w][\w .-]{0,59}')
 MAX_FOLDER_DEPTH = 8
 SERVICES_VERSION = 2
-RUNTIME_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
+RUNTIME_ERRORS = (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError)
 
 
 class RequestError(Exception):
@@ -110,6 +116,13 @@ def valid_ports(ports):
             and len(set(ports)) == len(ports))
 
 
+def router_resources(node):
+    model = MIKROTIK_MODELS.get(node.get('model') or 'CHR', {})
+    ram = int(node.get('ram') or model.get('defaultRam', 256))
+    cpus = int(node.get('cpus') or model.get('defaultCpus', 1))
+    return (max(ram, 512), max(cpus, 2)) if len(node['ports']) > 27 else (ram, cpus)
+
+
 def validate_script(script):
     if not isinstance(script, str):
         raise RequestError('Скрипт должен быть текстом RouterOS')
@@ -119,7 +132,7 @@ def validate_script(script):
     except UnicodeError:
         valid = False
     if not valid or any(ord(char) < 32 and char not in '\n\t' for char in script):
-        raise RequestError('Скрипт должен занимать до 4096 байт текста')
+        raise RequestError('Скрипт должен занимать до 64 КиБ текста')
     return script
 
 
@@ -259,7 +272,6 @@ class Lab:
         self.requested_image = image
         self.image = None
         self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.graph_path = state / 'topology.json'
         self.runtime = state / 'run'
         if len(os.fsencode(self.runtime / '254.serial')) > 107 or ',' in str(state):
             raise RuntimeError('Choose a shorter --state path without commas')
@@ -269,31 +281,38 @@ class Lab:
         except BlockingIOError as exc:
             raise RuntimeError('This lab state is already open by another server') from exc
 
-        recover_restore(state)
+        self.store = LabStore(state)
+        recover_restore(state, self.store.get('restore_id'))
         self.runtime.mkdir(mode=0o700, exist_ok=True)
         self.catalog = state / 'configurations'
         self.catalog.mkdir(mode=0o700, exist_ok=True)
-        self.catalog_names = self.catalog / '.names.json'
         self.catalog_lock = threading.Lock()
         self.lock = threading.RLock()
         self.image_lock = threading.Lock()
-        self.images = ImageManager(state, image)
-        self.gateway = GatewayBridge(ASSET, state)
-        self.gateway.start()
+        self.images = ImageManager(state, image, store=self.store)
+        self.gateway = GatewayBridge(ASSET, state, store=self.store)
         self.mcp = McpServer(self)
         self.runs = {}
         self.children = set()
         self.carriers = {}
-        if self.graph_path.exists():
-            self.graph = json.loads(self.graph_path.read_text())
-        else:
-            self.graph = json.loads((ASSET / 'topology.json').read_text())
-            write_json(self.graph_path, self.graph)
+        preset = self.store.get('web', {}).get('preset', 'empty')
+
+        def initial_topology():
+            legacy = legacy_json(state / 'topology.json', None)
+            if legacy is not None:
+                return legacy
+            if preset == 'enterprise':
+                seed = ASSET / 'examples/enterprise-21-topology.json'
+                return archive_graph(json.loads(seed.read_text(encoding='utf-8')))
+            return json.loads((ASSET / 'topology.json').read_text(encoding='utf-8'))
+
+        self.graph = self.store.seed('topology', initial_topology)
         for node in self.graph['nodes']:
             normalize_ports(node)
         self.stop_orphans()
         self.fabric = Fabric()
         self.patch_fabric()
+        self.gateway.start()
         self.work = ThreadPoolExecutor(max_workers=4)
         self.wake_carrier = threading.Event()
         self.closing = threading.Event()
@@ -384,7 +403,7 @@ class Lab:
         return self.runtime / f'{slot}.{kind}'
 
     def commit(self, graph):
-        write_json(self.graph_path, graph)
+        self.store.set('topology', graph)
         self.graph = graph
 
     def lookup(self, slot):
@@ -482,7 +501,7 @@ class Lab:
 
     def read_catalog_names(self):
         try:
-            names = json.loads(self.catalog_names.read_text(encoding='utf-8'))
+            names = self.store.seed('catalog_names', lambda: legacy_json(self.catalog / '.names.json', {}))
         except FileNotFoundError:
             return {}
         except ValueError as exc:
@@ -544,7 +563,7 @@ class Lab:
                 raise RequestError('Конфигурация не найдена', 404)
             names = self.read_catalog_names()
             names[identifier] = name
-            write_json(self.catalog_names, names)
+            self.store.set('catalog_names', names)
             sync_directory(self.catalog)
         return {'id': identifier, 'folder': folder, 'name': name}
 
@@ -583,7 +602,7 @@ class Lab:
                 sync_directory(path.parent)
                 if identifier in names:
                     del names[identifier]
-                    write_json(self.catalog_names, names)
+                    self.store.set('catalog_names', names)
                     sync_directory(self.catalog)
             except FileNotFoundError as exc:
                 raise RequestError('Конфигурация не найдена', 404) from exc
@@ -608,7 +627,9 @@ class Lab:
         with tempfile.TemporaryDirectory(dir=self.state, prefix='.import-') as scratch:
             workspace = Path(scratch)
             graph = stage_archive(file, workspace, archive_graph)
-            write_json(workspace / 'topology.json', graph)
+            restore_id = secrets.token_hex(16)
+            write_json(workspace / 'restore-id', restore_id)
+            # Persist the marker before touching the current runtime directory.
             for path in (workspace / 'run').iterdir():
                 with path.open('rb') as current:
                     os.fsync(current.fileno())
@@ -620,31 +641,34 @@ class Lab:
                 if transaction.exists():
                     raise RequestError('Предыдущая загрузка ещё не завершена', 409)
                 previous = self.graph
+                previous_restore_id = self.store.get('restore_id')
                 workspace.rename(transaction)
                 sync_directory(self.state)
                 try:
                     self.fabric.call(self.fabric.patch([], {}, {}))
-                    for current in (self.graph_path, self.runtime):
-                        current.rename(transaction / ('previous-' + current.name))
+                    self.runtime.rename(transaction / 'previous-run')
                     sync_directory(transaction)
                     sync_directory(self.state)
-                    for current in (self.graph_path, self.runtime):
-                        (transaction / current.name).rename(current)
+                    (transaction / 'run').rename(self.runtime)
+                    sync_directory(transaction)
                     sync_directory(self.state)
                     self.graph = graph
                     self.patch_fabric()
-                    write_json(transaction / 'complete', True)
-                    sync_directory(transaction)
+                    with self.store.transaction() as db:
+                        self.store.write(db, 'topology', graph)
+                        self.store.write(db, 'restore_id', restore_id)
                 except Exception:
-                    self.fabric.call(self.fabric.patch([], {}, {}))
-                    recover_restore(self.state)
-                    self.graph = previous
+                    try:
+                        self.fabric.call(self.fabric.patch([], {}, {}))
+                    finally:
+                        recover_restore(self.state, previous_restore_id)
+                        self.graph = previous
                     self.patch_fabric()
                     raise
                 self.runs.clear()
                 self.carriers.clear()
                 self.wake_carrier.set()
-                recover_restore(self.state)
+                recover_restore(self.state, restore_id)
 
     def coordinates(self, data):
         x, y = data.get('x'), data.get('y')
@@ -954,8 +978,7 @@ class Lab:
                             'defaultCpus': m.get('defaultCpus', 1),
                             **({'wifiRadios': m['wifiRadios']} if m.get('wifiRadios') else {}),
                         }
-                        result.setdefault('ram', m.get('defaultRam', 256))
-                        result.setdefault('cpus', m.get('defaultCpus', 1))
+                    result['ram'], result['cpus'] = router_resources(node)
                     if not result.get('image'):
                         if default_img := self.images.default_image_id():
                             result['effectiveImage'] = default_img
@@ -972,6 +995,76 @@ class Lab:
             if not ready.is_file():
                 raise RequestError('Начальная настройка RouterOS не завершена', 409)
             return {'username': 'admin', 'password': ready.read_text().strip()}
+
+    def all_credentials(self):
+        with self.lock:
+            result = []
+            for node in self.graph['nodes']:
+                if node.get('kind', 'router') != 'router':
+                    continue
+                slot = node['id']
+                ready = self.path(slot, 'ready')
+                result.append({
+                    'id': slot, 'name': node['name'], 'model': node.get('model') or 'CHR',
+                    'comment': node.get('comment', ''), 'status': self.status(slot),
+                    'username': 'admin', 'password': ready.read_text().strip() if ready.is_file() else None,
+                    **self.public_ports(slot),
+                })
+            return {'routers': result}
+
+    def export_config(self, slot):
+        with self.lock:
+            node = dict(self.lookup(slot))
+        if node.get('kind', 'router') != 'router':
+            raise RequestError('Экспорт доступен только для MikroTik')
+        if self.status(slot) != 'running':
+            raise RequestError('Запустите устройство для экспорта', 409)
+        creds = self.credentials(slot)
+        try:
+            raw = self.mcp._ssh_exec(slot, creds['username'], creds['password'],
+                                     '/export show-sensitive', timeout=60)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            raise RequestError(f'Не удалось выполнить /export: {exc}', 502) from exc
+        model = node.get('model') or 'CHR'
+        header = [
+            f'# MikroTik Lab export: {node["name"]} ({model})',
+            *(f'# {line}' for line in node.get('comment', '').splitlines()),
+            f'# Generated {time.strftime("%Y-%m-%d %H:%M:%S")} — interface names match real {model}.',
+            '# Lab management interface, service ACL and certificates removed.',
+            '# Apply on a reset device: /system reset-configuration no-defaults=yes run-after-reset=file.rsc',
+            '',
+        ]
+        text = '\n'.join(header + portable_export(raw)) + '\n'
+        safe = re.sub(r'[^A-Za-z0-9_.-]+', '_', f'{node["name"]}-{model}')
+        return f'{safe}.rsc', text
+
+    def export_all(self):
+        buf = io.BytesIO()
+        with self.lock:
+            slots = [n['id'] for n in self.graph['nodes'] if n.get('kind', 'router') == 'router']
+        count, failures = 0, []
+        with ZipFile(buf, 'w', ZIP_DEFLATED) as archive:
+            creds = []
+            for slot in slots:
+                if self.status(slot) != 'running':
+                    continue
+                try:
+                    name, text = self.export_config(slot)
+                except RequestError as exc:
+                    archive.writestr(f'ERROR-{slot}.txt', str(exc))
+                    failures.append(f'{slot}: {exc}')
+                    continue
+                archive.writestr(name, text)
+                count += 1
+            for item in self.all_credentials()['routers']:
+                creds.append(f"{item['name']}\t{item['model']}\tadmin\t{item['password'] or '-'}\t"
+                             f"winbox:{item['winbox']}\tssh:{item['ssh']}\thttp:{item['http']}")
+            archive.writestr('CREDENTIALS.tsv', 'NAME\tMODEL\tUSER\tPASSWORD\tWINBOX\tSSH\tHTTP\n' + '\n'.join(creds) + '\n')
+        if not count and failures:
+            raise RequestError('Экспорт запущенных MikroTik завершился ошибкой. ' + ' | '.join(failures), 502)
+        if not count:
+            raise RequestError('Нет запущенных MikroTik для экспорта', 409)
+        return buf.getvalue()
 
     def console_session(self, slot, data, method):
         with self.lock:
@@ -1099,35 +1192,30 @@ class Lab:
                 raise RequestError('Не определена версия прошивки роутера')
             version = img_id.removeprefix('chr-')
         pkg_path = self.images.get_package_file(version, package_name)
+        self.upload_router_file(slot, creds['username'], creds['password'], pkg_path)
+        try:
+            self.mcp._ssh_exec(slot, creds['username'], creds['password'], '/system/reboot', timeout=10)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            pass
+        return {'package': pkg_path.name, 'version': version, 'rebooting': True}
+
+    def upload_router_file(self, slot, user, password, path):
         port = self.internal_ports(slot)['ssh']
-        env = {
-            'PATH': '/usr/bin:/bin',
-            'LANG': 'C.UTF-8',
-            'SSH_ASKPASS': str(ASKPASS),
-            'SSH_ASKPASS_REQUIRE': 'force',
-            'DISPLAY': 'none',
-            'LAB_SSH_PW': creds['password'],
-        }
         cmd = [
             '/usr/bin/scp', '-O',
             '-o', 'StrictHostKeyChecking=no',
             '-o', 'UserKnownHostsFile=/dev/null',
             '-o', 'LogLevel=ERROR',
+            '-o', 'ConnectTimeout=6',
             '-o', 'PubkeyAuthentication=no',
             '-o', 'PreferredAuthentications=password',
             '-P', str(port),
-            str(pkg_path),
-            f"{creds['username']}@127.0.0.1:/{pkg_path.name}",
+            str(path),
+            f'{user}@127.0.0.1:/{path.name}',
         ]
-        res = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, text=True, timeout=60)
+        res = run_password_ssh(cmd, password, timeout=60)
         if res.returncode != 0:
-            raise RequestError(f'Не удалось загрузить {pkg_path.name}: {res.stdout.strip()}')
-        try:
-            self.mcp._ssh_exec(slot, creds['username'], creds['password'], '/system/reboot', timeout=10)
-        except Exception:
-            pass
-        return {'package': pkg_path.name, 'version': version, 'rebooting': True}
+            raise RequestError(f'Не удалось загрузить {path.name}: {(res.stderr or res.stdout).strip()}')
 
     def monitor_management(self):
         last_gw_sync = 0.0
@@ -1182,11 +1270,11 @@ class Lab:
     def power_selected(self, slots, action):
         if action not in ('start', 'stop'):
             raise RequestError('Выберите запуск или остановку выделенных устройств')
-        status, operation = ('stopped', self.start) if action == 'start' else ('running', self.stop)
+        operation = self.start if action == 'start' else self.stop
         with self.lock:
             for node in self.lookup_selection(slots):
                 slot = node['id']
-                if node.get('kind', 'router') in STARTABLE and self.status(slot) == status:
+                if node.get('kind', 'router') in STARTABLE:
                     operation(slot)
 
     def start(self, slot=None):
@@ -1254,14 +1342,6 @@ class Lab:
                     if not run.cancelled.is_set():
                         run.phase = text
 
-            image, resolved_image_id = self.select_image(node.get('image'), progress_cb=update_phase)
-            with self.lock:
-                if node.get('image') != resolved_image_id:
-                    nodes = [{**item, 'image': resolved_image_id} if item['id'] == slot else item
-                             for item in self.graph['nodes']]
-                    self.commit({**self.graph, 'nodes': nodes})
-                    node = {**node, 'image': resolved_image_id}
-                run.phase = 'Подготовка диска CHR'
             if run.cancelled.is_set():
                 return
             if not ready.exists() and temporary.is_file() and overlay.is_file():
@@ -1269,21 +1349,41 @@ class Lab:
             if ready.exists():
                 if not overlay.is_file():
                     raise RuntimeError('Файл диска уже настроенного CHR отсутствует')
-                self.check_backing(overlay, image)
                 disk = overlay
+                backing = self.backing_path(overlay)
             else:
                 # The provisional disk has never been exposed through the UI.
                 provisional.unlink(missing_ok=True)
                 if overlay.exists():
                     raise RuntimeError(f'В run/ найден диск {overlay.name} без маркера готовности')
                 disk = provisional
+                backing = None
+            resolved_image_id = node.get('image')
+            if disk == provisional or backing is not None:
+                image, resolved_image_id = self.select_image(resolved_image_id, progress_cb=update_phase)
+                with self.lock:
+                    if run.cancelled.is_set():
+                        return
+                    if node.get('image') != resolved_image_id:
+                        nodes = [{**item, 'image': resolved_image_id} if item['id'] == slot else item
+                                 for item in self.graph['nodes']]
+                        self.commit({**self.graph, 'nodes': nodes})
+                    run.phase = 'Подготовка диска CHR'
+            if backing is not None:
+                self.check_backing(overlay, image, backing)
+            if disk == provisional:
                 subprocess.run(['qemu-img', 'create', '-q', '-f', 'qcow2', '-F', 'raw',
                                 '-b', str(image), str(disk)], check=True, timeout=30)
 
             for kind in ('serial', 'qmp'):
                 self.path(slot, kind).unlink(missing_ok=True)
-            ram = int(node.get('ram') or MIKROTIK_MODELS.get(node.get('model') or 'CHR', {}).get('defaultRam', 256))
-            cpus = int(node.get('cpus') or MIKROTIK_MODELS.get(node.get('model') or 'CHR', {}).get('defaultCpus', 1))
+            hardware = self.path(slot, 'hardware.json')
+            configured = json.loads(hardware.read_text()) if hardware.is_file() else None
+            fresh = not ready.exists()
+            # On large CHRs, RouterOS can skip a virtio NIC even with the dummy PCI slot.
+            default_driver = 'e1000' if fresh and len(node['ports']) > 27 else 'virtio-net-pci'
+            nic_driver = (configured or {}).get('nicDriver', default_driver)
+            ram, cpus = router_resources(node)
             ports = self.fabric.call(self.fabric.listen(slot, node['ports']))
             command = [
                 'qemu-system-x86_64', '-name', node['name'], '-machine', 'pc,accel=kvm:tcg', '-cpu', 'max',
@@ -1301,25 +1401,28 @@ class Lab:
             for idx, (port, listener) in enumerate(zip(node['ports'], ports), start=1):
                 if idx <= 15:
                     bus_addr = 8 + idx
-                    dev = self.nic(f'nic{port}', f'net{port}', self.data_mac(node, port), bus_addr)
+                    dev = self.nic(f'nic{port}', f'net{port}', self.data_mac(node, port), bus_addr, driver=nic_driver)
                 elif idx <= 45:
                     if idx == 17:
                         # RouterOS CHR 7.26rc2 drops the 18th enumerated PCI NIC; place a sacrificial dummy at #18.
                         command.extend([
                             '-netdev', 'user,id=netdum18,restrict=on',
-                            '-device', f'virtio-net-pci,id=nicdum18,netdev=netdum18,mac=52:54:00:fe:{slot:02x}:ee,bus=br1,addr=0x2,romfile=',
+                            '-device', self.nic('nicdum18', 'netdum18', f'52:54:00:fe:{slot:02x}:ee', 2,
+                                                driver=nic_driver, bus='br1'),
                         ])
                     bus_addr = (idx - 15) if idx < 17 else (idx - 14)
-                    dev = f'virtio-net-pci,id=nic{port},netdev=net{port},mac={self.data_mac(node, port)},bus=br1,addr=0x{bus_addr:x},romfile='
+                    dev = self.nic(f'nic{port}', f'net{port}', self.data_mac(node, port), bus_addr,
+                                   driver=nic_driver, bus='br1')
                 else:
                     bus_addr = idx - 45
-                    dev = f'virtio-net-pci,id=nic{port},netdev=net{port},mac={self.data_mac(node, port)},bus=br2,addr=0x{bus_addr:x},romfile='
+                    dev = self.nic(f'nic{port}', f'net{port}', self.data_mac(node, port), bus_addr,
+                                   driver=nic_driver, bus='br2')
                 command.extend(['-netdev', f'socket,id=net{port},connect=127.0.0.1:{listener}',
                                 '-device', dev])
             rules, forwards = self.forward_options(slot)
             command.extend([
                 '-netdev', f'user,id=netmgmt,restrict=on,net=10.77.0.0/24,{rules}',
-                '-device', self.nic('nicmgmt', 'netmgmt', self.mac(slot, node['management']), 24),
+                '-device', self.nic('nicmgmt', 'netmgmt', self.mac(slot, node['management']), 24, driver=nic_driver),
             ])
             with self.lock:
                 if run.cancelled.is_set():
@@ -1332,18 +1435,16 @@ class Lab:
             self.wait_for(run, lambda: self.path(slot, 'serial').exists(), 30, 'QEMU serial')
             self.wake_carrier.set()
 
-            hardware = self.path(slot, 'hardware.json')
-            configured = json.loads(hardware.read_text()) if hardware.is_file() else None
             wanted = {
                 'ports': node['ports'],
                 'portNames': node.get('portNames') or {},
                 'management': node['management'],
                 'services': SERVICES_VERSION,
                 'image': resolved_image_id,
+                'nicDriver': nic_driver,
             }
-            fresh = not ready.exists()
             script = node.get('script', '')
-            if fresh or configured != wanted or script.strip():
+            if fresh or configured != wanted or script.strip() or nic_driver == 'e1000':
                 password = secrets.token_hex(12) if fresh else ready.read_text().strip()
                 current_password = '' if fresh else password
                 with self.lock:
@@ -1362,6 +1463,8 @@ class Lab:
                             data_ports = {port: self.data_mac(node, port) for port in node['ports']}
                             management_mac = self.mac(slot, node['management'])
                             console.configure_ports(data_ports, management_mac, node.get('portNames'))
+                        elif nic_driver == 'e1000':
+                            console.wait_for_nics(len(node['ports']) + 1)
                         if fresh:
                             config = ASSET / 'configs' / node['config'] if node.get('config') else None
                             console.provision(node['name'], config, password, ports=len(node['ports']))
@@ -1379,8 +1482,15 @@ class Lab:
                             with self.lock:
                                 run.phase = 'Выполнение скрипта запуска'
                             try:
-                                console.import_script(script.rstrip() + '\n', 'lab-start.rsc')
-                            except (OSError, RuntimeError) as exc:
+                                port = self.internal_ports(slot)['ssh']
+                                self.wait_for(run, lambda: self.probe(port, 'ssh', host='127.0.0.1', timeout=2),
+                                              15, 'RouterOS SSH')
+                                with tempfile.TemporaryDirectory(dir=self.state, prefix='.startup-') as scratch:
+                                    source = Path(scratch) / 'lab-start.rsc'
+                                    source.write_text(script if script.endswith('\n') else script + '\n', encoding='utf-8')
+                                    self.upload_router_file(slot, 'admin', password, source)
+                                    console.import_uploaded_script(source.name)
+                            except (OSError, RuntimeError, RequestError, subprocess.SubprocessError) as exc:
                                 run.script_error = f'Скрипт запуска не выполнен: {exc}'
                 except (OSError, RuntimeError) as exc:
                     sanitized = str(exc).replace(password, '***')
@@ -1390,6 +1500,19 @@ class Lab:
 
             if process.poll() is not None:
                 raise RuntimeError(f'Процесс QEMU завершился с кодом {process.returncode}')
+            if ready.is_file() and not run.management_error:
+                with self.lock:
+                    run.phase = 'Проверка служб RouterOS'
+                internal = self.internal_ports(slot)
+                try:
+                    self.wait_for(run, lambda: (
+                        self.probe(internal['ssh'], 'ssh', host='127.0.0.1', timeout=2)
+                        or self.probe(internal['http'], 'http', host='127.0.0.1', timeout=2)
+                    ), 90, 'SSH или WebFig')
+                except RuntimeError as exc:
+                    if run.cancelled.is_set() or process.poll() is not None:
+                        raise
+                    run.management_error = str(exc)
             try:
                 self.fabric.call(self.fabric.open_web_ports(slot, self.bind or '0.0.0.0', forwards))
             except OSError as exc:
@@ -1412,14 +1535,16 @@ class Lab:
             if not handed_off:
                 self.finish(slot, run)
 
-    def check_backing(self, overlay, image):
+    @staticmethod
+    def backing_path(overlay):
         result = subprocess.run(['qemu-img', 'info', '--output=json', str(overlay)],
                                 capture_output=True, check=True, timeout=15)
         info = json.loads(result.stdout)
-        if 'backing-filename' not in info:
-            # A restored archive contains a self-contained QCOW2 disk.
-            return
-        backing = Path(info.get('full-backing-filename', '/'))
+        if 'backing-filename' in info:
+            return Path(info.get('full-backing-filename') or (overlay.parent / info['backing-filename']))
+        return None
+
+    def check_backing(self, overlay, image, backing):
         if backing.name != image.name:
             raise RuntimeError(
                 f'Диск роутера привязан к образу {backing.name}, а выбран {image.name}. '
@@ -1438,8 +1563,8 @@ class Lab:
         return self.mac(node['id'], index)
 
     @staticmethod
-    def nic(name, network, mac, address):
-        return f'virtio-net-pci,id={name},netdev={network},mac={mac},addr=0x{address:x},romfile='
+    def nic(name, network, mac, address, *, driver, bus='pci.0'):
+        return f'{driver},id={name},netdev={network},mac={mac},bus={bus},addr=0x{address:x},romfile='
 
     def wait_for(self, run, predicate, timeout, description):
         deadline = time.monotonic() + timeout
@@ -1451,11 +1576,14 @@ class Lab:
             run.cancelled.wait(0.5)
         raise RuntimeError(f'Не удалось дождаться {description}')
 
-    def probe(self, port, protocol):
-        bind = self.bind if self.bind and self.bind != '0.0.0.0' else '127.0.0.1'
+    def probe(self, port, protocol, *, host=None, timeout=6):
+        if host is None:
+            host = self.bind if self.bind and self.bind != '0.0.0.0' else '127.0.0.1'
         try:
-            with socket.create_connection((bind, port), timeout=6) as conn:
+            with socket.create_connection((host, port), timeout=timeout) as conn:
                 # A forwarding listener accepts TCP even before RouterOS is ready.
+                if protocol == 'ssh':
+                    return conn.recv(32).startswith(b'SSH-')
                 if protocol == 'http':
                     conn.sendall(b'GET / HTTP/1.0\r\n\r\n')
                     return conn.recv(32).startswith(b'HTTP/')
@@ -1558,14 +1686,16 @@ class Handler(BaseHTTPRequestHandler):
     def json_reply(self, data, status=200):
         self.reply(json.dumps(data, ensure_ascii=False).encode(), 'application/json; charset=utf-8', status)
 
-    def read_json(self):
+    def read_json(self, limit=MAX_JSON):
         if self.headers.get_content_type() != 'application/json':
             raise RequestError('Ожидается application/json', 415)
         if self.headers.get('Sec-Fetch-Site') == 'cross-site':
             raise RequestError('Запрос с другого сайта отклонён', 403)
         try:
             size = int(self.headers.get('Content-Length', '0'))
-            if not 0 < size <= 32768:
+            if size > limit:
+                raise RequestError('Размер тела запроса превышает допустимый', 413)
+            if size <= 0:
                 raise ValueError()
             data = json.loads(self.rfile.read(size))
             if not isinstance(data, dict):
@@ -1718,7 +1848,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == '/api/mcp' and method == 'PATCH':
             data = self.read_json()
-            cfg = lab.mcp.update_config(enabled=data.get('enabled'), require_auth=data.get('require_auth'))
+            try:
+                cfg = lab.mcp.update_config(enabled=data.get('enabled'), require_auth=data.get('require_auth'))
+            except ValueError as exc:
+                raise RequestError(str(exc)) from exc
             self.json_reply(cfg)
             return
         if path == '/api/mcp/token' and method == 'POST':
@@ -1856,6 +1989,21 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_headers(len(raw), 'application/vnd.tcpdump.pcap', attachment=f'capture-{link_id}.pcap')
                     self.wfile.write(raw)
                     return
+                if path == '/api/credentials':
+                    self.json_reply(lab.all_credentials())
+                    return
+                if path == '/api/export.zip':
+                    raw = lab.export_all()
+                    self.send_headers(len(raw), 'application/zip', attachment=f'mikrotik-lab-configs-{time.strftime("%Y%m%d-%H%M")}.zip')
+                    self.wfile.write(raw)
+                    return
+                export_match = re.fullmatch(r'/api/nodes/(\d+)/export', path)
+                if export_match:
+                    fname, text = lab.export_config(int(export_match[1]))
+                    raw = text.encode('utf-8')
+                    self.send_headers(len(raw), 'text/plain; charset=utf-8', attachment=fname)
+                    self.wfile.write(raw)
+                    return
                 capsman_match = re.fullmatch(r'/api/nodes/(\d+)/capsman', path)
                 if capsman_match:
                     slot = int(capsman_match[1])
@@ -1872,8 +2020,9 @@ class Handler(BaseHTTPRequestHandler):
                 file = ASSET / 'ui' / files[path]
                 self.reply(file.read_bytes(), mimetypes.guess_type(file)[0])
                 return
-            data = self.read_json()
             node = re.fullmatch(r'/api/nodes/(\d+)(?:/(start|stop|credentials|console|settings|terminal|cli|capsman|packages))?', path)
+            settings = method == 'PATCH' and node and node[2] == 'settings'
+            data = self.read_json(MAX_SETTINGS_JSON if settings else MAX_JSON)
             link = re.fullmatch(r'/api/links/([A-Za-z0-9-]+)(?:/(state|pcap))?', path)
             action = re.fullmatch(r'/api/lab/(start|stop)', path)
             if method == 'POST' and path == '/api/nodes':
@@ -1966,7 +2115,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json_reply({'error': str(exc)}, 400)
         except (BrokenPipeError, ConnectionResetError):
             return
-        except (OSError, subprocess.SubprocessError) as exc:
+        except (OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
             self.log_error('Operation failed: %s', type(exc).__name__)
             self.json_reply({'error': 'Операцию не удалось завершить. Проверьте диск и журнал панели.'}, 500)
 
@@ -1987,17 +2136,61 @@ class Handler(BaseHTTPRequestHandler):
             super().log_message(fmt, *args)
 
 
+def initial_web_settings(legacy_path, default_bind):
+    settings = {'bind': default_bind, 'port': 8088, 'preset': 'empty'}
+    if legacy_path is None:
+        return settings
+    try:
+        lines = legacy_path.read_text(encoding='utf-8').splitlines()
+    except FileNotFoundError:
+        return settings
+    for line in lines:
+        key, _, value = line.partition('=')
+        value = value.strip().strip('"\'')
+        if key.strip() == 'LAB_WEB_BIND' and value:
+            settings['bind'] = str(ipaddress.IPv4Address(value))
+        elif key.strip() == 'LAB_WEB_PORT' and value:
+            settings['port'] = int(value)
+    return settings
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--bind', default='127.0.0.1', help='IPv4 address for the UI and WebFig forwarding')
-    parser.add_argument('--port', type=int, default=8088)
+    parser.add_argument('--bind', type=ipaddress.IPv4Address, help='IPv4 address for the UI and WebFig forwarding')
+    parser.add_argument('--port', type=int, help='HTTP port')
     parser.add_argument('--state', type=Path, default=Path.home() / '.local/share/mikrotik-lab-web')
     parser.add_argument('--image', type=Path, help='Official CHR 7.25.2 raw disk or ZIP')
+    parser.add_argument('--configure', action='store_true', help='Save and print settings without starting the lab')
+    parser.add_argument('--gateway-port', type=int, help='Loopback port for the bundled Gateway')
+    parser.add_argument('--default-bind', type=ipaddress.IPv4Address, default=ipaddress.IPv4Address('127.0.0.1'))
+    parser.add_argument('--topology', choices=('empty', 'enterprise'), help='Preset for an uninitialized topology')
+    parser.add_argument('--legacy-web-settings', type=Path, help='Import the former systemd settings on first run')
     args = parser.parse_args()
     os.umask(0o077)
-    server = ThreadingHTTPServer((args.bind, args.port), Handler)
+    state = args.state.resolve()
     try:
-        server.lab = Lab(args.state.resolve(), args.bind, args.image.resolve() if args.image else None)
+        store = LabStore(state)
+        store.seed('web', lambda: initial_web_settings(args.legacy_web_settings, str(args.default_bind)))
+        with store.transaction() as db:
+            db.execute('BEGIN IMMEDIATE')
+            config = store.read(db, 'web')
+            overrides = {'bind': str(args.bind) if args.bind else None, 'port': args.port,
+                         'gateway_port': args.gateway_port, 'preset': args.topology}
+            config.update({key: value for key, value in overrides.items() if value is not None})
+            min_port = 1 if args.configure else 0
+            if not min_port <= config['port'] <= 65535 or not 1 <= config.get('gateway_port', 8089) <= 65535:
+                raise ValueError('Invalid TCP port')
+            if any(value is not None for value in overrides.values()) and args.port != 0:
+                store.write(db, 'web', config)
+        if args.configure:
+            print(config['bind'], config['port'], config['preset'])
+            return
+        server = ThreadingHTTPServer((config['bind'], config['port']), Handler)
+        try:
+            server.lab = Lab(state, config['bind'], args.image.resolve() if args.image else None)
+        except Exception:
+            server.server_close()
+            raise
     except RUNTIME_ERRORS as exc:
         parser.exit(1, f'{exc}\n')
 
@@ -2005,7 +2198,7 @@ def main():
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, terminate)
-    print(f'MikroTik Lab Web: http://{args.bind}:{server.server_port}/', flush=True)
+    print(f'MikroTik Lab Web: http://{config["bind"]}:{server.server_port}/', flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
