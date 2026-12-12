@@ -68,7 +68,7 @@ def core_script(n):
     stp_prio = '0x1000' if n == 1 else '0x2000'
     pool = (100, 149) if n == 1 else (150, 199)
     ic = '10.0.12.1/30' if n == 1 else '10.0.12.2/30'
-    down_ports = [f'qsfp28-{i}-1' for i in range(2, 10)]  # порты 3..10 на Z1..Z8
+    down_ports = [f'qsfp28-{i}-1' for i in range(2, 17)] + ['sfp28-1', 'sfp28-2', 'sfp28-3']  # Z1..Z8 + R1..R10
     lines = [
         f'/system/identity/set name=CORE{n}',
         '/interface/bridge/add name=lo0',
@@ -139,19 +139,21 @@ def zone_script(z):
 
 
 def rack_script(r, z):
-    # CRS326-24S+2Q+: qsfpplus1-1(26)->Zone, sfp-sfpplus1..20 -> access VLAN 100+z
+    # CRS326-24S+2Q+: qsfpplus1-1(26)->CORE1, qsfpplus2-1(27)->CORE2
     vid = 100 + z
+    up = 'qsfpplus1-1,qsfpplus2-1'
     return ros([
         f'/system/identity/set name=R{r}-CRS326',
         '/interface/bridge/add name=br-rack vlan-filtering=no protocol-mode=rstp priority=0x8000',
-        '/interface/bridge/port/add bridge=br-rack interface=qsfpplus1-1 comment=Uplink',
+        '/interface/bridge/port/add bridge=br-rack interface=qsfpplus1-1 comment=to-CORE1',
+        '/interface/bridge/port/add bridge=br-rack interface=qsfpplus2-1 comment=to-CORE2',
         f'/interface/bridge/port/add bridge=br-rack interface=sfp-sfpplus1 pvid={vid} comment=Users',
         '/interface/bridge/port/add bridge=br-rack interface=sfp-sfpplus2 pvid=20 comment=Servers',
         '/interface/bridge/port/add bridge=br-rack interface=sfp-sfpplus3 pvid=911 comment=WiFi-AP',
-        '/interface/bridge/vlan/add bridge=br-rack vlan-ids=99 tagged=qsfpplus1-1,br-rack',
-        f'/interface/bridge/vlan/add bridge=br-rack vlan-ids={vid} tagged=qsfpplus1-1 untagged=sfp-sfpplus1',
-        '/interface/bridge/vlan/add bridge=br-rack vlan-ids=20 tagged=qsfpplus1-1 untagged=sfp-sfpplus2',
-        '/interface/bridge/vlan/add bridge=br-rack vlan-ids=911,912 tagged=qsfpplus1-1,sfp-sfpplus3',
+        f'/interface/bridge/vlan/add bridge=br-rack vlan-ids=99 tagged={up},br-rack',
+        f'/interface/bridge/vlan/add bridge=br-rack vlan-ids={vid} tagged={up} untagged=sfp-sfpplus1',
+        f'/interface/bridge/vlan/add bridge=br-rack vlan-ids=20 tagged={up} untagged=sfp-sfpplus2',
+        f'/interface/bridge/vlan/add bridge=br-rack vlan-ids=911,912 tagged={up},sfp-sfpplus3',
         '/interface/vlan/add name=mgmt99 vlan-id=99 interface=br-rack',
         f'/ip/address/add address=10.99.0.{20 + r}/24 interface=mgmt99',
         '/ip/route/add dst-address=0.0.0.0/0 gateway=10.99.0.1',
@@ -177,8 +179,8 @@ for z in range(1, 9):
 
 for r in range(1, 11):
     z = RACK_ZONE[r]
-    NODES.append((f'R{r}', 'router', 'CRS326-24S+2Q+', 27, 1100, 30 + (r - 1) * 95,
-                  f'Шкаф {r} -> Зона {z} (VLAN {100 + z}, MGMT 10.99.0.{20 + r})', rack_script(r, z), 128))
+    NODES.append((f'R{r}', 'router', 'CRS326-24S+2Q+', 27, 800, 980 + (r - 1) * 95,
+                  f'Шкаф ЦОД {r} -> CORE1+CORE2 (VLAN 20/99/{100 + z}, MGMT 10.99.0.{20 + r})', rack_script(r, z), 128))
 
 LINKS = [
     ('NAT1', 1, 'SW-WAN', 1),
@@ -192,11 +194,9 @@ for z in range(1, 9):
     LINKS.append(('CORE1', 2 + z, f'Z{z}', 2))  # qsfp28-(z+1)-1 -> qsfp28-1-1
     LINKS.append(('CORE2', 2 + z, f'Z{z}', 3))  # qsfp28-(z+1)-1 -> qsfp28-2-1
 
-zone_used = {z: 0 for z in range(1, 9)}
 for r in range(1, 11):
-    z = RACK_ZONE[r]
-    zone_used[z] += 1
-    LINKS.append((f'Z{z}', 3 + zone_used[z], f'R{r}', 26))  # sfp28-1/2 -> qsfpplus1-1
+    LINKS.append(('CORE1', 10 + r, f'R{r}', 26))  # порты 11..20 -> qsfpplus1-1
+    LINKS.append(('CORE2', 10 + r, f'R{r}', 27))  # порты 11..20 -> qsfpplus2-1
 
 
 def main():
