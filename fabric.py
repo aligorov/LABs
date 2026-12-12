@@ -1,7 +1,7 @@
 """Connect QEMU's Ethernet ports and forward browser traffic to WebFig."""
 
 import asyncio
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import fcntl
 import ipaddress
 import json
@@ -302,6 +302,7 @@ class Fabric:
         self.nat = {}
         self.web_servers = {}
         self.web_clients = {}
+        self.captures = {}
 
     def call(self, operation):
         return asyncio.run_coroutine_threadsafe(operation, self.loop).result(timeout=10)
@@ -395,6 +396,50 @@ class Fabric:
             peer = self.streams.get(endpoint)
             if peer and peer.transport.get_write_buffer_size() < 262144:
                 peer.writelines((header, frame))
+        if self.captures:
+            now_wall = time.time()
+            for cap in self.captures.values():
+                if cap['active'] and (local in cap['endpoints'] or bool(cap['endpoints'] & destinations)):
+                    cap['frames'].append((now_wall, frame))
+
+    async def capture_control(self, link_id, endpoints, action):
+        eps = set(endpoints)
+        if action == 'start':
+            cap = self.captures.get(link_id)
+            if not cap:
+                cap = {'endpoints': eps, 'frames': deque(maxlen=5000), 'active': True, 'started': time.time()}
+                self.captures[link_id] = cap
+            else:
+                cap['endpoints'] = eps
+                cap['active'] = True
+        elif action == 'stop':
+            if cap := self.captures.get(link_id):
+                cap['active'] = False
+        elif action == 'clear':
+            if cap := self.captures.get(link_id):
+                cap['frames'].clear()
+        cap = self.captures.get(link_id)
+        return {'active': bool(cap and cap['active']), 'count': len(cap['frames']) if cap else 0}
+
+    async def export_pcap(self, link_id):
+        cap = self.captures.get(link_id)
+        frames = list(cap['frames']) if cap else []
+        header = struct.pack('<IHHiIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1)
+        chunks = [header]
+        for ts, pkt in frames:
+            sec = int(ts)
+            usec = int((ts - sec) * 1_000_000)
+            incl = min(len(pkt), 65535)
+            chunks.append(struct.pack('<IIII', sec, usec, incl, len(pkt)))
+            chunks.append(pkt[:incl])
+        return b''.join(chunks)
+
+    async def capture_status(self):
+        return {
+            link_id: {'active': cap['active'], 'count': len(cap['frames'])}
+            for link_id, cap in self.captures.items()
+            if cap['active'] or cap['frames']
+        }
 
     async def listen(self, slot, port_numbers):
         ports = []

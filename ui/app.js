@@ -52,10 +52,12 @@ function tierOf(node) {
   if (kind !== 'router') return kind;
   const model = (node.model || '').toUpperCase();
   const name = (node.name || '').toUpperCase();
+  const info = modelById(node.model);
+  if (info?.wifiRadios?.length || /(?:^|-)(?:HAP|CAP|WAP|AX2|AX3|CHATEAU|AUDIENCE)/.test(model)) return 'wifi';
   if (model.startsWith('CRS520') || name.includes('CRS520')) return 'core';
   if (model.startsWith('CCR') || name.includes('CCR')) return 'transit';
   if (model.startsWith('CRS510') || name.includes('CRS510')) return 'zone';
-  if (model.startsWith('CRS326') || name.includes('CRS326')) return 'rack';
+  if (model.startsWith('CRS326') || model.startsWith('CRS328') || model.startsWith('CRS354') || name.includes('CRS326')) return 'rack';
   if (/^ISP\d/.test(name) || name.includes('ISP')) return 'isp';
   return 'router';
 }
@@ -64,7 +66,8 @@ const inventoryGroups = [
   { id: 'core', label: 'Ядро (CRS520)', symbol: 'router', match: (n) => tierOf(n) === 'core' },
   { id: 'transit', label: 'Транзит (CCR)', symbol: 'router', match: (n) => tierOf(n) === 'transit' },
   { id: 'zone', label: 'Зоны (CRS510)', symbol: 'router', match: (n) => tierOf(n) === 'zone' },
-  { id: 'rack', label: 'Шкафы (CRS326)', symbol: 'router', match: (n) => tierOf(n) === 'rack' },
+  { id: 'rack', label: 'Коммутаторы (CRS)', symbol: 'router', match: (n) => tierOf(n) === 'rack' },
+  { id: 'wifi', label: 'Wi-Fi / CAP (ax)', symbol: 'wifi', match: (n) => tierOf(n) === 'wifi' },
   { id: 'isp', label: 'Провайдеры (ISP)', symbol: 'router', match: (n) => tierOf(n) === 'isp' },
   { id: 'router', label: 'Другие CHR', symbol: 'router', match: (n) => kindOf(n) === 'router' && tierOf(n) === 'router' },
   { id: 'switch', label: 'Коммутаторы', symbol: 'switch', match: (n) => kindOf(n) === 'switch' },
@@ -138,7 +141,7 @@ const portLabel = (endpoint) => {
   return `${node.name} · ${portName(node, endpoint[1])}`;
 };
 const selectionIs = (type, id) => selected?.type === type && selected.id === id;
-const linkUp = (link) => [link.a, link.b].every(([id]) => nodeById(id)?.status === 'running');
+const linkUp = (link) => !link.disabled && [link.a, link.b].every(([id]) => nodeById(id)?.status === 'running');
 const hasPowerControls = (node) => ['router', 'pc'].includes(kindOf(node));
 const canStartNode = (node) => ['stopped', 'error'].includes(node.status);
 const canStopNode = (node) => ['running', 'starting', 'queued'].includes(node.status);
@@ -460,9 +463,11 @@ function applyTopologyHighlight(nodeId = hoveredNodeId) {
 function renderCables() {
   cables.innerHTML = lab.links.map((link) => {
     const path = curve(anchor(link.a, link.b), anchor(link.b, link.a));
+    const cap = lab.captures?.[link.id]?.active ? 'capturing' : '';
+    const stateCls = link.disabled ? 'disabled' : (linkUp(link) ? 'running' : '');
     return `<path class="cable" data-link="${link.id}" d="${path}" tabindex="0" role="button"
              aria-label="${portLabel(link.a)} — ${portLabel(link.b)}"></path>
-      <path class="cable-visible ${selectionIs('link', link.id) ? 'selected' : ''} ${linkUp(link) ? 'running' : ''}"
+      <path class="cable-visible ${selectionIs('link', link.id) ? 'selected' : ''} ${stateCls} ${cap}"
             data-link-visible="${link.id}" d="${path}" aria-hidden="true"></path>`;
   }).join('');
   applyTopologyHighlight(hoveredNodeId);
@@ -589,12 +594,27 @@ function renderDetails() {
   if (link) {
     const aNode = nodeById(link.a[0]);
     const bNode = nodeById(link.b[0]);
+    const cap = lab.captures?.[link.id] || { active: false, count: 0 };
+    const statusText = link.disabled
+      ? 'Разорван вручную (Link Down)'
+      : (linkUp(link) ? 'Активно (оба узла работают)' : 'Неактивно (узел выключен)');
     root.innerHTML = `<div class="details-banner"><span class="detail-icon">${icon('link')}</span>
-      <div><h3>Соединение</h3><p>${linkUp(link) ? 'Активно (оба узла работают)' : 'Неактивно (узел выключен)'}</p></div></div>
+      <div><h3>Соединение</h3><p>${statusText}</p></div></div>
       <ul class="port-list">
         <li><code>${escapeText(portLabel(link.a))}</code><a href="#node-${aNode.id}" data-focus-node="${aNode.id}">К устройству</a></li>
         <li><code>${escapeText(portLabel(link.b))}</code><a href="#node-${bNode.id}" data-focus-node="${bNode.id}">К устройству</a></li>
       </ul>
+      <div class="link-actions-box">
+        <button type="button" class="button ${link.disabled ? 'confirm' : 'light'}" data-link-toggle="${escapeText(link.id)}" data-disabled="${!link.disabled}">
+          ${link.disabled ? 'Восстановить линк (Link Up)' : 'Разорвать линк (Link Down)'}
+        </button>
+        <p class="form-note">${cap.active ? `Идёт запись трафика… пакетов: ${cap.count}` : `Буфер .pcap: ${cap.count} пакетов`}</p>
+        <button type="button" class="button ${cap.active ? 'light' : 'confirm'}" data-link-pcap="${cap.active ? 'stop' : 'start'}" data-link-id="${escapeText(link.id)}">
+          ${cap.active ? 'Остановить захват .pcap' : 'Начать захват трафика (.pcap)'}
+        </button>
+        ${cap.count ? `<a class="button light" href="/api/links/${encodeURIComponent(link.id)}/pcap" download="capture-${escapeText(link.id)}.pcap">Скачать .pcap (${cap.count})</a>
+          <button type="button" class="button light" data-link-pcap="clear" data-link-id="${escapeText(link.id)}">Очистить буфер .pcap</button>` : ''}
+      </div>
       <div class="detail-section"><button class="button delete-action" data-action="unlink">${icon('trash')}Удалить кабель</button></div>`;
     return;
   }
@@ -681,6 +701,7 @@ function renderDetails() {
         ${icon('terminal')}Консоль
       </button>
     </div>
+    ${running ? `<button class="button light details-action" style="margin-top:8px" data-action="capsman">${icon('wifi')}Wi-Fi / CAPsMAN</button>` : ''}
     <div class="detail-section">
       <h4>Доступ к устройству</h4>
       ${running ? `<div class="web-actions">${webfig}</div>
@@ -718,14 +739,19 @@ function renderDetails() {
           <button type="button" class="button-link" data-cli-clear="${node.id}">Очистить</button>
         </div>` : ''}
     </div>` : ''}
-    <div class="detail-section"><h4>Модель MikroTik</h4>
+    <div class="detail-section"><h4>Модель MikroTik и ресурсы</h4>
       <p class="device-model-label"></p>
       <p class="form-note device-model-note"></p>
-      <button class="button light details-action" data-action="model" ${canStart ? '' : 'disabled'}>Сменить модель</button>
+      <p class="form-note device-resources-note"></p>
+      <div class="action-pair" style="margin-top:6px">
+        <button class="button light details-action" data-action="model" ${canStart ? '' : 'disabled'}>Сменить модель</button>
+        <button class="button light details-action" data-action="resources" ${canStart ? '' : 'disabled'}>RAM / vCPU</button>
+      </div>
     </div>
-    <div class="detail-section"><h4>Прошивка CHR</h4>
+    <div class="detail-section"><h4>Прошивка CHR и пакеты (.npk)</h4>
       <p class="device-image-label"></p>
       <button class="button light details-action" data-action="image" ${canStart ? '' : 'disabled'}>Сменить прошивку</button>
+      <div class="node-packages-box" style="margin-top:8px"></div>
     </div>
     <div class="detail-section"><h4>Интерфейсы (${node.ports.length})</h4><ul class="port-list">${ports.join('')}</ul>
       <button class="button light details-action" data-action="ports" ${canStart ? '' : 'disabled'}>Настроить порты</button>
@@ -740,6 +766,26 @@ function renderDetails() {
   const modelLabel = node.modelInfo?.label || (modelOf(node) !== 'CHR' ? modelOf(node) : 'MikroTik CHR (произвольный)');
   root.querySelector('.device-model-label').textContent = modelLabel;
   root.querySelector('.device-model-note').textContent = node.modelInfo?.note || '';
+  const ramVal = node.ram || node.modelInfo?.defaultRam || 256;
+  const cpuVal = node.cpus || node.modelInfo?.defaultCpus || 1;
+  const radioList = node.modelInfo?.wifiRadios?.length ? ` · Wi-Fi: ${node.modelInfo.wifiRadios.join(', ')}` : '';
+  root.querySelector('.device-resources-note').textContent = `RAM: ${ramVal} МиБ · ${cpuVal} vCPU${radioList}`;
+  const pkgBox = root.querySelector('.node-packages-box');
+  if (pkgBox) {
+    const extraVersions = Object.entries(imageState.extraPackages || {});
+    const pkgNames = extraVersions.flatMap(([, items]) => items.map((p) => p.name));
+    const uniqPkgs = [...new Set(pkgNames)];
+    if (running && uniqPkgs.length) {
+      pkgBox.innerHTML = `<div class="winbox-field">
+        <select class="node-pkg-select" style="flex:1;min-width:0;height:30px;border:1px solid #ccd9e0;border-radius:6px;padding:0 6px;font-size:12px">
+          ${uniqPkgs.map((p) => `<option value="${escapeText(p)}">${escapeText(p)}.npk</option>`).join('')}
+        </select>
+        <button type="button" class="button light" data-install-pkg="${node.id}">Установить</button>
+      </div>`;
+    } else if (running) {
+      pkgBox.innerHTML = '<p class="form-note">Доп. пакеты (.npk) можно скачать в «Прошивки».</p>';
+    }
+  }
   const assignedImage = node.image || node.effectiveImage;
   const imgLabel = assignedImage
     ? `Образ: ${assignedImage}.img`
@@ -1340,6 +1386,16 @@ $('#toggle-compact-ports')?.addEventListener('click', () => {
   render();
 });
 
+for (const [btnId, cls] of [['#toggle-left-pane', 'collapse-left'], ['#toggle-right-pane', 'collapse-right']]) {
+  $(btnId)?.addEventListener('click', () => {
+    const ws = $('.workspace');
+    if (!ws) return;
+    const collapsed = ws.classList.toggle(cls);
+    $(btnId).classList.toggle('is-toggled', !collapsed);
+    window.setTimeout(sizeWorld, 180);
+  });
+}
+
 $('#auto-layout')?.addEventListener('click', () => { void autoLayout(); });
 
 async function autoLayout() {
@@ -1462,6 +1518,34 @@ $('#details').addEventListener('click', (event) => {
     select('link', portLink.dataset.inspectLink);
     return;
   }
+  const linkToggle = event.target.closest('[data-link-toggle]');
+  if (linkToggle) {
+    linkToggle.disabled = true;
+    void change(`/api/links/${encodeURIComponent(linkToggle.dataset.linkToggle)}/state`, 'PATCH', {
+      disabled: linkToggle.dataset.disabled === 'true',
+    }).catch(() => renderDetails());
+    return;
+  }
+  const pcapBtn = event.target.closest('[data-link-pcap]');
+  if (pcapBtn) {
+    pcapBtn.disabled = true;
+    void api(`/api/links/${encodeURIComponent(pcapBtn.dataset.linkId)}/pcap`, 'POST', {
+      action: pcapBtn.dataset.linkPcap,
+    }).then(() => poll()).catch((err) => { notify(err.message); renderDetails(); });
+    return;
+  }
+  const pkgBtn = event.target.closest('[data-install-pkg]');
+  if (pkgBtn) {
+    const nodeId = Number(pkgBtn.dataset.installPkg);
+    const pkg = pkgBtn.parentElement?.querySelector('.node-pkg-select')?.value;
+    if (!pkg) return;
+    pkgBtn.disabled = true;
+    void api(`/api/nodes/${nodeId}/packages`, 'POST', { package: pkg }, 30000)
+      .then((res) => notify(res.message || `Пакет ${pkg}.npk установлен, роутер перезагружается`))
+      .catch((err) => notify(err.message))
+      .finally(() => { pkgBtn.disabled = false; });
+    return;
+  }
   const button = event.target.closest('[data-action]');
   if (!button || !selected) return;
   if (button.dataset.action === 'unlink') {
@@ -1508,8 +1592,12 @@ async function performDeviceAction(id, action, trigger) {
     openPcNetwork(id);
     return;
   }
-  if (['name', 'ports', 'script', 'image', 'model'].includes(action)) {
+  if (['name', 'ports', 'script', 'image', 'model', 'resources'].includes(action)) {
     void openSettings(id, action);
+    return;
+  }
+  if (action === 'capsman') {
+    void openCapsmanDialog(id);
     return;
   }
   if (action === 'copy-winbox') {
@@ -2156,18 +2244,27 @@ function parseNewChoice(value) {
 
 function populateKindSelect(selectedValue = 'model:CHR') {
   const select = $('#new-kind');
-  const routerGroup = document.createElement('optgroup');
-  routerGroup.label = 'Модели MikroTik (CHR)';
-  const models = modelCatalog.length ? modelCatalog : [{ id: 'CHR', label: 'MikroTik CHR', ports: 3, prefix: 'CHR', note: kinds.router.note }];
+  const models = modelCatalog.length ? modelCatalog : [{ id: 'CHR', label: 'MikroTik CHR', category: 'CHR / x86', ports: 3, prefix: 'CHR', note: kinds.router.note }];
+  const byCategory = new Map();
   for (const m of models) {
-    routerGroup.append(new Option(m.label, `model:${m.id}`));
+    const cat = m.category || 'Модели MikroTik (CHR)';
+    if (!byCategory.has(cat)) byCategory.set(cat, []);
+    byCategory.get(cat).push(m);
+  }
+  const groups = [];
+  for (const [cat, items] of byCategory.entries()) {
+    const grp = document.createElement('optgroup');
+    grp.label = cat;
+    for (const m of items) grp.append(new Option(m.label, `model:${m.id}`));
+    groups.push(grp);
   }
   const infraGroup = document.createElement('optgroup');
   infraGroup.label = 'Сеть и тесты';
   for (const kind of ['switch', 'nat', 'pc']) {
     infraGroup.append(new Option(kinds[kind].label, kind));
   }
-  select.replaceChildren(routerGroup, infraGroup);
+  groups.push(infraGroup);
+  select.replaceChildren(...groups);
   select.value = selectedValue;
   if (!select.value) select.value = `model:${models[0].id}`;
 }
@@ -2193,12 +2290,16 @@ function bindPaletteItem(palette) {
 function renderModelPalette() {
   const host = $('#model-palette-items');
   if (!host || !modelCatalog.length) return;
-  host.innerHTML = modelCatalog.map((m) => `
+  host.innerHTML = modelCatalog.map((m) => {
+    const sym = m.wifiRadios?.length ? 'wifi' : ((m.category || '').includes('CRS') ? 'switch' : 'router');
+    const cls = m.wifiRadios?.length ? 'wifi' : '';
+    return `
     <button type="button" class="palette" data-kind="router" data-model="${escapeText(m.id)}" draggable="true" aria-label="Добавить ${escapeText(m.id)}">
-      <span class="palette-icon"><svg><use href="#i-router"></use></svg></span>
+      <span class="palette-icon ${cls}"><svg><use href="#i-${sym}"></use></svg></span>
       <span>${escapeText(m.id === 'CHR' ? 'MikroTik CHR' : `${m.id} (${m.ports}п)`)}</span>
       <svg class="grip"><use href="#i-grip"></use></svg>
-    </button>`).join('');
+    </button>`;
+  }).join('');
   for (const palette of host.querySelectorAll('.palette[data-kind]')) bindPaletteItem(palette);
 }
 
@@ -2239,7 +2340,7 @@ function setNewKind(choiceValue) {
     const specs = profile?.specs;
     if (specs) {
       specsBox.hidden = false;
-      specsBox.innerHTML = `<span><strong>Порты:</strong> ${escapeText(specs.realPorts)}</span><span><strong>Чип:</strong> ${escapeText(specs.switchChip)}</span>`;
+      specsBox.innerHTML = `<span><strong>Порты:</strong> ${escapeText(specs.realPorts)}</span><span><strong>Чип:</strong> ${escapeText(specs.switchChip)}</span><span><strong>Ресурсы:</strong> ${profile.defaultRam || 256} МиБ / ${profile.defaultCpus || 1} vCPU</span>${profile.wifiRadios?.length ? `<span><strong>Wi-Fi:</strong> ${escapeText(profile.wifiRadios.join(', '))}</span>` : ''}`;
     } else {
       specsBox.hidden = true;
       specsBox.innerHTML = '';
@@ -2362,7 +2463,7 @@ $('#fit').addEventListener('click', () => {
   sizeWorld();
   viewport.scrollTo(0, 0);
 });
-new ResizeObserver(sizeWorld).observe(viewport);
+new ResizeObserver(() => window.requestAnimationFrame(sizeWorld)).observe(viewport);
 void poll();
 
 async function openSettings(id, mode) {
@@ -2370,7 +2471,14 @@ async function openSettings(id, mode) {
   const dialog = $('#node-settings');
   dialog.dataset.id = id;
   dialog.dataset.mode = mode;
-  const titles = { name: 'Редактировать устройство', ports: 'Порты', script: 'Скрипт запуска', image: 'Смена прошивки CHR', model: 'Модель MikroTik' };
+  const titles = {
+    name: 'Редактировать устройство',
+    ports: 'Порты',
+    script: 'Скрипт запуска',
+    image: 'Смена прошивки CHR',
+    model: 'Модель MikroTik',
+    resources: 'Ресурсы (RAM и vCPU)',
+  };
   $('#settings-title').textContent = `${node.name} · ${titles[mode]}`;
   $('#settings-identity').hidden = mode !== 'name';
   const name = $('#settings-name-input');
@@ -2381,10 +2489,12 @@ async function openSettings(id, mode) {
   $('#settings-script').hidden = mode !== 'script';
   $('#settings-image').hidden = mode !== 'image';
   $('#settings-model').hidden = mode !== 'model';
+  if ($('#settings-resources')) $('#settings-resources').hidden = mode !== 'resources';
   $('#settings-error').hidden = true;
   $('#script-content').value = node.script || '';
   if (mode === 'ports') {
-    $('#port-choices').innerHTML = Array.from({ length: 27 }, (_, index) => {
+    const portMax = Math.max(27, ...(node.ports || [1]), 54);
+    $('#port-choices').innerHTML = Array.from({ length: portMax }, (_, index) => {
       const port = index + 1;
       const link = linkAt([id, port]);
       return `<label class="port-choice"><input type="checkbox" value="${port}"
@@ -2412,7 +2522,20 @@ async function openSettings(id, mode) {
     if (!modelCatalog.length) await refreshModels();
     const select = $('#settings-model-select');
     const cur = modelOf(node) || 'CHR';
-    select.replaceChildren(...modelCatalog.map((m) => new Option(m.label, m.id, false, m.id === cur)));
+    const byCat = new Map();
+    for (const m of modelCatalog) {
+      const c = m.category || 'Модели MikroTik';
+      if (!byCat.has(c)) byCat.set(c, []);
+      byCat.get(c).push(m);
+    }
+    const grps = [];
+    for (const [c, items] of byCat.entries()) {
+      const og = document.createElement('optgroup');
+      og.label = c;
+      for (const m of items) og.append(new Option(m.label, m.id, false, m.id === cur));
+      grps.push(og);
+    }
+    select.replaceChildren(...grps);
     select.value = cur;
     const syncNote = () => {
       const m = modelById(select.value);
@@ -2420,6 +2543,11 @@ async function openSettings(id, mode) {
     };
     select.onchange = syncNote;
     syncNote();
+  }
+  if (mode === 'resources') {
+    const m = modelById(modelOf(node) || 'CHR');
+    $('#settings-ram-select').value = String(node.ram || m?.defaultRam || 256);
+    $('#settings-cpus-select').value = String(node.cpus || m?.defaultCpus || 1);
   }
   dialog.showModal();
   if (mode === 'name') name.select();
@@ -2446,6 +2574,9 @@ $('#settings-form').addEventListener('submit', async (event) => {
       break;
     case 'model':
       settings = { model: $('#settings-model-select').value };
+      break;
+    case 'resources':
+      settings = { ram: Number($('#settings-ram-select').value), cpus: Number($('#settings-cpus-select').value) };
       break;
     default:
       settings = { script: $('#script-content').value };
@@ -2685,6 +2816,18 @@ function renderImagesDialog() {
       </div>
     </div>`;
   }).join('') || '<p class="form-note">Нет загруженных образов. Скачайте прошивку выше или загрузите файл .img / .zip.</p>';
+
+  const pkgHost = $('#extra-packages-list');
+  if (pkgHost) {
+    const entries = Object.entries(imageState.extraPackages || {});
+    pkgHost.innerHTML = entries.length ? entries.map(([ver, pkgs]) => `
+      <div class="image-card">
+        <div style="width:100%">
+          <strong>Пакеты для RouterOS ${escapeText(ver)}</strong>
+          <div class="port-badge-row">${pkgs.map((p) => `<code>${escapeText(p.name)} (${formatBytes(p.size)})</code>`).join('')}</div>
+        </div>
+      </div>`).join('') : '<p class="form-note">Дополнительные пакеты пока не скачаны. Укажите версию (например 7.26rc2) выше.</p>';
+  }
 }
 
 async function refreshImages(force = false) {
@@ -2700,8 +2843,10 @@ function scheduleImagePoll() {
   if (!imagesDialog.open) return;
   const active = (imageState.downloads || []).some((item) => ['downloading', 'extracting'].includes(item.status));
   if (active) {
-    imagePollTimer = window.setTimeout(() => { void refreshImages(false).catch(() => {});
-void refreshModels().catch(() => {}); }, 900);
+    imagePollTimer = window.setTimeout(() => {
+      void refreshImages(false).catch(() => {});
+      void refreshModels().catch(() => {});
+    }, 900);
   }
 }
 
@@ -2729,6 +2874,22 @@ $('#custom-image-form').addEventListener('submit', async (event) => {
     await api('/api/images/download', 'POST', { version: versionText, channel: 'custom' });
     input.value = '';
     imagesStatus(`Запущена загрузка CHR ${versionText}…`);
+    await refreshImages(false);
+  } catch (error) {
+    imagesStatus(error.message, true);
+  }
+});
+
+$('#extra-packages-form')?.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const input = $('#extra-packages-version');
+  const ver = input.value.trim();
+  if (!ver) return;
+  imagesStatus(`Скачиваем all_packages-x86-${ver}.zip (wireless, container, dude, iot)…`);
+  try {
+    await api('/api/images/packages/download', 'POST', { version: ver }, 120000);
+    input.value = '';
+    imagesStatus(`Доп. пакеты для ${ver} скачаны и готовы к установке в Инспекторе CHR.`);
     await refreshImages(false);
   } catch (error) {
     imagesStatus(error.message, true);
@@ -2818,6 +2979,14 @@ function renderMcpDialog(cfg) {
     ? { url: httpUrl, headers: { Authorization: `Bearer ${cfg.token}` } }
     : { url: httpUrl };
   $('#mcp-client-json').value = JSON.stringify({ mcpServers: { 'mikrotik-lab': serverEntry } }, null, 2);
+  const gwBtn = $('#mcp-gateway-dashboard');
+  if (gwBtn) gwBtn.hidden = !cfg.gatewayReady;
+  const gwStatus = $('#mcp-gateway-status');
+  if (gwStatus) {
+    gwStatus.textContent = cfg.gatewayReady
+      ? `Rust mikrotik-mcp-gateway активен: ${cfg.gatewayToolsCount} инструментов MikroTik + инструменты стенда объединены на /mcp.`
+      : 'Встроенный MCP-сервер активен (бинарник mikrotik-mcp-gateway не запущен — используются встроенные инструменты).';
+  }
 
   const routers = lab.nodes.filter((node) => kindOf(node) === 'router' && node.status === 'running');
   $('#mcp-routers-list').innerHTML = routers.length ? routers.map((node) => `
@@ -2878,3 +3047,296 @@ mcpDialog.addEventListener('click', (event) => {
 
 void refreshImages(false).catch(() => {});
 void refreshModels().catch(() => {});
+
+const capsmanDialog = $('#capsman-dialog');
+let capsmanSlot = null;
+let capsmanState = null;
+
+function capsmanRouters() {
+  return lab.nodes.filter((n) => kindOf(n) === 'router' && n.status === 'running');
+}
+
+function populateCapsmanSelect(preferredSlot = null) {
+  const sel = $('#capsman-router-select');
+  if (!sel) return null;
+  const routers = capsmanRouters();
+  sel.replaceChildren(...routers.map((n) => new Option(`${n.name} (slot ${n.id}${n.model && n.model !== 'CHR' ? ` · ${n.model}` : ''})`, String(n.id))));
+  if (!routers.length) {
+    capsmanSlot = null;
+    return null;
+  }
+  const target = routers.some((n) => n.id === preferredSlot) ? preferredSlot : routers[0].id;
+  sel.value = String(target);
+  capsmanSlot = target;
+  return target;
+}
+
+function capsmanListHtml(section, items, formatFn) {
+  if (!items || !items.length) return '<p class="form-note">Профили не настроены</p>';
+  return `<div class="capsman-items">${items.map((item) => {
+    const id = item['.id'] || item.id || '';
+    const title = item.name || item.ssid || item['supported-bands'] || id || 'запись';
+    const meta = formatFn(item);
+    return `<div class="capsman-row">
+      <div><strong>${escapeText(title)}</strong>${meta ? `<small>${escapeText(meta)}</small>` : ''}</div>
+      ${id ? `<button type="button" class="mini-icon-btn" data-capsman-remove="${escapeText(section)}" data-id="${escapeText(id)}" title="Удалить">${icon('trash')}</button>` : ''}
+    </div>`;
+  }).join('')}</div>`;
+}
+
+function renderCapsmanDialog() {
+  const body = $('#capsman-body');
+  if (!body) return;
+  if (!capsmanSlot) {
+    body.innerHTML = '<p class="form-note">Нет запущенных роутеров CHR. Запустите минимум один роутер (например контроллер CAPsMAN или точку доступа), затем нажмите «Обновить».</p>';
+    return;
+  }
+  if (!capsmanState) {
+    body.innerHTML = '<p class="form-note">Загружаем состояние /interface/wifi с роутера…</p>';
+    return;
+  }
+  if (capsmanState.error) {
+    body.innerHTML = `<p class="form-error">${escapeText(capsmanState.error)}</p>`;
+    return;
+  }
+  const mgr = capsmanState.capsman || {};
+  const cap = capsmanState.cap || {};
+  const mgrEnabled = mgr.enabled === true || mgr.enabled === 'true' || mgr.enabled === 'yes';
+  const capEnabled = cap.enabled === true || cap.enabled === 'true' || cap.enabled === 'yes';
+  const remoteCaps = capsmanState.remoteCap || [];
+  const regs = capsmanState.registrations || [];
+  const radios = capsmanState.radios || [];
+  const secList = capsmanState.security || [];
+  const chList = capsmanState.channel || [];
+  const dpList = capsmanState.datapath || [];
+  const cfgList = capsmanState.configuration || [];
+  const provList = capsmanState.provisioning || [];
+  const bridgeNames = (capsmanState.bridges || []).map((b) => (typeof b === 'string' ? b : b?.name)).filter(Boolean);
+  const node = nodeById(capsmanSlot);
+
+  body.innerHTML = `
+    <div class="capsman-hero">
+      <div>
+        <strong>Контроллер CAPsMAN · ${escapeText(node?.name || `slot ${capsmanSlot}`)}</strong>
+        <p class="form-note" style="margin:3px 0 0">Официальная схема RouterOS v7 <code>/interface/wifi</code> (Wave2 / Wi-Fi 6 ax, VLAN datapath, 802.11r FT, CapsMAN auto-provisioning).</p>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button type="button" class="button confirm" data-capsman-preset="enterprise">Развернуть Сквозной Wi-Fi (VLAN 911–912)</button>
+      </div>
+    </div>
+    <p id="capsman-feedback" class="form-note" hidden style="margin:8px 0"></p>
+    <div class="capsman-grid">
+      <div class="capsman-card">
+        <h4>CAPsMAN Manager <span class="badge ${mgrEnabled ? '' : 'warn'}">${mgrEnabled ? 'Включён' : 'Выключен'}</span></h4>
+        <small class="form-note">Интерфейсы: ${escapeText(mgr.interfaces || 'all')} · Сертификат CA: ${escapeText(mgr['ca-certificate'] || 'auto')}</small>
+        <div class="action-pair" style="margin-top:8px">
+          <button type="button" class="button ${mgrEnabled ? 'light' : 'confirm'}" data-capsman-mgr="${!mgrEnabled}">
+            ${mgrEnabled ? 'Выключить CAPsMAN' : 'Включить CAPsMAN (ca=auto)'}
+          </button>
+        </div>
+        <div style="margin-top:10px">
+          <strong>Remote CAPs (${remoteCaps.length}) · Клиенты (${regs.length})</strong>
+          ${capsmanListHtml('remote', remoteCaps, (r) => `${r.identity || ''} · ${r.address || ''} · ${r.state || ''}`)}
+          ${regs.length ? `<small class="form-note">Подключённые клиенты: ${escapeText(regs.map((x) => `${x['mac-address'] || ''} (${x.ssid || ''})`).join(', '))}</small>` : ''}
+        </div>
+      </div>
+
+      <div class="capsman-card">
+        <h4>CAP Client (Точка доступа) <span class="badge ${capEnabled ? '' : 'warn'}">${capEnabled ? 'CAP активен' : 'Локально'}</span></h4>
+        <small class="form-note">Discovery: ${escapeText(cap['discovery-interfaces'] || '—')} · CAPsMAN IP: ${escapeText(cap['caps-man-addresses'] || 'auto')}</small>
+        <form class="capsman-form" data-capsman-form="set_cap">
+          <div class="capsman-form-row">
+            <label>Discovery iface <input name="discovery-interfaces" value="${escapeText(cap['discovery-interfaces'] || 'bridge')}" placeholder="bridge,ether1"></label>
+            <label>CAPsMAN IP <input name="caps-man-addresses" value="${escapeText(cap['caps-man-addresses'] || '')}" placeholder="10.99.0.1"></label>
+          </div>
+          <div class="action-pair">
+            <button type="submit" class="button light" data-cap-enable="true">Включить CAP</button>
+            <button type="submit" class="button light" data-cap-enable="false">Отключить CAP</button>
+          </div>
+        </form>
+        <small class="form-note" style="display:block;margin-top:8px">Локальные радиоинтерфейсы: ${radios.length ? escapeText(radios.map((r) => `${r.name}${r.disabled === 'true' ? ' (off)' : ''}`).join(', ')) : 'нет локального Wi-Fi чипа (CHR — режим CAPsMAN контроллера)'}</small>
+      </div>
+
+      <div class="capsman-card">
+        <h4>Security (/interface/wifi/security)</h4>
+        ${capsmanListHtml('security', secList, (s) => `auth: ${s['authentication-types'] || '—'}${s.ft === 'true' ? ' · 802.11r FT' : ''}`)}
+        <form class="capsman-form" data-capsman-form="add_security">
+          <div class="capsman-form-row">
+            <input name="name" placeholder="имя (sec-corp)" required>
+            <input name="passphrase" placeholder="WPA2/WPA3 пароль" required>
+          </div>
+          <div class="capsman-form-row">
+            <select name="authentication-types"><option value="wpa2-psk,wpa3-psk">WPA2 + WPA3 PSK</option><option value="wpa3-psk">WPA3-PSK only</option><option value="wpa2-psk">WPA2-PSK</option></select>
+            <label style="margin:0;display:flex;align-items:center;gap:6px"><input type="checkbox" name="ft" checked style="width:auto;margin:0"> 802.11r FT</label>
+          </div>
+          <button type="submit" class="button light">Добавить Security</button>
+        </form>
+      </div>
+
+      <div class="capsman-card">
+        <h4>Channel (/interface/wifi/channel)</h4>
+        ${capsmanListHtml('channel', chList, (c) => `${c.band || 'auto'} · width: ${c.width || 'auto'}`)}
+        <form class="capsman-form" data-capsman-form="add_channel">
+          <div class="capsman-form-row">
+            <input name="name" placeholder="имя (ch-5g-ax)" required>
+            <select name="band"><option value="5ghz-ax">5 GHz AX</option><option value="2ghz-ax">2.4 GHz AX</option><option value="5ghz-ac">5 GHz AC</option></select>
+            <select name="width"><option value="20/40/80mhz">20/40/80 MHz</option><option value="20/40mhz">20/40 MHz</option><option value="20mhz">20 MHz</option></select>
+          </div>
+          <button type="submit" class="button light">Добавить Channel</button>
+        </form>
+      </div>
+
+      <div class="capsman-card">
+        <h4>Datapath (/interface/wifi/datapath)</h4>
+        ${capsmanListHtml('datapath', dpList, (d) => `bridge: ${d.bridge || '—'} · VLAN: ${d['vlan-id'] || 'untagged'}${d['client-isolation'] === 'true' ? ' · изоляция' : ''}`)}
+        <form class="capsman-form" data-capsman-form="add_datapath">
+          <div class="capsman-form-row">
+            <input name="name" placeholder="имя (dp-staff)" required>
+            <input name="bridge" value="${escapeText(bridgeNames[0] || 'bridge')}" placeholder="bridge">
+            <input name="vlan-id" type="number" min="1" max="4094" placeholder="VLAN ID">
+          </div>
+          <label style="margin:0;display:flex;align-items:center;gap:6px"><input type="checkbox" name="client-isolation" style="width:auto;margin:0"> Изоляция клиентов (Guest)</label>
+          <button type="submit" class="button light">Добавить Datapath</button>
+        </form>
+      </div>
+
+      <div class="capsman-card">
+        <h4>Configuration (/interface/wifi/configuration)</h4>
+        ${capsmanListHtml('configuration', cfgList, (c) => `SSID: ${c.ssid || '—'} · sec: ${c.security || '—'} · dp: ${c.datapath || '—'}`)}
+        <form class="capsman-form" data-capsman-form="add_configuration">
+          <div class="capsman-form-row">
+            <input name="name" placeholder="имя (cfg-corp)" required>
+            <input name="ssid" placeholder="SSID сети" required>
+          </div>
+          <div class="capsman-form-row">
+            <select name="security">${secList.length ? secList.map((s) => `<option value="${escapeText(s.name)}">${escapeText(s.name)}</option>`).join('') : '<option value="">— security —</option>'}</select>
+            <select name="datapath">${dpList.length ? dpList.map((d) => `<option value="${escapeText(d.name)}">${escapeText(d.name)}</option>`).join('') : '<option value="">— datapath —</option>'}</select>
+            <select name="channel">${chList.length ? chList.map((c) => `<option value="${escapeText(c.name)}">${escapeText(c.name)}</option>`).join('') : '<option value="">— channel —</option>'}</select>
+          </div>
+          <button type="submit" class="button light">Добавить Configuration</button>
+        </form>
+      </div>
+
+      <div class="capsman-card">
+        <h4>Provisioning (/interface/wifi/provisioning)</h4>
+        ${capsmanListHtml('provisioning', provList, (p) => `${p['supported-bands'] || 'all'} -> ${p['master-configuration'] || '—'}${p['slave-configurations'] ? ` + [${p['slave-configurations']}]` : ''}`)}
+        <form class="capsman-form" data-capsman-form="add_provisioning">
+          <div class="capsman-form-row">
+            <select name="supported-bands"><option value="5ghz-ax">5 GHz AX</option><option value="2ghz-ax">2.4 GHz AX</option><option value="5ghz-ac">5 GHz AC</option></select>
+            <select name="master-configuration">${cfgList.length ? cfgList.map((c) => `<option value="${escapeText(c.name)}">${escapeText(c.name)}</option>`).join('') : '<option value="">— master cfg —</option>'}</select>
+          </div>
+          <div class="capsman-form-row">
+            <input name="slave-configurations" placeholder="slave cfg (опционально, через запятую)">
+            <input name="name-format" value="%I-wifi" placeholder="%I-wifi">
+          </div>
+          <button type="submit" class="button light">Добавить Provisioning</button>
+        </form>
+      </div>
+    </div>`;
+}
+
+async function loadCapsmanState() {
+  if (!capsmanSlot) {
+    renderCapsmanDialog();
+    return;
+  }
+  capsmanState = null;
+  renderCapsmanDialog();
+  try {
+    capsmanState = await api(`/api/nodes/${capsmanSlot}/capsman`, 'GET', null, 18000);
+  } catch (err) {
+    capsmanState = { error: err.message };
+  }
+  if (capsmanDialog?.open) renderCapsmanDialog();
+}
+
+async function openCapsmanDialog(preferredSlot = null) {
+  populateCapsmanSelect(preferredSlot);
+  capsmanDialog?.showModal();
+  await loadCapsmanState();
+}
+
+$('#capsman-button')?.addEventListener('click', () => {
+  const preferred = selected?.type === 'node' ? selected.id : null;
+  void openCapsmanDialog(preferred);
+});
+$('#capsman-router-select')?.addEventListener('change', (e) => {
+  capsmanSlot = Number(e.target.value);
+  void loadCapsmanState();
+});
+$('#capsman-refresh')?.addEventListener('click', () => { void loadCapsmanState(); });
+
+capsmanDialog?.addEventListener('click', async (event) => {
+  const presetBtn = event.target.closest('[data-capsman-preset]');
+  if (presetBtn && capsmanSlot) {
+    presetBtn.disabled = true;
+    try {
+      const res = await api(`/api/nodes/${capsmanSlot}/capsman`, 'POST', { action: 'preset_enterprise_wifi' }, 25000);
+      capsmanState = res.state || await api(`/api/nodes/${capsmanSlot}/capsman`);
+      renderCapsmanDialog();
+      notify('Сквозной Wi-Fi CAPsMAN (VLAN 911/912, 802.11r) развёрнут');
+    } catch (err) {
+      notify(err.message);
+      presetBtn.disabled = false;
+    }
+    return;
+  }
+  const mgrBtn = event.target.closest('[data-capsman-mgr]');
+  if (mgrBtn && capsmanSlot) {
+    mgrBtn.disabled = true;
+    try {
+      const res = await api(`/api/nodes/${capsmanSlot}/capsman`, 'POST', {
+        action: 'set_capsman',
+        enabled: mgrBtn.dataset.capsmanMgr === 'true',
+      }, 18000);
+      capsmanState = res.state || await api(`/api/nodes/${capsmanSlot}/capsman`);
+      renderCapsmanDialog();
+    } catch (err) {
+      notify(err.message);
+      mgrBtn.disabled = false;
+    }
+    return;
+  }
+  const remBtn = event.target.closest('[data-capsman-remove]');
+  if (remBtn && capsmanSlot) {
+    remBtn.disabled = true;
+    try {
+      const res = await api(`/api/nodes/${capsmanSlot}/capsman`, 'POST', {
+        action: 'remove_item',
+        section: remBtn.dataset.capsmanRemove,
+        id: remBtn.dataset.id,
+      }, 15000);
+      capsmanState = res.state || await api(`/api/nodes/${capsmanSlot}/capsman`);
+      renderCapsmanDialog();
+    } catch (err) {
+      notify(err.message);
+      remBtn.disabled = false;
+    }
+  }
+});
+
+capsmanDialog?.addEventListener('submit', async (event) => {
+  const form = event.target.closest('[data-capsman-form]');
+  if (!form || !capsmanSlot) return;
+  event.preventDefault();
+  const action = form.dataset.capsmanForm;
+  const payload = { action };
+  for (const el of form.elements) {
+    if (!el.name) continue;
+    if (el.type === 'checkbox') payload[el.name] = el.checked;
+    else if (el.value !== '') payload[el.name] = el.value;
+  }
+  if (action === 'set_cap') {
+    const submitter = event.submitter;
+    payload.enabled = submitter?.dataset.capEnable === 'true';
+  }
+  if (action === 'add_security') payload['ft-over-ds'] = !!payload.ft;
+  try {
+    const res = await api(`/api/nodes/${capsmanSlot}/capsman`, 'POST', payload, 18000);
+    capsmanState = res.state || await api(`/api/nodes/${capsmanSlot}/capsman`);
+    renderCapsmanDialog();
+    notify('Настройка Wi-Fi / CAPsMAN применена');
+  } catch (err) {
+    notify(err.message);
+  }
+});

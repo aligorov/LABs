@@ -68,6 +68,8 @@ class ImageManager:
         self.state = state
         self.directory = state / 'images'
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.packages_dir = self.directory / 'packages'
+        self.packages_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.settings_path = self.directory / '.settings.json'
         self.lock = threading.RLock()
         self.downloads = {}
@@ -597,3 +599,69 @@ class ImageManager:
         if state['status'] != 'done':
             raise RuntimeError(state['error'] or f'Не удалось скачать CHR {version}')
         return self.get_image_path(target_id), target_id
+
+    def list_extra_packages(self):
+        out = {}
+        if not self.packages_dir.is_dir():
+            return out
+        for vdir in sorted(self.packages_dir.iterdir()):
+            if vdir.is_dir() and VERSION_RE.fullmatch(vdir.name):
+                pkgs = []
+                for npk in sorted(vdir.glob('*.npk')):
+                    stem = npk.stem
+                    short = stem.removesuffix(f'-{vdir.name}')
+                    pkgs.append({'name': short, 'filename': npk.name, 'size': npk.stat().st_size})
+                if pkgs:
+                    out[vdir.name] = pkgs
+        return out
+
+    def ensure_extra_packages(self, version):
+        version = (version or '').strip()
+        if not VERSION_RE.fullmatch(version):
+            raise ImageError('Некорректная версия RouterOS для пакетов (например 7.26rc2)')
+        vdir = self.packages_dir / version
+        if vdir.is_dir() and any(vdir.glob('*.npk')):
+            return vdir
+        url = f'https://download.mikrotik.com/routeros/{version}/all_packages-x86-{version}.zip'
+        tmp_zip = self.packages_dir / f'.all-{version}.zip.tmp'
+        tmp_dir = self.packages_dir / f'.{version}.tmp'
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': 'MikroTik-Lab/1.0'})
+            try:
+                with urllib.request.urlopen(req, timeout=45) as resp, tmp_zip.open('wb') as out:
+                    shutil.copyfileobj(resp, out, 128 * 1024)
+            except urllib.error.HTTPError as exc:
+                raise ImageError(f'Архив пакетов all_packages-x86-{version}.zip не найден (HTTP {exc.code})') from exc
+            except (OSError, TimeoutError, urllib.error.URLError) as exc:
+                raise ImageError(f'Не удалось скачать пакеты {version}: {exc}') from exc
+            try:
+                with ZipFile(tmp_zip) as archive:
+                    for member in archive.infolist():
+                        base = Path(member.filename).name
+                        if not member.is_dir() and base.endswith('.npk') and re.fullmatch(r'[A-Za-z0-9._-]+\.npk', base):
+                            with archive.open(member) as src, (tmp_dir / base).open('wb') as dst:
+                                shutil.copyfileobj(src, dst, 128 * 1024)
+            except BadZipFile as exc:
+                raise ImageError('Повреждён ZIP-архив all_packages') from exc
+            if not any(tmp_dir.glob('*.npk')):
+                raise ImageError('В архиве all_packages нет .npk файлов')
+            shutil.rmtree(vdir, ignore_errors=True)
+            tmp_dir.replace(vdir)
+            return vdir
+        finally:
+            tmp_zip.unlink(missing_ok=True)
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def get_package_file(self, version, pkg_name):
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,40}', pkg_name or ''):
+            raise ImageError('Некорректное имя пакета RouterOS')
+        vdir = self.ensure_extra_packages(version)
+        exact = vdir / f'{pkg_name}-{version}.npk'
+        if exact.is_file():
+            return exact
+        for candidate in vdir.glob(f'{pkg_name}-*.npk'):
+            if candidate.is_file():
+                return candidate
+        raise ImageError(f'Пакет {pkg_name} для RouterOS {version} не найден (доступны: {", ".join(p.stem for p in sorted(vdir.glob("*.npk")))})', 404)

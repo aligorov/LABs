@@ -168,13 +168,19 @@ class RouterConsole:
         else:
             raise RuntimeError(f'{self.node}: CHR не обнаружил {len(interfaces)} Ethernet-интерфейсов')
 
-        for name, mac in interfaces.items():
-            same = f'[/interface/ethernet/find where mac-address="{mac.upper()}" and name!="{name}"]'
-            self.expect(f':do {{ :if ([:len {same}] > 0) do={{ /interface/ethernet/set {same} '
-                        f'name="lab-move-{name}" }}; :put "LAB-OK" }}', 'LAB-OK')
-        for name, mac in interfaces.items():
-            target = f'[/interface/ethernet/find where mac-address="{mac.upper()}"]'
-            self.expect(f':do {{ /interface/ethernet/set {target} name="{name}"; :put "LAB-OK" }}', 'LAB-OK')
+        self.expect(':do { :local d 0; :foreach i in=[/interface/ethernet/find where mac-address~"52:54:00:FE:"] '
+                    'do={ :set d ($d + 1); /interface/ethernet/set $i name=("lab-dummy-" . $d) disabled=yes }; '
+                    ':put "LAB-OK" }', 'LAB-OK')
+        self.expect(':do { :local n 0; :foreach i in=[/interface/ethernet/find where !(mac-address~"52:54:00:FE:")] '
+                    'do={ :set n ($n + 1); /interface/ethernet/set $i name=("lab-tmp-" . $n) }; '
+                    ':put "LAB-OK" }', 'LAB-OK')
+        items = list(interfaces.items())
+        for start in range(0, len(items), 10):
+            batch = '; '.join(
+                f'/interface/ethernet/set [find mac-address="{mac.upper()}"] name="{name}"'
+                for name, mac in items[start:start + 10]
+            )
+            self.expect(f':do {{ {batch}; :put "LAB-OK" }}', 'LAB-OK')
 
     def enable_management(self, tls=True):
         commands = [

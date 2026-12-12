@@ -155,6 +155,23 @@ find "$INSTALL_DIR" -name '._*' -delete
 chown -R root:root "$INSTALL_DIR"
 chmod 755 "$INSTALL_DIR" "$INSTALL_DIR/start-web.sh" "$INSTALL_DIR/ssh-askpass.sh"
 
+mkdir -p "$INSTALL_DIR/bin"
+GW_BIN="$INSTALL_DIR/bin/mikrotik-mcp-gateway"
+if [[ -f "$SRC_DIR/bin/mikrotik-mcp-gateway-linux-amd64" ]]; then
+  cp "$SRC_DIR/bin/mikrotik-mcp-gateway-linux-amd64" "$GW_BIN"
+  chmod 755 "$GW_BIN"
+elif [[ "$(uname -m)" == "x86_64" ]]; then
+  GW_URL="https://github.com/${REPO}/releases/latest/download/mikrotik-mcp-gateway-linux-amd64"
+  log "Downloading mikrotik-mcp-gateway from $GW_URL (56 MikroTik tools + Dashboard)..."
+  if curl -fsSL "$GW_URL" -o "${GW_BIN}.tmp"; then
+    mv "${GW_BIN}.tmp" "$GW_BIN"
+    chmod 755 "$GW_BIN"
+  else
+    rm -f "${GW_BIN}.tmp"
+    log "Note: mikrotik-mcp-gateway binary download skipped (fallback built-in MCP remains active)."
+  fi
+fi
+
 install -d -m 700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$DATA_DIR"
 if [[ "$TOPOLOGY_PRESET" == "enterprise" && ! -f "$DATA_DIR/topology.json" && -f "$INSTALL_DIR/examples/enterprise-21-topology.json" ]]; then
   log "Seeding 21-node Enterprise topology into $DATA_DIR/topology.json..."

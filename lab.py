@@ -29,9 +29,12 @@ from zipfile import BadZipFile, ZipFile
 
 from archive_store import (MAX_ARCHIVE, MAX_GRAPH, RESTORE, ArchiveError, configuration_name, create_archive, describe,
                            read_json as archive_json, recover_restore, stage_archive, sync_directory)
+from capsman import apply_wifi_action, get_wifi_state
 from fabric import PC_NETWORK, Fabric, TestPc
+from gateway_bridge import GatewayBridge
 from images import IMAGE_ID_RE, ImageError, ImageManager
-from mcp_server import McpServer
+from mcp_server import ASKPASS, McpServer
+from models_catalog import MIKROTIK_MODELS
 import queue
 from serial_console import SerialSession
 from routeros import IMAGE_FILE, IMAGE_RAW_HASH, RouterConsole, ensure_image, qmp, sha256
@@ -42,114 +45,11 @@ ASSET = Path(__file__).resolve().parent
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,20}')
 MAX_DEVICES = 64
 MAX_SLOTS = 254
-MAX_COORD = 8192
-MAX_PORTS = 27
+MAX_COORD = 16384
+MAX_PORTS = 54
 PORT_NAME_RE = re.compile(r'^[A-Za-z0-9._-]{1,32}$')
-
-
-def _model_entry(model_id, label, prefix, port_list, role_note, specs):
-    return {
-        'id': model_id,
-        'label': label,
-        'prefix': prefix,
-        'ports': len(port_list),
-        'portNames': {str(idx): name for idx, name in enumerate(port_list, start=1)},
-        'note': role_note,
-        'specs': specs,
-    }
-
-
-MIKROTIK_MODELS = {
-    'CRS520-4XS-16XQ': _model_entry(
-        'CRS520-4XS-16XQ',
-        'CRS520-4XS-16XQ (Ядро L3 · 21 порт)',
-        'CRS520-',
-        ['ether1', *(f'qsfp28-{i}-1' for i in range(1, 17)), *(f'sfp28-{i}' for i in range(1, 5))],
-        '21 порт: ether1 (OOB) + 16×QSFP28 + 4×SFP28. В лабе на CHR: CPU-бридж/роутинг, VRRP Group Authority + CTSYNC, без L3HW/MLAG ASIC.',
-        {'realPorts': '1×1G + 16×QSFP28 + 4×SFP28', 'switchChip': '98DX7335 (CHR: CPU)', 'l3hw': False, 'mlag': False, 'vrrpSync': True},
-    ),
-    'CRS510-8XS-2XQ': _model_entry(
-        'CRS510-8XS-2XQ',
-        'CRS510-8XS-2XQ (Агрегация/Зона · 11 портов)',
-        'CRS510-',
-        ['ether1', 'qsfp28-1-1', 'qsfp28-2-1', *(f'sfp28-{i}' for i in range(1, 9))],
-        '11 портов: ether1 (OOB) + 2×QSFP28 + 8×SFP28. В лабе на CHR: аплинк bond-core -> active-backup (без switch1 ACL/MLAG ASIC).',
-        {'realPorts': '1×1G + 2×QSFP28 + 8×SFP28', 'switchChip': '98DX4310 (CHR: CPU)', 'l3hw': False, 'mlag': False},
-    ),
-    'CRS326-24S+2Q+': _model_entry(
-        'CRS326-24S+2Q+',
-        'CRS326-24S+2Q+ (ToR ЦОД · 27 портов)',
-        'CRS326-',
-        ['ether1', 'qsfpplus1-1', 'qsfpplus2-1', *(f'sfp-sfpplus{i}' for i in range(1, 25))],
-        '27 портов: ether1 (OOB) + 2×QSFP+ + 24×SFP+. В лабе на CHR: ISL по 802.3ad, аплинк к ядру — active-backup.',
-        {'realPorts': '1×100M OOB + 2×QSFP+ + 24×SFP+', 'switchChip': '98DX8332 (CHR: CPU)', 'l3hw': False, 'mlag': False},
-    ),
-    'CCR1036-8G-2S+': _model_entry(
-        'CCR1036-8G-2S+',
-        'CCR1036-8G-2S+ (Маршрутизатор · 10 портов)',
-        'CCR1036-',
-        [*(f'ether{i}' for i in range(1, 9)), 'sfp-sfpplus1', 'sfp-sfpplus2'],
-        '10 портов: ether1..8 (1G) + 2×SFP+ (sfp-sfpplus1/2). Чистый L3/Firewall/VPN/NAT маршрутизатор.',
-        {'realPorts': '8×1G + 2×SFP+', 'switchChip': 'Нет (L3 роутер)', 'l3hw': False, 'mlag': False},
-    ),
-    'CCR1036-12G-4S': _model_entry(
-        'CCR1036-12G-4S',
-        'CCR1036-12G-4S (Маршрутизатор · 16 портов)',
-        'CCR1036-',
-        [*(f'ether{i}' for i in range(1, 13)), *(f'sfp{i}' for i in range(1, 5))],
-        '16 портов: ether1..12 (1G) + 4×SFP (sfp1..4). L3 маршрутизатор.',
-        {'realPorts': '12×1G + 4×SFP', 'switchChip': 'Нет (L3 роутер)', 'l3hw': False, 'mlag': False},
-    ),
-    'CCR2004-16G-2S+': _model_entry(
-        'CCR2004-16G-2S+',
-        'CCR2004-16G-2S+ (Маршрутизатор · 18 портов)',
-        'CCR2004-',
-        [*(f'ether{i}' for i in range(1, 17)), 'sfp-sfpplus1', 'sfp-sfpplus2'],
-        '18 портов: ether1..16 (1G) + 2×SFP+ (sfp-sfpplus1/2). L3 маршрутизатор.',
-        {'realPorts': '16×1G + 2×SFP+', 'switchChip': 'Нет (L3 роутер)', 'l3hw': False, 'mlag': False},
-    ),
-    'CCR2116-12G-4S+': _model_entry(
-        'CCR2116-12G-4S+',
-        'CCR2116-12G-4S+ (Маршрутизатор · 16 портов)',
-        'CCR2116-',
-        [*(f'ether{i}' for i in range(1, 13)), *(f'sfp-sfpplus{i}' for i in range(1, 5))],
-        '16 портов: ether1..12 (1G) + 4×SFP+ (sfp-sfpplus1..4). L3/L3HW в железе, CPU в CHR.',
-        {'realPorts': '12×1G + 4×SFP+', 'switchChip': '98DX3255 (CHR: CPU)', 'l3hw': False, 'mlag': False},
-    ),
-    'CRS309-1G-8S+': _model_entry(
-        'CRS309-1G-8S+',
-        'CRS309-1G-8S+ (Коммутатор SFP+ · 9 портов)',
-        'CRS309-',
-        ['ether1', *(f'sfp-sfpplus{i}' for i in range(1, 9))],
-        '9 портов: ether1 (MGMT/PoE) + 8×SFP+ (sfp-sfpplus1..8).',
-        {'realPorts': '1×1G + 8×SFP+', 'switchChip': '98DX8208 (CHR: CPU)', 'l3hw': False, 'mlag': False},
-    ),
-    'RB5009UG+S+': _model_entry(
-        'RB5009UG+S+',
-        'RB5009UG+S+ (Роутер · 9 портов)',
-        'RB5009-',
-        [*(f'ether{i}' for i in range(1, 9)), 'sfp-sfpplus1'],
-        '9 портов: ether1 (2.5G) + ether2..8 (1G) + sfp-sfpplus1 (10G).',
-        {'realPorts': '1×2.5G + 7×1G + 1×SFP+', 'switchChip': '88E6393X (CHR: CPU)', 'l3hw': False, 'mlag': False},
-    ),
-    'hEX-RB750Gr3': _model_entry(
-        'hEX-RB750Gr3',
-        'hEX RB750Gr3 (Роутер · 5 портов)',
-        'hEX-',
-        [f'ether{i}' for i in range(1, 6)],
-        '5 портов: ether1..ether5 (1G). Компактный офисный/тестовый маршрутизатор.',
-        {'realPorts': '5×1G', 'switchChip': 'MT7621A (CHR: CPU)', 'l3hw': False, 'mlag': False},
-    ),
-    'CHR': {
-        'id': 'CHR',
-        'label': 'MikroTik CHR (произвольный · 1–27 портов)',
-        'prefix': 'CHR',
-        'ports': 3,
-        'portNames': {},
-        'note': 'Свободное количество портов (1–27): ether1..etherN. Порт управления выделяется отдельно.',
-        'specs': {'realPorts': 'ether1..etherN (1..27)', 'switchChip': 'Виртуальный CHR', 'l3hw': False, 'mlag': False},
-    },
-}
+VALID_RAM = (128, 256, 512, 1024, 2048, 4096)
+VALID_CPUS = (1, 2, 4)
 MAX_SCRIPT = 4096
 MAX_COMMENT = 500
 KINDS = ('router', 'switch', 'nat', 'pc')
@@ -291,6 +191,10 @@ def archive_graph(data):
             node['comment'] = validate_comment(source['comment'])
         if 'model' in source and source['model'] in MIKROTIK_MODELS:
             node['model'] = source['model']
+        if source.get('ram') in VALID_RAM:
+            node['ram'] = source['ram']
+        if source.get('cpus') in VALID_CPUS:
+            node['cpus'] = source['cpus']
         if 'portNames' in source and isinstance(source['portNames'], dict):
             pn = {str(k): str(v) for k, v in source['portNames'].items()
                   if str(k).isdigit() and int(k) in node['ports'] and PORT_NAME_RE.fullmatch(str(v))}
@@ -341,7 +245,10 @@ def archive_graph(data):
         if first[0] == second[0]:
             raise ArchiveError('В архиве кабель соединяет порты одного устройства')
         identifiers.add(identifier)
-        links.append({'id': identifier, 'a': first, 'b': second})
+        item = {'id': identifier, 'a': first, 'b': second}
+        if link.get('disabled') is True:
+            item['disabled'] = True
+        links.append(item)
     return {'nodes': list(nodes.values()), 'links': links, 'next_id': next_id}
 
 
@@ -371,6 +278,8 @@ class Lab:
         self.lock = threading.RLock()
         self.image_lock = threading.Lock()
         self.images = ImageManager(state, image)
+        self.gateway = GatewayBridge(ASSET, state)
+        self.gateway.start()
         self.mcp = McpServer(self)
         self.runs = {}
         self.children = set()
@@ -403,10 +312,30 @@ class Lab:
                 pass
 
     def patch_fabric(self):
-        links = [(tuple(link['a']), tuple(link['b'])) for link in self.graph['links']]
+        links = [(tuple(link['a']), tuple(link['b'])) for link in self.graph['links'] if not link.get('disabled')]
         switches = {node['id']: node['ports'] for node in self.graph['nodes'] if node.get('kind') == 'switch'}
         clouds = {node['id']: self.path(node['id'], 'qmp') for node in self.graph['nodes'] if node.get('kind') == 'nat'}
         self.fabric.call(self.fabric.patch(links, switches, clouds))
+
+    def set_link_disabled(self, link_id, disabled):
+        with self.lock:
+            links = self.graph['links']
+            found = False
+            new_links = []
+            for link in links:
+                if link['id'] == link_id:
+                    found = True
+                    updated = {k: v for k, v in link.items() if k != 'disabled'}
+                    if disabled:
+                        updated['disabled'] = True
+                    new_links.append(updated)
+                else:
+                    new_links.append(link)
+            if not found:
+                raise RequestError('Соединение не найдено', 404)
+            self.commit({**self.graph, 'links': new_links})
+            self.patch_fabric()
+            self.wake_carrier.set()
 
     def refresh_carriers(self):
         while not self.closing.is_set():
@@ -427,7 +356,7 @@ class Lab:
                 attached.update(slot for slot, status in nat.items() if status == 'running')
                 wired = {
                     tuple(endpoint) for link in self.graph['links']
-                    if link['a'][0] in attached and link['b'][0] in attached
+                    if not link.get('disabled') and link['a'][0] in attached and link['b'][0] in attached
                     for endpoint in (link['a'], link['b'])
                 }
                 desired = {
@@ -760,6 +689,16 @@ class Lab:
                 node['model'] = model_id
                 if model_id != 'CHR' and not data.get('portNames') and ports == profile['ports']:
                     node['portNames'] = dict(profile['portNames'])
+                ram = data.get('ram')
+                cpus = data.get('cpus')
+                if ram in VALID_RAM:
+                    node['ram'] = ram
+                elif profile.get('defaultRam') and profile['defaultRam'] != 256:
+                    node['ram'] = profile['defaultRam']
+                if cpus in VALID_CPUS:
+                    node['cpus'] = cpus
+                elif profile.get('defaultCpus') and profile['defaultCpus'] != 1:
+                    node['cpus'] = profile['defaultCpus']
             if 'comment' in data:
                 node['comment'] = validate_comment(data['comment'])
             if isinstance(data.get('portNames'), dict):
@@ -903,6 +842,19 @@ class Lab:
                 if self.status(slot) not in ('stopped', 'error'):
                     raise RequestError('Остановите ПК перед изменением настроек IPv4', 409)
                 updated['network'] = pc_network(data['network'])
+            if 'ram' in data or 'cpus' in data:
+                if node.get('kind', 'router') != 'router':
+                    raise RequestError('Настройки RAM/vCPU доступны только для CHR')
+                if self.status(slot) not in ('stopped', 'error'):
+                    raise RequestError('Остановите роутер перед изменением RAM/vCPU', 409)
+                if 'ram' in data:
+                    if data['ram'] not in VALID_RAM:
+                        raise RequestError(f'Допустимые значения RAM (МиБ): {VALID_RAM}')
+                    updated['ram'] = data['ram']
+                if 'cpus' in data:
+                    if data['cpus'] not in VALID_CPUS:
+                        raise RequestError(f'Допустимое число vCPU: {VALID_CPUS}')
+                    updated['cpus'] = data['cpus']
             nodes = [updated if item['id'] == slot else item for item in self.graph['nodes']]
             self.commit({**self.graph, 'nodes': nodes})
             if node.get('kind') == 'switch' and 'ports' in data:
@@ -992,16 +944,24 @@ class Lab:
                     model_id = result.get('model') or 'CHR'
                     result['model'] = model_id
                     if model_id in MIKROTIK_MODELS:
+                        m = MIKROTIK_MODELS[model_id]
                         result['modelInfo'] = {
-                            'label': MIKROTIK_MODELS[model_id]['label'],
-                            'note': MIKROTIK_MODELS[model_id]['note'],
-                            'specs': MIKROTIK_MODELS[model_id]['specs'],
+                            'label': m['label'],
+                            'note': m['note'],
+                            'specs': m['specs'],
+                            'category': m.get('category', ''),
+                            'defaultRam': m.get('defaultRam', 256),
+                            'defaultCpus': m.get('defaultCpus', 1),
+                            **({'wifiRadios': m['wifiRadios']} if m.get('wifiRadios') else {}),
                         }
+                        result.setdefault('ram', m.get('defaultRam', 256))
+                        result.setdefault('cpus', m.get('defaultCpus', 1))
                     if not result.get('image'):
                         if default_img := self.images.default_image_id():
                             result['effectiveImage'] = default_img
                 nodes.append(result)
-            return {'nodes': nodes, 'links': self.graph['links']}
+            captures = self.fabric.call(self.fabric.capture_status())
+            return {'nodes': nodes, 'links': self.graph['links'], 'captures': captures}
 
     def credentials(self, slot):
         with self.lock:
@@ -1103,18 +1063,89 @@ class Lab:
             'ssh': 20700 + slot,
         }
 
+    def sync_gateway(self):
+        if not self.gateway.ready:
+            return
+        active = {}
+        with self.lock:
+            nodes_copy = list(self.graph['nodes'])
+        for node in nodes_copy:
+            slot = node['id']
+            if node.get('kind', 'router') != 'router' or self.status(slot) != 'running':
+                continue
+            ready = self.path(slot, 'ready')
+            if not ready.is_file():
+                continue
+            internal = self.internal_ports(slot)
+            active[node['name']] = {
+                'http_port': internal['http'],
+                'api_port': internal['api'],
+                'password': ready.read_text().strip(),
+                'model': node.get('model') or 'CHR',
+                'comment': node.get('comment', ''),
+            }
+        self.gateway.sync_routers(active)
+
+    def install_package(self, slot, package_name):
+        with self.lock:
+            node = self.lookup(slot)
+            if node.get('kind', 'router') != 'router':
+                raise RequestError('Пакеты .npk устанавливаются только на CHR')
+            if self.status(slot) != 'running':
+                raise RequestError('Запустите роутер перед установкой пакета')
+            creds = self.credentials(slot)
+            img_id = node.get('image') or self.images.default_image_id()
+            if not img_id:
+                raise RequestError('Не определена версия прошивки роутера')
+            version = img_id.removeprefix('chr-')
+        pkg_path = self.images.get_package_file(version, package_name)
+        port = self.internal_ports(slot)['ssh']
+        env = {
+            'PATH': '/usr/bin:/bin',
+            'LANG': 'C.UTF-8',
+            'SSH_ASKPASS': str(ASKPASS),
+            'SSH_ASKPASS_REQUIRE': 'force',
+            'DISPLAY': 'none',
+            'LAB_SSH_PW': creds['password'],
+        }
+        cmd = [
+            '/usr/bin/scp', '-O',
+            '-o', 'StrictHostKeyChecking=no',
+            '-o', 'UserKnownHostsFile=/dev/null',
+            '-o', 'LogLevel=ERROR',
+            '-o', 'PubkeyAuthentication=no',
+            '-o', 'PreferredAuthentications=password',
+            '-P', str(port),
+            str(pkg_path),
+            f"{creds['username']}@127.0.0.1:/{pkg_path.name}",
+        ]
+        res = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, timeout=60)
+        if res.returncode != 0:
+            raise RequestError(f'Не удалось загрузить {pkg_path.name}: {res.stdout.strip()}')
+        try:
+            self.mcp._ssh_exec(slot, creds['username'], creds['password'], '/system/reboot', timeout=10)
+        except Exception:
+            pass
+        return {'package': pkg_path.name, 'version': version, 'rebooting': True}
+
     def monitor_management(self):
+        last_gw_sync = 0.0
         while not self.closing.wait(1):
+            now = time.monotonic()
             with self.lock:
                 for slot, run in self.runs.items():
-                    if run.console and time.monotonic() - run.console.used > 15:
+                    if run.console and now - run.console.used > 15:
                         run.console.close()
                         run.console = None
                     if (run.kind != 'router' or run.status != 'running' or run.webfig_disabled
-                            or run.last_probe > time.monotonic() - 6):
+                            or run.last_probe > now - 6):
                         continue
-                    run.last_probe = time.monotonic()
+                    run.last_probe = now
                     self.probes.submit(self.check_management, slot, run)
+            if self.gateway.ready and now - last_gw_sync >= 4.0:
+                last_gw_sync = now
+                self.probes.submit(self.sync_gateway)
 
     def check_management(self, slot, run):
         ready = {protocol for protocol, port in self.public_ports(slot).items()
@@ -1251,24 +1282,27 @@ class Lab:
 
             for kind in ('serial', 'qmp'):
                 self.path(slot, kind).unlink(missing_ok=True)
+            ram = int(node.get('ram') or MIKROTIK_MODELS.get(node.get('model') or 'CHR', {}).get('defaultRam', 256))
+            cpus = int(node.get('cpus') or MIKROTIK_MODELS.get(node.get('model') or 'CHR', {}).get('defaultCpus', 1))
             ports = self.fabric.call(self.fabric.listen(slot, node['ports']))
             command = [
                 'qemu-system-x86_64', '-name', node['name'], '-machine', 'pc,accel=kvm:tcg', '-cpu', 'max',
-                '-smp', '1', '-m', '256', '-display', 'none', '-monitor', 'none',
+                '-smp', str(cpus), '-m', str(ram), '-display', 'none', '-monitor', 'none',
                 '-qmp', f'unix:{self.path(slot, "qmp")},server=on,wait=off',
                 '-serial', f'unix:{self.path(slot, "serial")},server=on,wait=off',
                 '-drive', f'file={disk},format=qcow2,if=ide', '-boot', 'order=c',
                 '-object', 'rng-random,id=lab-rng,filename=/dev/urandom',
                 '-device', 'virtio-rng-pci,rng=lab-rng,addr=0x03',
             ]
-            use_bridge = len(node['ports']) > 15
-            if use_bridge:
+            if len(node['ports']) > 15:
                 command.extend(['-device', 'pci-bridge,id=br1,chassis_nr=1,bus=pci.0,addr=0x19'])
+            if len(node['ports']) > 45:
+                command.extend(['-device', 'pci-bridge,id=br2,chassis_nr=2,bus=pci.0,addr=0x1a'])
             for idx, (port, listener) in enumerate(zip(node['ports'], ports), start=1):
                 if idx <= 15:
                     bus_addr = 8 + idx
                     dev = self.nic(f'nic{port}', f'net{port}', self.data_mac(node, port), bus_addr)
-                else:
+                elif idx <= 45:
                     if idx == 17:
                         # RouterOS CHR 7.26rc2 drops the 18th enumerated PCI NIC; place a sacrificial dummy at #18.
                         command.extend([
@@ -1277,6 +1311,9 @@ class Lab:
                         ])
                     bus_addr = (idx - 15) if idx < 17 else (idx - 14)
                     dev = f'virtio-net-pci,id=nic{port},netdev=net{port},mac={self.data_mac(node, port)},bus=br1,addr=0x{bus_addr:x},romfile='
+                else:
+                    bus_addr = idx - 45
+                    dev = f'virtio-net-pci,id=nic{port},netdev=net{port},mac={self.data_mac(node, port)},bus=br2,addr=0x{bus_addr:x},romfile='
                 command.extend(['-netdev', f'socket,id=net{port},connect=127.0.0.1:{listener}',
                                 '-device', dev])
             rules, forwards = self.forward_options(slot)
@@ -1496,6 +1533,7 @@ class Lab:
         self.carrier.join(timeout=5)
         self.monitor.join(timeout=5)
         self.probes.shutdown(wait=True, cancel_futures=True)
+        self.gateway.stop()
         self.fabric.close()
         self.instance.close()
 
@@ -1621,7 +1659,16 @@ class Handler(BaseHTTPRequestHandler):
             raise RequestError('Запрос с другого сайта отклонён', 403)
         if path == '/api/images' and method == 'GET':
             force = parse_qs(urlsplit(self.path).query).get('refresh', ['0'])[0] == '1'
-            self.json_reply(lab.images.list_state(used_images=lab.used_images(), force_feeds=force))
+            state = lab.images.list_state(used_images=lab.used_images(), force_feeds=force)
+            state['extraPackages'] = lab.images.list_extra_packages()
+            self.json_reply(state)
+            return
+        if path == '/api/images/packages/download' and method == 'POST':
+            data = self.read_json()
+            lab.images.ensure_extra_packages(data.get('version', ''))
+            state = lab.images.list_state(used_images=lab.used_images())
+            state['extraPackages'] = lab.images.list_extra_packages()
+            self.json_reply(state)
             return
         if path == '/api/images/download' and method == 'POST':
             data = self.read_json()
@@ -1660,7 +1707,14 @@ class Handler(BaseHTTPRequestHandler):
         if method != 'GET' and self.headers.get('Sec-Fetch-Site') == 'cross-site':
             raise RequestError('Запрос с другого сайта отклонён', 403)
         if path == '/api/mcp' and method == 'GET':
-            self.json_reply(lab.mcp.get_config())
+            cfg = lab.mcp.get_config()
+            gw_tools = lab.gateway.list_tools() if lab.gateway.ready else []
+            self.json_reply({
+                **cfg,
+                'gatewayReady': lab.gateway.ready,
+                'gatewayToolsCount': len(gw_tools),
+                'gatewayDashboardUrl': '/gateway/dashboard' if lab.gateway.ready else None,
+            })
             return
         if path == '/api/mcp' and method == 'PATCH':
             data = self.read_json()
@@ -1762,6 +1816,17 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         lab = self.server.lab
         try:
+            if path == '/gateway' or path.startswith('/gateway/'):
+                sub = '/' + path[len('/gateway/'):] if path.startswith('/gateway/') else '/dashboard'
+                if urlsplit(self.path).query:
+                    sub += '?' + urlsplit(self.path).query
+                body = None
+                if method != 'GET':
+                    clen = int(self.headers.get('Content-Length', '0') or '0')
+                    body = self.rfile.read(clen) if clen > 0 else b''
+                st, ctype, raw = lab.gateway.proxy_dashboard(sub, method, self.headers, body)
+                self.reply(raw, ctype, status=st)
+                return
             if path == '/mcp' or path.startswith('/mcp/'):
                 self.mcp_protocol_request(lab, path, method)
                 return
@@ -1784,6 +1849,22 @@ class Handler(BaseHTTPRequestHandler):
                 if path == '/api/lab':
                     self.json_reply(lab.snapshot())
                     return
+                pcap_match = re.fullmatch(r'/api/links/([A-Za-z0-9-]+)/pcap', path)
+                if pcap_match:
+                    link_id = pcap_match[1]
+                    raw = lab.fabric.call(lab.fabric.export_pcap(link_id))
+                    self.send_headers(len(raw), 'application/vnd.tcpdump.pcap', attachment=f'capture-{link_id}.pcap')
+                    self.wfile.write(raw)
+                    return
+                capsman_match = re.fullmatch(r'/api/nodes/(\d+)/capsman', path)
+                if capsman_match:
+                    slot = int(capsman_match[1])
+                    item = lab.lookup(slot)
+                    if item.get('kind', 'router') != 'router' or lab.status(slot) != 'running':
+                        raise RequestError('Запустите маршрутизатор CHR для управления CAPsMAN', 409)
+                    creds = lab.credentials(slot)
+                    self.json_reply(get_wifi_state(lab.mcp._rest_call, slot, creds['username'], creds['password']))
+                    return
                 files = {'/': 'index.html', '/style.css': 'style.css', '/app.js': 'app.js', '/favicon.svg': 'favicon.svg', '/vendor/xterm.js': 'vendor/xterm.js',
                          '/vendor/xterm.css': 'vendor/xterm.css'}
                 if path not in files:
@@ -1792,8 +1873,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(file.read_bytes(), mimetypes.guess_type(file)[0])
                 return
             data = self.read_json()
-            node = re.fullmatch(r'/api/nodes/(\d+)(?:/(start|stop|credentials|console|settings|terminal|cli))?', path)
-            link = re.fullmatch(r'/api/links/([A-Za-z0-9-]+)', path)
+            node = re.fullmatch(r'/api/nodes/(\d+)(?:/(start|stop|credentials|console|settings|terminal|cli|capsman|packages))?', path)
+            link = re.fullmatch(r'/api/links/([A-Za-z0-9-]+)(?:/(state|pcap))?', path)
             action = re.fullmatch(r'/api/lab/(start|stop)', path)
             if method == 'POST' and path == '/api/nodes':
                 lab.add_node(data)
@@ -1807,10 +1888,38 @@ class Handler(BaseHTTPRequestHandler):
                 lab.update_link(data)
             elif method == 'POST' and action:
                 getattr(lab, action[1])()
-            elif method == 'DELETE' and link:
+            elif method == 'DELETE' and link and link[2] is None:
                 lab.update_link(link[1], delete=True)
+            elif method == 'PATCH' and link and link[2] == 'state':
+                lab.set_link_disabled(link[1], bool(data.get('disabled')))
+            elif method == 'POST' and link and link[2] == 'pcap':
+                link_id = link[1]
+                target_link = next((l for l in lab.graph['links'] if l['id'] == link_id), None)
+                if not target_link:
+                    raise RequestError('Соединение не найдено', 404)
+                act = data.get('action', 'start')
+                if act not in ('start', 'stop', 'clear'):
+                    raise RequestError('Укажите start, stop или clear')
+                res = lab.fabric.call(lab.fabric.capture_control(link_id, [tuple(target_link['a']), tuple(target_link['b'])], act))
+                self.json_reply(res)
+                return
             elif node:
                 slot = int(node[1])
+                if method == 'POST' and node[2] == 'capsman':
+                    item = lab.lookup(slot)
+                    if item.get('kind', 'router') != 'router' or lab.status(slot) != 'running':
+                        raise RequestError('Запустите маршрутизатор CHR', 409)
+                    creds = lab.credentials(slot)
+                    try:
+                        res = apply_wifi_action(lab.mcp._rest_call, slot, creds['username'], creds['password'], data)
+                    except (ValueError, RuntimeError) as exc:
+                        raise RequestError(str(exc)) from exc
+                    self.json_reply(res)
+                    return
+                if method == 'POST' and node[2] == 'packages':
+                    pkg = data.get('package', '')
+                    self.json_reply(lab.install_package(slot, pkg))
+                    return
                 if method in ('POST', 'DELETE') and node[2] == 'console':
                     self.json_reply(lab.console_session(slot, data, method))
                     return

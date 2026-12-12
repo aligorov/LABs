@@ -107,7 +107,7 @@ def stage_archive(file, workspace, validate_graph):
         with ZipFile(file) as archive:
             entries = archive.infolist()
             names = set(archive.namelist())
-            if (len(entries) != len(names) or len(entries) > 194 or sum(e.file_size for e in entries) > MAX_ARCHIVE
+            if (len(entries) != len(names) or len(entries) > 260 or sum(e.file_size for e in entries) > MAX_ARCHIVE
                     or any(e.flag_bits & 1 or e.is_dir() for e in entries)):
                 raise ArchiveError('Архив содержит недопустимые или слишком большие записи')
             describe(archive)
@@ -143,11 +143,11 @@ def stage_archive(file, workspace, validate_graph):
                 else:
                     data = read_json(archive, entry.filename, 4096)
                     if (not isinstance(data, dict) or not {'ports', 'management'} <= set(data)
-                            or not set(data) <= {'ports', 'management', 'services', 'image'}
-                            or not isinstance(data['ports'], list) or not 1 <= len(data['ports']) <= 8
-                            or any(type(port) is not int or not 1 <= port <= 8 for port in data['ports'])
+                            or not set(data) <= {'ports', 'portNames', 'management', 'services', 'image'}
+                            or not isinstance(data['ports'], list) or not 1 <= len(data['ports']) <= 54
+                            or any(type(port) is not int or not 1 <= port <= 54 for port in data['ports'])
                             or len(set(data['ports'])) != len(data['ports'])
-                            or type(data['management']) is not int or not 2 <= data['management'] <= 9):
+                            or type(data['management']) is not int or not 2 <= data['management'] <= 55):
                         raise ArchiveError('Некорректные данные портов CHR')
                     target.write_text(json.dumps(data), encoding='utf-8')
                     hardware.add(slot)

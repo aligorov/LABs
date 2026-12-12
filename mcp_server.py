@@ -13,6 +13,8 @@ import urllib.parse
 import urllib.request
 
 
+from capsman import apply_wifi_action, get_wifi_state
+
 PROTOCOL_VERSION = '2025-03-26'
 ASKPASS = Path(__file__).resolve().parent / 'ssh-askpass.sh'
 
@@ -51,6 +53,33 @@ TOOLS = [
                 'command': {'type': 'string', 'description': 'Command to run inside the test PC'},
             },
             'required': ['node', 'command'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'lab_link_state',
+        'description': 'Simulate physical cable unplug/reconnect (QMP carrier down/up) between two ports without deleting the link.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'link_id': {'type': 'string', 'description': 'Cable link ID from lab_topology'},
+                'disabled': {'type': 'boolean', 'description': 'true to unplug (link down), false to reconnect (link up)'},
+            },
+            'required': ['link_id', 'disabled'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'lab_capsman_manage',
+        'description': 'Manage MikroTik RouterOS v7 Wi-Fi & CAPsMAN (/interface/wifi/*) on a running router, or deploy official Enterprise Wi-Fi CAPsMAN preset.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'router': {'type': ['string', 'integer'], 'description': 'Router name or slot ID'},
+                'action': {'type': 'string', 'enum': ['get', 'set_capsman', 'set_cap', 'add_security', 'add_channel', 'add_datapath', 'add_configuration', 'add_provisioning', 'remove_item', 'preset_enterprise_wifi']},
+                'params': {'type': 'object', 'description': 'Optional RouterOS attributes matching official /interface/wifi docs'},
+            },
+            'required': ['router', 'action'],
             'additionalProperties': False,
         },
     },
@@ -263,7 +292,17 @@ class McpServer:
             elif method == 'ping':
                 result = {}
             elif method == 'tools/list':
-                result = {'tools': TOOLS}
+                gw_tools = self.lab.gateway.list_tools() if getattr(self.lab, 'gateway', None) else []
+                if gw_tools:
+                    combined = [t for t in TOOLS if t['name'].startswith('lab_') or t['name'] == 'mikrotik_list_routers']
+                    existing_names = {t['name'] for t in combined}
+                    for gt in gw_tools:
+                        if isinstance(gt, dict) and gt.get('name') and gt['name'] not in existing_names:
+                            combined.append(gt)
+                            existing_names.add(gt['name'])
+                else:
+                    combined = list(TOOLS)
+                result = {'tools': combined}
             elif method == 'tools/call':
                 name = params.get('name')
                 arguments = params.get('arguments') or {}
@@ -497,10 +536,29 @@ class McpServer:
                 command = args.get('command', '')
                 return self._text_result(self.lab.pc_command(node['id'], command))
 
+            if name == 'lab_link_state':
+                link_id = args.get('link_id', '')
+                disabled = bool(args.get('disabled'))
+                self.lab.set_link_disabled(link_id, disabled)
+                return self._text_result({'link_id': link_id, 'disabled': disabled})
+
+            if name == 'lab_capsman_manage':
+                node, user, pw = self._router_auth(args.get('router'))
+                action = args.get('action', 'get')
+                if action == 'get':
+                    return self._text_result(get_wifi_state(self._rest_call, node['id'], user, pw))
+                payload = {'action': action, **(args.get('params') or {})}
+                return self._text_result(apply_wifi_action(self._rest_call, node['id'], user, pw, payload))
+
             if name == 'mikrotik_list_routers':
                 snapshot = self.lab.snapshot()
                 routers = [n for n in snapshot['nodes'] if n.get('kind', 'router') == 'router']
                 return self._text_result({'routers': routers})
+
+            if getattr(self.lab, 'gateway', None) and self.lab.gateway.ready and name.startswith('mikrotik_'):
+                gw_names = {t.get('name') for t in self.lab.gateway.list_tools()}
+                if name in gw_names:
+                    return self.lab.gateway.call_tool(name, args)
 
             if name == 'mikrotik_rest_request':
                 node, user, pw = self._router_auth(args.get('router'))

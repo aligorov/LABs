@@ -10,3 +10,5 @@ __pycache__/
 /images/
 /configurations/
 mcp_config.json
+/bin/
+/.gateway_rootfs/

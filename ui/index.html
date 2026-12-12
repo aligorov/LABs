@@ -39,6 +39,9 @@
     <symbol id="i-ports" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 10h2m3 0h2m3 0h0M7 14h2m3 0h2m3 0h0"/></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+    <symbol id="i-wifi" viewBox="0 0 24 24"><path d="M5 12.55a11 11 0 0 1 14.08 0M1.42 9a16 16 0 0 1 21.16 0M8.53 16.11a6 6 0 0 1 6.95 0M12 20h.01"/></symbol>
+    <symbol id="i-panel-left" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></symbol>
+    <symbol id="i-panel-right" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></symbol>
   </svg>
 
   <header class="topbar">
@@ -48,6 +51,7 @@
       <span id="lab-health-pill" class="health-pill" title="Состояние виртуального стенда"></span>
     </div>
     <div class="top-actions">
+      <button id="capsman-button" class="button secondary"><svg><use href="#i-wifi"></use></svg>Wi-Fi / CAPsMAN</button>
       <button id="images-button" class="button secondary"><svg><use href="#i-archive"></use></svg>Прошивки</button>
       <button id="mcp-button" class="button secondary"><svg><use href="#i-terminal"></use></svg>MCP / ИИ</button>
       <button id="configurations" class="button secondary" disabled><svg><use href="#i-archive"></use></svg>Конфигурации</button>
@@ -111,9 +115,12 @@
 
     <section class="canvas" aria-labelledby="canvas-title">
       <div class="canvas-header">
-        <div>
-          <h1 id="canvas-title">Топология</h1>
-          <p id="canvas-subtitle">Лабораторный стенд RouterOS</p>
+        <div class="canvas-title-row">
+          <button id="toggle-left-pane" type="button" class="mini-icon-btn panel-toggle" title="Скрыть/показать список устройств"><svg><use href="#i-panel-left"></use></svg></button>
+          <div>
+            <h1 id="canvas-title">Топология</h1>
+            <p id="canvas-subtitle">Лабораторный стенд RouterOS</p>
+          </div>
         </div>
         <div class="canvas-toolbar">
           <button id="toggle-compact-ports" type="button" class="button light is-toggled" title="Показывать только подключённые порты или все интерфейсы моделей">
@@ -123,6 +130,7 @@
             <svg><use href="#i-layout"></use></svg><span>Авто-раскладка</span>
           </button>
           <button id="add-node" class="button confirm"><svg><use href="#i-plus"></use></svg>Устройство</button>
+          <button id="toggle-right-pane" type="button" class="mini-icon-btn panel-toggle" title="Скрыть/показать инспектор"><svg><use href="#i-panel-right"></use></svg></button>
         </div>
       </div>
       <div id="viewport" aria-label="Рабочая область топологии">
@@ -187,7 +195,7 @@
           <input id="new-name" name="name" required minlength="1" maxlength="21" pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,20}" autocomplete="off">
         </label>
         <label id="new-ports-field">Портов
-          <input id="new-ports" name="ports" type="number" min="1" max="27" value="3" required>
+          <input id="new-ports" name="ports" type="number" min="1" max="54" value="3" required>
         </label>
       </div>
       <label>Описание / роль
@@ -317,6 +325,26 @@
         </label>
         <p id="settings-model-note" class="form-note"></p>
       </div>
+      <div id="settings-resources" hidden>
+        <div class="form-row-2">
+          <label>Память RAM (МиБ)
+            <select id="settings-ram-select">
+              <option value="128">128 МиБ (лёгкий)</option>
+              <option value="256">256 МиБ (стандарт)</option>
+              <option value="512">512 МиБ (ядро / BGP)</option>
+              <option value="1024">1024 МиБ (контейнеры)</option>
+              <option value="2048">2048 МиБ</option>
+            </select>
+          </label>
+          <label>Процессор (vCPU)
+            <select id="settings-cpus-select">
+              <option value="1">1 vCPU</option>
+              <option value="2">2 vCPU</option>
+              <option value="4">4 vCPU</option>
+            </select>
+          </label>
+        </div>
+      </div>
       <p id="settings-error" class="form-error" role="alert" hidden></p>
       <div class="dialog-actions">
         <button id="cancel-settings" type="button" class="button light">Отмена</button>
@@ -389,18 +417,29 @@
         <h3>Установленные образы</h3>
         <div id="image-list" class="image-cards"></div>
       </section>
+      <section class="modal-section">
+        <h3>Дополнительные пакеты RouterOS (.npk: wireless, container, user-manager, iot)</h3>
+        <p class="form-note">Официальный архив <code>all_packages-x86-&lt;версия&gt;.zip</code> с download.mikrotik.com. Ставится на любой запущенный CHR из Инспектора.</p>
+        <form id="extra-packages-form" class="inline-form">
+          <input id="extra-packages-version" placeholder="Версия RouterOS, например 7.26rc2" maxlength="32" required>
+          <button type="submit" class="button light">Скачать пакеты (.npk)</button>
+        </form>
+        <div id="extra-packages-list" class="image-cards" style="margin-top:8px"></div>
+      </section>
     </div>
   </dialog>
   <dialog id="mcp-dialog" aria-labelledby="mcp-title">
     <header class="configuration-header">
       <h2 id="mcp-title">MCP и внешнее подключение</h2>
       <div class="configuration-actions">
+        <a id="mcp-gateway-dashboard" class="button confirm" href="/gateway/dashboard" target="_blank" rel="noopener noreferrer" hidden>Gateway Dashboard</a>
         <form method="dialog"><button class="button light">Закрыть</button></form>
       </div>
     </header>
     <div class="modal-scroll">
       <section class="modal-section">
         <h3>Встроенный MCP-сервер (для ИИ-клиентов)</h3>
+        <p id="mcp-gateway-status" class="form-note"></p>
         <div class="mcp-toggles">
           <label class="port-choice"><input type="checkbox" id="mcp-enabled"><span>MCP-сервер включён</span></label>
           <label class="port-choice"><input type="checkbox" id="mcp-require-auth"><span>Требовать Bearer-токен</span></label>
@@ -427,6 +466,19 @@
         <h3>Внешние порты запущенных CHR (вне ИИ: WinBox, SSH, REST, API)</h3>
         <div id="mcp-routers-list" class="image-cards"></div>
       </section>
+    </div>
+  </dialog>
+  <dialog id="capsman-dialog" aria-labelledby="capsman-title">
+    <header class="configuration-header">
+      <h2 id="capsman-title">Wi-Fi и CAPsMAN (RouterOS v7 /interface/wifi)</h2>
+      <div class="configuration-actions">
+        <select id="capsman-router-select" aria-label="Выберите роутер CHR" style="width:auto;margin:0"></select>
+        <button id="capsman-refresh" type="button" class="button light">Обновить</button>
+        <form method="dialog"><button class="button light">Закрыть</button></form>
+      </div>
+    </header>
+    <div class="modal-scroll" id="capsman-body">
+      <p class="form-note">Выберите запущенный маршрутизатор CHR для управления CAPsMAN контроллером или точкой доступа CAP по официальной документации MikroTik.</p>
     </div>
   </dialog>
 </body>
