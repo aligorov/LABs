@@ -59,7 +59,7 @@ MAX_JSON = 32768
 MAX_SETTINGS_JSON = MAX_JSON + 6 * MAX_SCRIPT
 MAX_COMMENT = 500
 KINDS = ('router', 'switch', 'nat', 'pc')
-SINGLE_PORT = ('nat', 'pc')
+SINGLE_PORT = ('nat',)
 STARTABLE = ('router', 'pc')
 FOLDER_NAME = re.compile(r'[\w][\w .-]{0,59}')
 MAX_FOLDER_DEPTH = 8
@@ -702,6 +702,8 @@ class Lab:
                     ports = profile['ports']
             if type(ports) is not int or not 1 <= ports <= MAX_PORTS:
                 raise RequestError(f'Выберите от 1 до {MAX_PORTS} портов')
+            if kind == 'pc' and not 1 <= ports <= 4:
+                raise RequestError('Выберите от 1 до 4 портов для тестового ПК')
             if kind in SINGLE_PORT and ports != 1:
                 raise RequestError('У этого устройства один Ethernet-порт')
             nodes = self.graph['nodes']
@@ -1303,9 +1305,9 @@ class Lab:
             run.phase = 'Настройка сетевого интерфейса ПК'
         pc = None
         try:
-            (port,) = self.fabric.call(self.fabric.listen(slot, [1]))
+            listen_ports = self.fabric.call(self.fabric.listen(slot, node['ports']))
             with self.path(slot, 'log').open('wb') as log:
-                pc = TestPc(port, self.mac(slot, 1), node.get('network', PC_NETWORK), log)
+                pc = TestPc(listen_ports[0], self.mac(slot, node['ports'][0]), node.get('network', PC_NETWORK), log)
             with self.lock:
                 run.pc = pc
                 run.process = pc.process

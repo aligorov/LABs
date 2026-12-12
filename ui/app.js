@@ -2325,7 +2325,7 @@ function setNewKind(choiceValue) {
   const fixedModel = !!(profile && profile.id !== 'CHR');
   $('#new-ports').value = defaultPorts;
   $('#new-ports').readOnly = fixedModel;
-  $('#new-ports-field').hidden = ['nat', 'pc'].includes(kind);
+  $('#new-ports-field').hidden = kind === 'nat';
   $('#new-ports').disabled = $('#new-ports-field').hidden;
   $('#new-image-field').hidden = kind !== 'router';
   $('#new-image').disabled = kind !== 'router';
