@@ -139,22 +139,19 @@ def zone_script(z):
     ])
 
 
-def rack_script(r, z):
-    # CRS326-24S+2Q+: qsfpplus1-1(26)->CORE1, qsfpplus2-1(27)->CORE2
+def rack_script(r, z, core_n):
+    # CRS326-24S+2Q+: qsfpplus1-1(26) + qsfpplus2-1(27) в 2x40G LACP (802.3ad) -> CORE
     vid = 100 + z
-    up = 'qsfpplus1-1,qsfpplus2-1'
     return ros([
         f'/system/identity/set name=R{r}-CRS326',
+        '/interface/bonding/add name=bond-up slaves=qsfpplus1-1,qsfpplus2-1 mode=802.3ad lacp-rate=1sec transmit-hash-policy=layer-2-and-3',
         '/interface/bridge/add name=br-rack vlan-filtering=no protocol-mode=rstp priority=0x8000',
-        '/interface/bridge/port/add bridge=br-rack interface=qsfpplus1-1 comment=to-CORE1',
-        '/interface/bridge/port/add bridge=br-rack interface=qsfpplus2-1 comment=to-CORE2',
+        f'/interface/bridge/port/add bridge=br-rack interface=bond-up comment=LACP-to-CORE{core_n}',
         f'/interface/bridge/port/add bridge=br-rack interface=sfp-sfpplus1 pvid={vid} comment=Users',
         '/interface/bridge/port/add bridge=br-rack interface=sfp-sfpplus2 pvid=20 comment=Servers',
-        '/interface/bridge/port/add bridge=br-rack interface=sfp-sfpplus3 pvid=911 comment=WiFi-AP',
-        f'/interface/bridge/vlan/add bridge=br-rack vlan-ids=99 tagged={up},br-rack',
-        f'/interface/bridge/vlan/add bridge=br-rack vlan-ids={vid} tagged={up} untagged=sfp-sfpplus1',
-        f'/interface/bridge/vlan/add bridge=br-rack vlan-ids=20 tagged={up} untagged=sfp-sfpplus2',
-        f'/interface/bridge/vlan/add bridge=br-rack vlan-ids=911,912 tagged={up},sfp-sfpplus3',
+        '/interface/bridge/vlan/add bridge=br-rack vlan-ids=99 tagged=bond-up,br-rack',
+        f'/interface/bridge/vlan/add bridge=br-rack vlan-ids={vid} tagged=bond-up untagged=sfp-sfpplus1',
+        '/interface/bridge/vlan/add bridge=br-rack vlan-ids=20 tagged=bond-up untagged=sfp-sfpplus2',
         '/interface/vlan/add name=mgmt99 vlan-id=99 interface=br-rack',
         f'/ip/address/add address=10.99.0.{20 + r}/24 interface=mgmt99',
         '/ip/route/add dst-address=0.0.0.0/0 gateway=10.99.0.1',
@@ -162,8 +159,8 @@ def rack_script(r, z):
     ])
 
 
-# Привязка 10 шкафов к 8 зонам: R1..R8 -> Z1..Z8, R9 -> Z1, R10 -> Z8
-RACK_ZONE = {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 8: 8, 9: 1, 10: 8}
+# 5 шкафов ЦОД: R1..R3 -> LACP в CORE1, R4..R5 -> LACP в CORE2
+RACK_CFG = {1: (1, 1), 2: (2, 1), 3: (3, 1), 4: (4, 2), 5: (5, 2)}
 
 NODES = [
     ('NAT1', 'nat', None, 1, 40, 200, 'ISP1 (VLAN 2001)', None, 128),
@@ -178,10 +175,9 @@ for z in range(1, 9):
     NODES.append((f'Z{z}', 'router', 'CRS510-8XS-2XQ', 11, 800, 60 + (z - 1) * 115,
                   f'Здание/склад {z} (VLAN {100 + z}, MGMT 10.99.0.{10 + z})', zone_script(z), 128))
 
-for r in range(1, 11):
-    z = RACK_ZONE[r]
-    NODES.append((f'R{r}', 'router', 'CRS326-24S+2Q+', 27, 800, 980 + (r - 1) * 95,
-                  f'Шкаф ЦОД {r} -> CORE1+CORE2 (VLAN 20/99/{100 + z}, MGMT 10.99.0.{20 + r})', rack_script(r, z), 128))
+for r, (z, cn) in RACK_CFG.items():
+    NODES.append((f'R{r}', 'router', 'CRS326-24S+2Q+', 27, 800, 980 + (r - 1) * 105,
+                  f'Шкаф ЦОД {r} -> CORE{cn} (2x40G LACP, VLAN {100 + z})', rack_script(r, z, cn), 128))
 
 LINKS = [
     ('NAT1', 1, 'SW-WAN', 1),
@@ -196,12 +192,17 @@ for z in range(1, 9):
     LINKS.append(('CORE1', 1 + z, f'Z{z}', 2))  # qsfp28-1..8 -> qsfp28-1-1
     LINKS.append(('CORE2', 1 + z, f'Z{z}', 3))  # qsfp28-1..8 -> qsfp28-2-1
 
-# R1..R8 -> qsfp28-9..16 (ports 10..17), R9 -> sfp28-4 (21), R10 -> ether1 (1)
-CORE_RACK_PORTS = [10, 11, 12, 13, 14, 15, 16, 17, 21, 1]
-for r in range(1, 11):
-    cp = CORE_RACK_PORTS[r - 1]
-    LINKS.append(('CORE1', cp, f'R{r}', 26))  # qsfpplus1-1
-    LINKS.append(('CORE2', cp, f'R{r}', 27))  # qsfpplus2-1
+# R1..R3 -> CORE1 qsfp28-(9,10), (11,12), (13,14); R4..R5 -> CORE2 qsfp28-(9,10), (11,12)
+RACK_LINKS = {
+    1: ('CORE1', 10, 11),
+    2: ('CORE1', 12, 13),
+    3: ('CORE1', 14, 15),
+    4: ('CORE2', 10, 11),
+    5: ('CORE2', 12, 13),
+}
+for r, (core_name, p1, p2) in RACK_LINKS.items():
+    LINKS.append((core_name, p1, f'R{r}', 26))
+    LINKS.append((core_name, p2, f'R{r}', 27))
 
 
 def main():
@@ -237,9 +238,6 @@ def main():
         print(f'  ожидают ({len(pend)}): {pend[:8]}')
         if not pend:
             break
-    print('Разворачиваю CAPsMAN на CORE1…')
-    api(f'/api/nodes/{ids["CORE1"]}/capsman', 'POST', {'action': 'preset_enterprise_wifi'}, timeout=120)
-    api(f'/api/nodes/{ids["CORE1"]}/capsman', 'POST', {'action': 'set_capsman', 'interfaces': 'all'}, timeout=60)
     print('Готово. Откройте', BASE)
 
 
