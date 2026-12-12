@@ -50,7 +50,15 @@ python3 -B /opt/mikrotik-lab-web/lab.py --configure --gateway-port 8089
 
 ## LXC-шаблон для Proxmox VE
 
-Выполните на узле Proxmox от `root`. Укажите свободный VMID и мост тестовой сети.
+Готовый архив для **local → CT Templates → Download from URL** доступен в [GitHub Releases](https://github.com/aligorov/LABs/releases/tag/pve-lxc-2026-12-13-console). При входе в консоль он показывает адрес панели и состояние сервисов. Повторный вывод — команда `lab-status`.
+
+В уже созданном CT можно установить приветствие из его root-консоли:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/aligorov/LABs/main/install-lab-console.sh | bash
+```
+
+Для сборки шаблона на узле Proxmox выполните от `root`, указав свободный VMID и мост тестовой сети:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/aligorov/LABs/main/create-pve-template.sh |

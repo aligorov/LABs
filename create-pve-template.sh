@@ -117,6 +117,9 @@ git -C "$checkout" fetch --depth 1 https://github.com/aligorov/LABs.git "$1"
 git -C "$checkout" checkout --quiet --detach FETCH_HEAD
 printf 'MikroTik Lab commit: %s\n' "$(git -C "$checkout" rev-parse HEAD)"
 bash "$checkout/install.sh" --bind 0.0.0.0 --port "$2" --topology empty
+if [[ -f "$checkout/install-lab-console.sh" ]]; then
+  bash "$checkout/install-lab-console.sh" --install-only
+fi
 GUEST_INSTALL
 
 phase="Подключение устройств"
