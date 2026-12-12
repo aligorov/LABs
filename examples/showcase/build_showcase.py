@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""MikroTik Lab — Showcase builder.
+"""MikroTik Lab — Showcase builder (без BORDER, провайдеры VLAN-транками на CORE1/CORE2).
 
-Builds a full demo topology through the Lab REST API:
-  NAT -> SW-WAN -> ISP-A / ISP-B (dual-WAN, check-gateway failover)
-      -> BORDER CCR2004 (OSPF default-originate)
-      -> CORE1 / CORE2 CRS520 (OSPF + VRRP x4 VLAN + split DHCP)
-      -> ACCESS CRS354 (54 ports, VLAN-filtering bridge)
-      -> CAP-1 cAP-ax, HAP-1 hAP-ax3 (CAPsMAN clients, mgmt VLAN 99)
-      -> PC-STAFF (VLAN10 DHCP), PC-SRV (VLAN20 static), PC-WIFI (VLAN911 DHCP)
+Схема:
+  NAT1..NAT3 -> SW-WAN (CHR VLAN 2001/2002/2003)
+      == trunk ==> CORE1 (CRS520, MASTER: VRRP/NAT/Firewall/DHCP/CAPsMAN)
+      == trunk ==> CORE2 (CRS520, BACKUP: VRRP/NAT/Firewall/DHCP)
+      == trunk ==> ACCESS (CRS354 54п, VLAN 10/20/911/99, RSTP)
+      -> CAP-1 (cAP-ax), HAP-1 (hAP-ax3), PC-STAFF, PC-SRV, PC-WIFI
 
 Usage:  python3 build_showcase.py http://LAB_HOST:8088 [--no-start]
 """
@@ -41,41 +40,26 @@ def ros(lines):
         if line:
             out.append(f':do {{ {line} }} on-error={{}}')
     text = '\n'.join(out) + '\n'
-    if len(text.encode('utf-8')) > 65536:
-        raise ValueError('Скрипт запуска превышает 64 КиБ')
+    assert len(text.encode()) <= 65536, f'script too long: {len(text)}'
     return text
 
 
 VLANS = {10: ('STAFF', '10.10.10'), 20: ('SERVERS', '10.20.20'), 911: ('WIFI', '10.91.1'), 99: ('MGMT', '10.99.0')}
 
 
-def isp_script(name, idx):
+def sw_wan_script():
     return ros([
-        f'/system/identity/set name={name}',
-        '/ip/dhcp-client/add interface=ether1 disabled=no',
-        f'/ip/address/add address=100.64.{idx}.1/30 interface=ether2',
-        '/ip/firewall/nat/add chain=srcnat out-interface=ether1 action=masquerade comment=ISP-NAT',
-        f'/ip/route/add dst-address=10.0.0.0/8 gateway=100.64.{idx}.2',
-        '/ip/dns/set servers=1.1.1.1,8.8.8.8 allow-remote-requests=yes',
-    ])
-
-
-def border_script():
-    return ros([
-        '/system/identity/set name=BORDER',
-        '/interface/bridge/add name=lo0',
-        '/ip/address/add address=10.255.0.1/32 interface=lo0',
-        '/ip/address/add address=100.64.1.2/30 interface=ether1 comment=ISP-A',
-        '/ip/address/add address=100.64.2.2/30 interface=ether2 comment=ISP-B',
-        '/ip/address/add address=10.0.13.1/30 interface=ether3 comment=to-CORE1',
-        '/ip/address/add address=10.0.14.1/30 interface=ether4 comment=to-CORE2',
-        '/ip/route/add dst-address=0.0.0.0/0 gateway=100.64.1.1 distance=1 check-gateway=ping comment=WAN-A-primary',
-        '/ip/route/add dst-address=0.0.0.0/0 gateway=100.64.2.1 distance=2 check-gateway=ping comment=WAN-B-backup',
-        '/ip/dns/set servers=1.1.1.1,8.8.8.8 allow-remote-requests=yes',
-        '/routing/ospf/instance/add name=v2 router-id=10.255.0.1 originate-default=always',
-        '/routing/ospf/area/add name=backbone area-id=0.0.0.0 instance=v2',
-        '/routing/ospf/interface-template/add area=backbone interfaces=ether3,ether4 type=ptp',
-        '/routing/ospf/interface-template/add area=backbone networks=10.255.0.1/32 passive',
+        '/system/identity/set name=SW-WAN',
+        '/interface/bridge/add name=br-wan vlan-filtering=no protocol-mode=rstp',
+        '/interface/bridge/port/add bridge=br-wan interface=ether1 pvid=2001 comment=NAT1',
+        '/interface/bridge/port/add bridge=br-wan interface=ether2 pvid=2002 comment=NAT2',
+        '/interface/bridge/port/add bridge=br-wan interface=ether3 pvid=2003 comment=NAT3',
+        '/interface/bridge/port/add bridge=br-wan interface=ether4 comment=to-CORE1',
+        '/interface/bridge/port/add bridge=br-wan interface=ether5 comment=to-CORE2',
+        '/interface/bridge/vlan/add bridge=br-wan vlan-ids=2001 tagged=ether4,ether5 untagged=ether1',
+        '/interface/bridge/vlan/add bridge=br-wan vlan-ids=2002 tagged=ether4,ether5 untagged=ether2',
+        '/interface/bridge/vlan/add bridge=br-wan vlan-ids=2003 tagged=ether4,ether5 untagged=ether3',
+        '/interface/bridge/set br-wan vlan-filtering=yes',
     ])
 
 
@@ -83,35 +67,49 @@ def core_script(n):
     me = 2 if n == 1 else 3
     prio = 200 if n == 1 else 100
     pool = (100, 149) if n == 1 else (150, 199)
-    up = '10.0.13.2/30' if n == 1 else '10.0.14.2/30'
     ic = '10.0.12.1/30' if n == 1 else '10.0.12.2/30'
     lines = [
         f'/system/identity/set name=CORE{n}',
         '/interface/bridge/add name=lo0',
         f'/ip/address/add address=10.255.0.{1 + n}/32 interface=lo0',
-        f'/ip/address/add address={up} interface=qsfp28-1-1 comment=to-BORDER',
         f'/ip/address/add address={ic} interface=qsfp28-2-1 comment=core-interlink',
+        '/interface/list/add name=WAN',
+        '/interface/list/add name=LAN',
     ]
+    for idx, vid in enumerate((2001, 2002, 2003), start=1):
+        wname = f'vlan{vid}-ISP{idx}'
+        lines += [
+            f'/interface/vlan/add name={wname} vlan-id={vid} interface=ether1',
+            f'/interface/list/member/add list=WAN interface={wname}',
+            f'/ip/dhcp-client/add interface={wname} default-route-distance={idx} use-peer-dns=yes disabled=no',
+        ]
     for vid, (vname, net) in VLANS.items():
         lines += [
             f'/interface/vlan/add name=vlan{vid}-{vname} vlan-id={vid} interface=qsfp28-3-1',
+            f'/interface/list/member/add list=LAN interface=vlan{vid}-{vname}',
             f'/ip/address/add address={net}.{me}/24 interface=vlan{vid}-{vname}',
             f'/interface/vrrp/add name=vrrp{vid} interface=vlan{vid}-{vname} vrid={vid % 255} priority={prio}',
             f'/ip/address/add address={net}.1/32 interface=vrrp{vid}',
+            f'/ip/pool/add name=p{vid} ranges={net}.{pool[0]}-{net}.{pool[1]}',
+            f'/ip/dhcp-server/add name=d{vid} interface=vlan{vid}-{vname} address-pool=p{vid} lease-time=1h',
+            f'/ip/dhcp-server/network/add address={net}.0/24 gateway={net}.1 dns-server=1.1.1.1',
         ]
-        if vid != 99 or True:
-            lines += [
-                f'/ip/pool/add name=p{vid} ranges={net}.{pool[0]}-{net}.{pool[1]}',
-                f'/ip/dhcp-server/add name=d{vid} interface=vlan{vid}-{vname} address-pool=p{vid} lease-time=1h',
-                f'/ip/dhcp-server/network/add address={net}.0/24 gateway={net}.1 dns-server=1.1.1.1',
-            ]
     lines += [
+        '/ip/firewall/nat/add chain=srcnat out-interface-list=WAN action=masquerade comment=WAN-NAT',
+        '/ip/firewall/filter/add chain=input connection-state=established,related,untracked action=accept',
+        '/ip/firewall/filter/add chain=input connection-state=invalid action=drop',
+        '/ip/firewall/filter/add chain=input protocol=icmp action=accept',
+        '/ip/firewall/filter/add chain=input in-interface-list=WAN action=drop comment=Drop-WAN-Input',
+        '/ip/firewall/filter/add chain=forward connection-state=established,related,untracked action=fasttrack-connection hw-offload=yes',
+        '/ip/firewall/filter/add chain=forward connection-state=established,related,untracked action=accept',
+        '/ip/firewall/filter/add chain=forward connection-state=invalid action=drop',
+        '/ip/firewall/filter/add chain=forward connection-state=new connection-nat-state=!dstnat in-interface-list=WAN action=drop',
         f'/routing/ospf/instance/add name=v2 router-id=10.255.0.{1 + n}',
         '/routing/ospf/area/add name=backbone area-id=0.0.0.0 instance=v2',
-        '/routing/ospf/interface-template/add area=backbone interfaces=qsfp28-1-1,qsfp28-2-1 type=ptp',
+        '/routing/ospf/interface-template/add area=backbone interfaces=qsfp28-2-1 type=ptp',
         '/routing/ospf/interface-template/add area=backbone networks=10.10.10.0/24,10.20.20.0/24,10.91.1.0/24,10.99.0.0/24,'
         f'10.255.0.{1 + n}/32 passive',
-        '/ip/dns/set servers=1.1.1.1 allow-remote-requests=yes',
+        '/ip/dns/set servers=1.1.1.1,8.8.8.8 allow-remote-requests=yes',
     ]
     return ros(lines)
 
@@ -150,33 +148,29 @@ def cap_script(name):
 
 
 NODES = [
-    # name, kind, model, ports, x, y, comment, script
-    ('NAT1', 'nat', None, 1, 40, 420, 'Интернет (DHCP + NAT)', None),
-    ('SW-WAN', 'switch', None, 3, 230, 420, 'Сегмент провайдеров', None),
-    ('ISP-A', 'router', 'CHR', 2, 440, 300, 'Провайдер A (основной, distance=1)', isp_script('ISP-A', 1)),
-    ('ISP-B', 'router', 'CHR', 2, 440, 540, 'Провайдер B (резерв, distance=2)', isp_script('ISP-B', 2)),
-    ('BORDER', 'router', 'CCR2004-16G-2S+', 18, 680, 420, 'Бордер: dual-WAN failover + OSPF default', border_script()),
-    ('CORE1', 'router', 'CRS520-4XS-16XQ', 21, 940, 280, 'Ядро MASTER: VRRP prio 200, DHCP .100-.149', core_script(1)),
-    ('CORE2', 'router', 'CRS520-4XS-16XQ', 21, 940, 560, 'Ядро BACKUP: VRRP prio 100, DHCP .150-.199', core_script(2)),
-    ('ACCESS', 'router', 'CRS354-48G-4S+2Q+RM', 54, 1220, 420, 'Доступ 54 порта: VLAN 10/20/911/99, RSTP', access_script()),
-    ('CAP-1', 'router', 'cAP-ax', 2, 1500, 300, 'CAPsMAN CAP (потолок)', cap_script('CAP-1')),
-    ('HAP-1', 'router', 'hAP-ax3', 5, 1500, 420, 'CAPsMAN CAP (переговорная)', cap_script('HAP-1')),
-    ('PC-STAFF', 'pc', None, 1, 1500, 560, 'VLAN10 Staff (DHCP)', None),
-    ('PC-SRV', 'pc', None, 1, 1500, 660, 'VLAN20 Servers (static 10.20.20.10)', None),
-    ('PC-WIFI', 'pc', None, 1, 1500, 760, 'VLAN911 Wi-Fi клиент (DHCP)', None),
+    ('NAT1', 'nat', None, 1, 40, 260, 'Провайдер 1 (VLAN 2001)', None),
+    ('NAT2', 'nat', None, 1, 40, 420, 'Провайдер 2 (VLAN 2002)', None),
+    ('NAT3', 'nat', None, 1, 40, 580, 'Провайдер 3 (VLAN 2003)', None),
+    ('SW-WAN', 'router', 'CHR', 5, 280, 420, 'Входной VLAN-коммутатор: 2001/2002/2003 -> trunk на CORE1/2', sw_wan_script()),
+    ('CORE1', 'router', 'CRS520-4XS-16XQ', 21, 560, 280, 'Ядро MASTER: WAN VLAN, VRRP 200, NAT, Firewall, DHCP, CAPsMAN', core_script(1)),
+    ('CORE2', 'router', 'CRS520-4XS-16XQ', 21, 560, 560, 'Ядро BACKUP: WAN VLAN, VRRP 100, NAT, Firewall, DHCP', core_script(2)),
+    ('ACCESS', 'router', 'CRS354-48G-4S+2Q+RM', 54, 860, 420, 'Доступ 54 порта: VLAN 10/20/911/99, RSTP', access_script()),
+    ('CAP-1', 'router', 'cAP-ax', 2, 1140, 260, 'CAPsMAN CAP (потолок)', cap_script('CAP-1')),
+    ('HAP-1', 'router', 'hAP-ax3', 5, 1140, 380, 'CAPsMAN CAP (переговорная)', cap_script('HAP-1')),
+    ('PC-STAFF', 'pc', None, 1, 1140, 510, 'VLAN10 Staff (DHCP)', None),
+    ('PC-SRV', 'pc', None, 1, 1140, 610, 'VLAN20 Servers (static 10.20.20.10)', None),
+    ('PC-WIFI', 'pc', None, 1, 1140, 710, 'VLAN911 Wi-Fi клиент (DHCP)', None),
 ]
 
 LINKS = [
     ('NAT1', 1, 'SW-WAN', 1),
-    ('SW-WAN', 2, 'ISP-A', 1),
-    ('SW-WAN', 3, 'ISP-B', 1),
-    ('ISP-A', 2, 'BORDER', 1),
-    ('ISP-B', 2, 'BORDER', 2),
-    ('BORDER', 3, 'CORE1', 2),   # qsfp28-1-1
-    ('BORDER', 4, 'CORE2', 2),
-    ('CORE1', 3, 'CORE2', 3),    # qsfp28-2-1 interlink
-    ('CORE1', 4, 'ACCESS', 49),  # qsfp28-3-1 -> sfp-sfpplus1
-    ('CORE2', 4, 'ACCESS', 50),  # qsfp28-3-1 -> sfp-sfpplus2
+    ('NAT2', 1, 'SW-WAN', 2),
+    ('NAT3', 1, 'SW-WAN', 3),
+    ('SW-WAN', 4, 'CORE1', 1),
+    ('SW-WAN', 5, 'CORE2', 1),
+    ('CORE1', 3, 'CORE2', 3),
+    ('CORE1', 4, 'ACCESS', 49),
+    ('CORE2', 4, 'ACCESS', 50),
     ('ACCESS', 10, 'CAP-1', 1),
     ('ACCESS', 11, 'HAP-1', 1),
     ('ACCESS', 1, 'PC-STAFF', 1),
@@ -194,8 +188,7 @@ PC_NET = {
 def main():
     lab = api('/api/lab')
     if lab['nodes']:
-        names = ', '.join(node['name'] for node in lab['nodes'])
-        sys.exit(f'Стенд уже содержит устройства ({names}). Для новой сборки откройте пустой стенд.')
+        sys.exit(f'Стенд не пуст ({len(lab["nodes"])} устройств). Очистите холст и запустите снова.')
     ids = {}
     for name, kind, model, ports, x, y, comment, script in NODES:
         body = {'name': name, 'kind': kind, 'ports': ports, 'x': x, 'y': y, 'comment': comment}
@@ -216,24 +209,15 @@ def main():
     for name, kind, *_ in NODES:
         if kind in ('router', 'pc'):
             api(f'/api/nodes/{ids[name]}/start', 'POST', {})
-    print('Запуск… (первая загрузка ~2-4 мин)')
+    print('Запуск…')
     deadline = time.monotonic() + 600
-    expected = {ids[name] for name, kind, *_ in NODES if kind in ('router', 'pc')}
-    while True:
+    while time.monotonic() < deadline:
+        time.sleep(10)
         nodes = api('/api/lab')['nodes']
-        selected = [n for n in nodes if n['id'] in expected]
-        failures = [f"{n['name']}: {n.get('error') or n.get('scriptError') or n.get('managementError') or n['status']}"
-                    for n in selected if n['status'] == 'error' or n.get('scriptError') or n.get('managementError')]
-        if failures:
-            sys.exit('Стенд создан частично. Ошибки запуска ' + ', '.join(failures))
-        running = {n['id'] for n in selected if n['status'] == 'running'}
-        pend = [name for name, slot in ids.items() if slot in expected - running]
+        pend = [n['name'] for n in nodes if n.get('kind', 'router') in ('router', 'pc') and n['status'] != 'running']
+        print(f'  ожидают: {pend or "—"}')
         if not pend:
             break
-        if time.monotonic() >= deadline:
-            sys.exit('Стенд создан частично. Не запустились ' + ', '.join(pend))
-        print(f'  ожидают: {pend or "—"}')
-        time.sleep(10)
     print('Разворачиваю CAPsMAN (Сквозной Wi-Fi) на CORE1…')
     api(f'/api/nodes/{ids["CORE1"]}/capsman', 'POST', {'action': 'preset_enterprise_wifi'}, timeout=120)
     api(f'/api/nodes/{ids["CORE1"]}/capsman', 'POST', {'action': 'set_capsman', 'interfaces': 'all'}, timeout=60)
@@ -241,7 +225,4 @@ def main():
 
 
 if __name__ == '__main__':
-    try:
-        main()
-    except (OSError, RuntimeError) as exc:
-        sys.exit(f'Сборка прервана. Уже созданные устройства и кабели сохранены. {exc}')
+    main()
