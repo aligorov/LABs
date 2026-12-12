@@ -204,7 +204,10 @@ mkdir -p "$(dirname "$INSTALL_DIR")"
 STAGING="$(mktemp -d "$(dirname "$INSTALL_DIR")/.mikrotik-lab.XXXXXX")"
 RELEASE="$STAGING/release"
 mkdir "$RELEASE"
-cp -a "$SRC_DIR/"*.py "$SRC_DIR/start-web.sh" "$SRC_DIR/topology.json" "$SRC_DIR/"{ui,examples,configs} "$RELEASE/"
+cp -a "$SRC_DIR/"*.py "$SRC_DIR/start-web.sh" "$SRC_DIR/topology.json" "$SRC_DIR/"{ui,examples} "$RELEASE/"
+if [[ -d "$SRC_DIR/configs" ]]; then
+  cp -a "$SRC_DIR/configs" "$RELEASE/"
+fi
 find "$RELEASE" -name '._*' -delete
 python3 -B -c 'import sys; from pathlib import Path; [compile(p.read_bytes(), str(p), "exec") for p in Path(sys.argv[1]).glob("*.py")]' "$RELEASE"
 

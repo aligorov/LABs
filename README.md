@@ -26,22 +26,16 @@
 curl -fsSL https://raw.githubusercontent.com/aligorov/LABs/main/install.sh | sudo bash
 ```
 
-Установить сразу с готовым 21-узловым Enterprise-стендом (`4 ISP → SW-ISP → 2× CRS520 VRRP+CTSYNC → CCR1036 + 4× CRS510 + 8× CRS326`):
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/aligorov/LABs/main/install.sh | sudo bash -s -- --topology enterprise
-```
-
 Или из локальной копии репозитория:
 
 ```bash
 git clone https://github.com/aligorov/LABs.git
 cd LABs
-sudo ./install.sh --topology enterprise
+sudo ./install.sh
 ```
 
 ### Параметры `install.sh`
-- `--topology <empty|enterprise>` — стартовая топология при первом развёртывании (`empty` по умолчанию).
+- `--topology <empty|enterprise>` — стартовая топология при первом развёртывании (`empty` по умолчанию). Для `enterprise` добавьте в `configs/` шаблоны из поля `config` в `examples/enterprise-21-topology.json`, затем запустите локальный установщик.
 - `--bind <IPv4>` — явно зафиксировать IPv4-адрес для панели и проброшенных портов.
 - `--port <PORT>` — HTTP-порт веб-панели (по умолчанию `8088`).
 - `--install-dir <путь>` и `--user <имя>` — каталог программы и пользователь сервиса.
