@@ -68,12 +68,13 @@ def core_script(n):
     stp_prio = '0x1000' if n == 1 else '0x2000'
     pool = (100, 149) if n == 1 else (150, 199)
     ic = '10.0.12.1/30' if n == 1 else '10.0.12.2/30'
-    down_ports = [f'qsfp28-{i}-1' for i in range(2, 17)] + ['sfp28-1', 'sfp28-2', 'sfp28-3']  # Z1..Z8 + R1..R10
+    down_ports = [f'qsfp28-{i}-1' for i in range(1, 17)] + ['sfp28-4', 'ether1']  # Z1..Z8 (100G) + R1..R10
     lines = [
         f'/system/identity/set name=CORE{n}',
         '/interface/bridge/add name=lo0',
         f'/ip/address/add address=10.255.0.{1 + n}/32 interface=lo0',
-        f'/ip/address/add address={ic} interface=qsfp28-1-1 comment=core-interlink',
+        '/interface/bonding/add name=bond-core slaves=sfp28-1,sfp28-2 mode=802.3ad lacp-rate=1sec transmit-hash-policy=layer-2-and-3 comment=core-interlink',
+        f'/ip/address/add address={ic} interface=bond-core comment=core-interlink',
         f'/interface/bridge/add name=br-core vlan-filtering=no protocol-mode=rstp priority={stp_prio}',
         *[f'/interface/bridge/port/add bridge=br-core interface={p}' for p in down_ports],
         '/interface/list/add name=WAN',
@@ -82,7 +83,7 @@ def core_script(n):
     for idx, vid in enumerate((2001, 2002, 2003), start=1):
         wname = f'vlan{vid}-ISP{idx}'
         lines += [
-            f'/interface/vlan/add name={wname} vlan-id={vid} interface=ether1',
+            f'/interface/vlan/add name={wname} vlan-id={vid} interface=sfp28-3',
             f'/interface/list/member/add list=WAN interface={wname}',
             f'/ip/dhcp-client/add interface={wname} default-route-distance={idx} use-peer-dns=yes disabled=no',
         ]
@@ -112,7 +113,7 @@ def core_script(n):
         '/ip/firewall/filter/add chain=forward connection-state=new connection-nat-state=!dstnat in-interface-list=WAN action=drop',
         f'/routing/ospf/instance/add name=v2 router-id=10.255.0.{1 + n}',
         '/routing/ospf/area/add name=backbone area-id=0.0.0.0 instance=v2',
-        '/routing/ospf/interface-template/add area=backbone interfaces=qsfp28-1-1 type=ptp',
+        '/routing/ospf/interface-template/add area=backbone interfaces=bond-core type=ptp',
         '/routing/ospf/interface-template/add area=backbone networks=10.99.0.0/24,10.20.20.0/24,10.91.1.0/24,10.91.2.0/24,'
         + ','.join(f'10.10{i}.0.0/24' for i in range(1, 9)) + f',10.255.0.{1 + n}/32 passive',
         '/ip/dns/set servers=1.1.1.1,8.8.8.8 allow-remote-requests=yes',
@@ -175,7 +176,7 @@ NODES = [
 
 for z in range(1, 9):
     NODES.append((f'Z{z}', 'router', 'CRS510-8XS-2XQ', 11, 800, 60 + (z - 1) * 115,
-                  f'Зона {z} (VLAN {100 + z}, MGMT 10.99.0.{10 + z})', zone_script(z), 128))
+                  f'Здание/склад {z} (VLAN {100 + z}, MGMT 10.99.0.{10 + z})', zone_script(z), 128))
 
 for r in range(1, 11):
     z = RACK_ZONE[r]
@@ -186,17 +187,21 @@ LINKS = [
     ('NAT1', 1, 'SW-WAN', 1),
     ('NAT2', 1, 'SW-WAN', 2),
     ('NAT3', 1, 'SW-WAN', 3),
-    ('SW-WAN', 4, 'CORE1', 1),
-    ('SW-WAN', 5, 'CORE2', 1),
-    ('CORE1', 2, 'CORE2', 2),  # qsfp28-1-1 interlink
+    ('SW-WAN', 4, 'CORE1', 20),   # sfp28-3 (25G) WAN trunk
+    ('SW-WAN', 5, 'CORE2', 20),   # sfp28-3 (25G) WAN trunk
+    ('CORE1', 18, 'CORE2', 18),   # sfp28-1 bond-core
+    ('CORE1', 19, 'CORE2', 19),   # sfp28-2 bond-core
 ]
 for z in range(1, 9):
-    LINKS.append(('CORE1', 2 + z, f'Z{z}', 2))  # qsfp28-(z+1)-1 -> qsfp28-1-1
-    LINKS.append(('CORE2', 2 + z, f'Z{z}', 3))  # qsfp28-(z+1)-1 -> qsfp28-2-1
+    LINKS.append(('CORE1', 1 + z, f'Z{z}', 2))  # qsfp28-1..8 -> qsfp28-1-1
+    LINKS.append(('CORE2', 1 + z, f'Z{z}', 3))  # qsfp28-1..8 -> qsfp28-2-1
 
+# R1..R8 -> qsfp28-9..16 (ports 10..17), R9 -> sfp28-4 (21), R10 -> ether1 (1)
+CORE_RACK_PORTS = [10, 11, 12, 13, 14, 15, 16, 17, 21, 1]
 for r in range(1, 11):
-    LINKS.append(('CORE1', 10 + r, f'R{r}', 26))  # порты 11..20 -> qsfpplus1-1
-    LINKS.append(('CORE2', 10 + r, f'R{r}', 27))  # порты 11..20 -> qsfpplus2-1
+    cp = CORE_RACK_PORTS[r - 1]
+    LINKS.append(('CORE1', cp, f'R{r}', 26))  # qsfpplus1-1
+    LINKS.append(('CORE2', cp, f'R{r}', 27))  # qsfpplus2-1
 
 
 def main():
