@@ -42,6 +42,7 @@
     <symbol id="i-wifi" viewBox="0 0 24 24"><path d="M5 12.55a11 11 0 0 1 14.08 0M1.42 9a16 16 0 0 1 21.16 0M8.53 16.11a6 6 0 0 1 6.95 0M12 20h.01"/></symbol>
     <symbol id="i-panel-left" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></symbol>
     <symbol id="i-panel-right" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></symbol>
+    <symbol id="i-printer" viewBox="0 0 24 24"><path d="M6 9V2h12v7M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></symbol>
   </svg>
 
   <header class="topbar">
@@ -131,6 +132,7 @@
             <svg><use href="#i-layout"></use></svg><span>Авто-раскладка</span>
           </button>
           <button id="add-group" type="button" class="button light" title="Создать подкарту (контейнер для группы устройств)"><svg><use href="#i-folder"></use></svg><span>Подкарта</span></button>
+          <button id="print-atlas" type="button" class="button light" title="Показать все схемы (главная + подкарты) с описанием для печати или PDF"><svg><use href="#i-printer"></use></svg><span>Печать</span></button>
           <button id="add-node" class="button confirm"><svg><use href="#i-plus"></use></svg>Устройство</button>
           <button id="toggle-right-pane" type="button" class="mini-icon-btn panel-toggle" title="Скрыть/показать инспектор"><svg><use href="#i-panel-right"></use></svg></button>
         </div>
@@ -501,5 +503,32 @@
       </div>
     </form>
   </dialog>
+
+  <section id="print-atlas-view" class="atlas-view" aria-label="Все схемы и печать" hidden>
+    <header class="atlas-bar">
+      <div class="atlas-bar-left">
+        <button id="atlas-close" type="button" class="button secondary">← Вернуться в редактор</button>
+        <div class="atlas-title-inputs">
+          <input id="atlas-doc-title" type="text" value="MikroTik Lab — Топология и схемы стенда" aria-label="Заголовок документа" placeholder="Заголовок документа">
+          <input id="atlas-doc-desc" type="text" aria-label="Описание документа" placeholder="Примечание / описание к печати (необязательно)">
+        </div>
+      </div>
+      <div class="atlas-bar-controls">
+        <label class="atlas-opt"><input id="atlas-opt-main" type="checkbox" checked>Главная</label>
+        <label class="atlas-opt"><input id="atlas-opt-submaps" type="checkbox" checked>Подкарты</label>
+        <label class="atlas-opt"><input id="atlas-opt-expand-main" type="checkbox">Раскрыть на главной</label>
+        <label class="atlas-opt"><input id="atlas-opt-devices" type="checkbox" checked>Устройства</label>
+        <label class="atlas-opt"><input id="atlas-opt-links" type="checkbox" checked>Соединения</label>
+        <label class="atlas-opt"><input id="atlas-opt-pagebreak" type="checkbox" checked>С новой стр.</label>
+        <select id="atlas-orientation" aria-label="Ориентация страницы">
+          <option value="landscape" selected>Альбомная (A4)</option>
+          <option value="portrait">Книжная (A4)</option>
+        </select>
+        <button id="atlas-download-html" type="button" class="button secondary" title="Сохранить как автономный HTML-файл с диаграммами">HTML</button>
+        <button id="atlas-print-btn" type="button" class="button primary"><svg><use href="#i-printer"></use></svg>Печать / PDF</button>
+      </div>
+    </header>
+    <div id="atlas-content" class="atlas-content"></div>
+  </section>
 </body>
 </html>
