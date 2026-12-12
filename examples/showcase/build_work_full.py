@@ -139,28 +139,31 @@ def zone_script(z):
     ])
 
 
-def rack_script(r, z):
-    # CRS326-24S+2Q+: qsfpplus1-1(26)->CORE1, qsfpplus2-1(27)->CORE2 (RSTP dual-homing)
+def rack_script(r, side, z):
+    # CRS326-24S+2Q+: qsfpplus1-1(26)->CORE, qsfpplus2-1(27)+sfp-sfpplus24(25) -> bond-ic между A и B в шкафу
     vid = 100 + z
-    up = 'qsfpplus1-1,qsfpplus2-1'
+    core_n = 1 if side == 'A' else 2
+    peer = 'B' if side == 'A' else 'A'
+    ip_off = 20 + r * 2 + (0 if side == 'A' else 1)
     return ros([
-        f'/system/identity/set name=R{r}-CRS326',
+        f'/system/identity/set name=R{r}{side}-CRS326',
+        '/interface/bonding/add name=bond-ic slaves=qsfpplus2-1,sfp-sfpplus24 mode=802.3ad lacp-rate=1sec transmit-hash-policy=layer-2-and-3',
         '/interface/bridge/add name=br-rack vlan-filtering=no protocol-mode=rstp priority=0x8000',
-        '/interface/bridge/port/add bridge=br-rack interface=qsfpplus1-1 comment=to-CORE1',
-        '/interface/bridge/port/add bridge=br-rack interface=qsfpplus2-1 comment=to-CORE2',
+        f'/interface/bridge/port/add bridge=br-rack interface=qsfpplus1-1 comment=to-CORE{core_n}',
+        f'/interface/bridge/port/add bridge=br-rack interface=bond-ic comment=IC-to-R{r}{peer}',
         f'/interface/bridge/port/add bridge=br-rack interface=sfp-sfpplus1 pvid={vid} comment=Users',
         '/interface/bridge/port/add bridge=br-rack interface=sfp-sfpplus2 pvid=20 comment=Servers',
-        f'/interface/bridge/vlan/add bridge=br-rack vlan-ids=99 tagged={up},br-rack',
-        f'/interface/bridge/vlan/add bridge=br-rack vlan-ids={vid} tagged={up} untagged=sfp-sfpplus1',
-        f'/interface/bridge/vlan/add bridge=br-rack vlan-ids=20 tagged={up} untagged=sfp-sfpplus2',
+        '/interface/bridge/vlan/add bridge=br-rack vlan-ids=99 tagged=qsfpplus1-1,bond-ic,br-rack',
+        f'/interface/bridge/vlan/add bridge=br-rack vlan-ids={vid} tagged=qsfpplus1-1,bond-ic untagged=sfp-sfpplus1',
+        '/interface/bridge/vlan/add bridge=br-rack vlan-ids=20 tagged=qsfpplus1-1,bond-ic untagged=sfp-sfpplus2',
         '/interface/vlan/add name=mgmt99 vlan-id=99 interface=br-rack',
-        f'/ip/address/add address=10.99.0.{20 + r}/24 interface=mgmt99',
+        f'/ip/address/add address=10.99.0.{ip_off}/24 interface=mgmt99',
         '/ip/route/add dst-address=0.0.0.0/0 gateway=10.99.0.1',
         '/interface/bridge/set br-rack vlan-filtering=yes',
     ])
 
 
-# 5 шкафов ЦОД: каждый подключён к обоим CORE (CORE1 + CORE2)
+# 5 шкафов ЦОД, в каждом по 2 CRS326 (A -> CORE1, B -> CORE2, A<->B bond-ic)
 RACK_CFG = {1: 1, 2: 2, 3: 3, 4: 4, 5: 5}
 
 NODES = [
@@ -177,8 +180,10 @@ for z in range(1, 9):
                   f'Здание/склад {z} (VLAN {100 + z}, MGMT 10.99.0.{10 + z})', zone_script(z), 128))
 
 for r, z in RACK_CFG.items():
-    NODES.append((f'R{r}', 'router', 'CRS326-24S+2Q+', 27, 800, 980 + (r - 1) * 105,
-                  f'Шкаф ЦОД {r} -> CORE1 + CORE2 (2x40G, VLAN {100 + z})', rack_script(r, z), 256))
+    NODES.append((f'R{r}A', 'router', 'CRS326-24S+2Q+', 27, 800, 980 + (r - 1) * 140,
+                  f'Шкаф {r} (A) -> CORE1, bond-ic <-> R{r}B', rack_script(r, 'A', z), 256))
+    NODES.append((f'R{r}B', 'router', 'CRS326-24S+2Q+', 27, 1080, 980 + (r - 1) * 140,
+                  f'Шкаф {r} (B) -> CORE2, bond-ic <-> R{r}A', rack_script(r, 'B', z), 256))
 
 LINKS = [
     ('NAT1', 1, 'SW-WAN', 1),
@@ -193,10 +198,12 @@ for z in range(1, 9):
     LINKS.append(('CORE1', 1 + z, f'Z{z}', 2))  # qsfp28-1..8 -> qsfp28-1-1
     LINKS.append(('CORE2', 1 + z, f'Z{z}', 3))  # qsfp28-1..8 -> qsfp28-2-1
 
-# R1..R5: qsfpplus1-1(26)->CORE1 qsfp28-9..13 (ports 10..14), qsfpplus2-1(27)->CORE2 qsfp28-9..13 (ports 10..14)
+# 5 шкафов x 2 CRS326: R*A->CORE1 qsfp28-9..13, R*B->CORE2 qsfp28-9..13, R*A<->R*B bond-ic (27, 25)
 for r in range(1, 6):
-    LINKS.append(('CORE1', 9 + r, f'R{r}', 26))
-    LINKS.append(('CORE2', 9 + r, f'R{r}', 27))
+    LINKS.append(('CORE1', 9 + r, f'R{r}A', 26))
+    LINKS.append(('CORE2', 9 + r, f'R{r}B', 26))
+    LINKS.append((f'R{r}A', 27, f'R{r}B', 27))
+    LINKS.append((f'R{r}A', 25, f'R{r}B', 25))
 
 
 def main():
