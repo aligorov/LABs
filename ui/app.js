@@ -45,6 +45,7 @@ let inventoryFilter = 'all';
 let hoveredNodeId = null;
 let spacePressed = false;
 let displayLayout = new Map();
+let submapShift = { gid: undefined, x: 0, y: 0 };
 const cliState = new Map();
 
 function tierOf(node) {
@@ -83,9 +84,10 @@ function visiblePorts(node) {
   return wired.length ? wired : node.ports.slice(0, 2);
 }
 
-let lab = { nodes: [], links: [] };
+let lab = { nodes: [], links: [], groups: [] };
 let selected = null;
 let nodeSelection = new Set();
+let currentGroupId = null;
 let armed = null;
 let gesture = null;
 let canvasMovePending = false;
@@ -99,6 +101,7 @@ let version = 0;
 let notificationTimer;
 let shownCredentials = null;
 let lastCardClick = null;
+let lastGroupClick = null;
 let terminalSession = null;
 let closingConsole = Promise.resolve();
 let menuAnchor = null;
@@ -132,6 +135,71 @@ function formatBytes(bytes) {
 }
 
 const nodeById = (id) => lab.nodes.find((node) => node.id === id);
+const groupById = (gid) => (lab.groups || []).find((g) => g.id === gid);
+const groupChain = (gid) => {
+  const chain = [];
+  const seen = new Set();
+  let cur = groupById(gid);
+  while (cur && !seen.has(cur.id)) {
+    chain.unshift(cur);
+    seen.add(cur.id);
+    cur = cur.parentGroupId ? groupById(cur.parentGroupId) : null;
+  }
+  return chain;
+};
+const topCollapsedGroupOnCurrentView = (node) => {
+  if (!node?.groupId) return null;
+  const curId = currentGroupId || null;
+  const chain = groupChain(node.groupId);
+  const idx = curId ? chain.findIndex((g) => g.id === curId) : -1;
+  if (curId && idx === -1) return null; // узел снаружи текущей подкарты -> будет Ghost
+  const subChain = curId ? chain.slice(idx + 1) : chain;
+  for (const g of subChain) {
+    if (!g.expanded) return g;
+  }
+  return null;
+};
+const descendantGroupIds = (gid) => {
+  const res = new Set([gid]);
+  let added = true;
+  while (added) {
+    added = false;
+    for (const g of (lab.groups || [])) {
+      if (g.parentGroupId && res.has(g.parentGroupId) && !res.has(g.id)) {
+        res.add(g.id);
+        added = true;
+      }
+    }
+  }
+  return res;
+};
+const nodesInGroupTree = (gid) => {
+  const tree = descendantGroupIds(gid);
+  return lab.nodes.filter((n) => tree.has(n.groupId));
+};
+const isNodeDirectlyVisible = (node) => {
+  const curId = currentGroupId || null;
+  if (!node.groupId) return curId === null;
+  if (node.groupId === curId) return true;
+  const chain = groupChain(node.groupId);
+  const idx = curId ? chain.findIndex((g) => g.id === curId) : -1;
+  if (curId && idx === -1) return false;
+  const subChain = curId ? chain.slice(idx + 1) : chain;
+  return subChain.every((g) => Boolean(g.expanded));
+};
+const groupsVisibleInView = () => {
+  const curId = currentGroupId || null;
+  return (lab.groups || []).filter((g) => (g.parentGroupId || null) === curId);
+};
+function enterGroup(gid) {
+  currentGroupId = gid || null;
+  submapShift = { gid: undefined, x: 0, y: 0 };
+  armed = null;
+  selected = null;
+  nodeSelection.clear();
+  autoFit = true;
+  render();
+}
 const samePort = (a, b) => a && b && a[0] === b[0] && a[1] === b[1];
 const linkAt = (endpoint) => lab.links.find((link) => samePort(link.a, endpoint) || samePort(link.b, endpoint));
 const farPort = (link, endpoint) => samePort(link.a, endpoint) ? link.b : link.a;
@@ -237,6 +305,8 @@ function render() {
   for (const id of nodeSelection) {
     if (!nodeById(id)) nodeSelection.delete(id);
   }
+  if (currentGroupId && !groupById(currentGroupId)) currentGroupId = null;
+  if (selected?.type === 'group' && !groupById(selected.id)) selected = null;
   if (selected?.type === 'node' && !nodeSelection.has(selected.id)) {
     const id = [...nodeSelection].at(-1);
     selected = id === undefined ? null : { type: 'node', id };
@@ -272,10 +342,14 @@ function render() {
   }
   const sub = $('#canvas-subtitle');
   if (sub) {
-    sub.textContent = compactPorts
-      ? `Компактный режим: показаны занятые порты · Узлов: ${lab.nodes.length}, связей: ${lab.links.length}`
-      : `Полный режим: показаны все интерфейсы · Узлов: ${lab.nodes.length}, связей: ${lab.links.length}`;
+    const curG = currentGroupId ? groupById(currentGroupId) : null;
+    sub.textContent = curG
+      ? `Подкарта «${curG.name}»${curG.comment ? ` · ${curG.comment}` : ''} · Двойной клик по карточке — консоль/переход`
+      : (compactPorts
+        ? `Компактный режим: показаны занятые порты · Узлов: ${lab.nodes.length}, связей: ${lab.links.length}`
+        : `Полный режим: показаны все интерфейсы · Узлов: ${lab.nodes.length}, связей: ${lab.links.length}`);
   }
+  renderBreadcrumbs();
   $('#filter-count-all').textContent = lab.nodes.length;
   $('#filter-count-running').textContent = activeCount;
   const issuesCountEl = $('#filter-count-issues');
@@ -296,6 +370,28 @@ function render() {
   renderCanvas();
   renderDetails();
   renderNodeMenu();
+}
+
+function renderBreadcrumbs() {
+  const nav = $('#canvas-breadcrumbs');
+  const titleEl = $('#canvas-title');
+  if (!nav) return;
+  const groups = lab.groups || [];
+  if (!currentGroupId && !groups.length) {
+    nav.hidden = true;
+    nav.innerHTML = '';
+    if (titleEl) titleEl.textContent = 'Топология';
+    return;
+  }
+  const chain = currentGroupId ? groupChain(currentGroupId) : [];
+  if (titleEl) titleEl.textContent = chain.length ? chain.at(-1).name : 'Топология';
+  nav.hidden = false;
+  const parts = [`<button type="button" class="crumb ${!currentGroupId ? 'is-current' : ''}" data-crumb-group="">Главная схема</button>`];
+  chain.forEach((g, idx) => {
+    const last = idx === chain.length - 1;
+    parts.push(`<span class="crumb-sep">›</span><button type="button" class="crumb ${last ? 'is-current' : ''}" data-crumb-group="${escapeText(g.id)}">${escapeText(g.name)}</button>`);
+  });
+  nav.innerHTML = parts.join('');
 }
 
 function renderInventory() {
@@ -329,7 +425,8 @@ function renderInventory() {
         ${nodes.map((node) => {
           const kind = kindOf(node);
           const tier = tierOf(node);
-          const subtitle = [modelOf(node) !== 'CHR' ? modelOf(node) : '', commentOf(node)].filter(Boolean).join(' · ');
+          const grp = node.groupId && groupById(node.groupId);
+          const subtitle = [grp ? `📁 ${grp.name}` : '', modelOf(node) !== 'CHR' ? modelOf(node) : '', commentOf(node)].filter(Boolean).join(' · ');
           const issue = hasIssue(node);
           return `<li class="device-row ${nodeSelection.has(node.id) ? 'is-selected' : ''}">
             <button type="button" class="device-select" data-node="${node.id}" aria-haspopup="menu" aria-pressed="${nodeSelection.has(node.id)}">
@@ -358,10 +455,70 @@ function cardRenderedHeight(node) {
   return 68 + 23 * shown + extra;
 }
 
+function viewItems() {
+  const directNodes = lab.nodes.filter(isNodeDirectlyVisible);
+  const directIds = new Set(directNodes.map((n) => n.id));
+  const groups = groupsVisibleInView();
+  const collapsedGroupsInView = groups.filter((g) => !g.expanded);
+  const expandedGroupsInView = groups.filter((g) => Boolean(g.expanded));
+  const ghostMap = new Map();
+  if (currentGroupId) {
+    for (const link of lab.links) {
+      const aIn = directIds.has(link.a[0]);
+      const bIn = directIds.has(link.b[0]);
+      if (aIn && !bIn) {
+        const gNode = nodeById(link.b[0]);
+        if (gNode) {
+          if (!ghostMap.has(gNode.id)) ghostMap.set(gNode.id, { node: gNode, ports: new Set() });
+          ghostMap.get(gNode.id).ports.add(link.b[1]);
+        }
+      } else if (bIn && !aIn) {
+        const gNode = nodeById(link.a[0]);
+        if (gNode) {
+          if (!ghostMap.has(gNode.id)) ghostMap.set(gNode.id, { node: gNode, ports: new Set() });
+          ghostMap.get(gNode.id).ports.add(link.a[1]);
+        }
+      }
+    }
+  }
+  const ghosts = [...ghostMap.values()];
+  return { directNodes, directIds, groups, collapsedGroupsInView, expandedGroupsInView, ghosts };
+}
+
+function visiblePortsForView(node, ghostPortsSet = null) {
+  if (ghostPortsSet) {
+    if (expandedCards.has(node.id)) return node.ports;
+    return node.ports.filter((p) => ghostPortsSet.has(p) || (armed && armed[0] === node.id && armed[1] === p));
+  }
+  return visiblePorts(node);
+}
+
 function computeDisplayLayout() {
   displayLayout = new Map();
-  if (!lab.nodes.length) return;
-  const sorted = [...lab.nodes].sort((a, b) => a.x - b.x || a.y - b.y || a.id - b.id);
+  const { directNodes, ghosts } = viewItems();
+  if (!currentGroupId) {
+    submapShift = { gid: null, x: 0, y: 0 };
+  } else if (submapShift.gid !== currentGroupId) {
+    const minInnerX = directNodes.length ? Math.min(...directNodes.map((n) => n.x)) : 40;
+    const targetY = ghosts.length ? 215 : 40;
+    const minInnerY = directNodes.length ? Math.min(...directNodes.map((n) => n.y)) : targetY;
+    submapShift = {
+      gid: currentGroupId,
+      x: directNodes.length ? (40 - minInnerX) : 0,
+      y: directNodes.length ? (targetY - minInnerY) : 0,
+    };
+  }
+  const shiftX = submapShift.x;
+  const shiftY = submapShift.y;
+
+  // Размещаем Ghost-порталы аккуратным верхним рядом
+  ghosts.forEach((g, idx) => {
+    displayLayout.set(g.node.id, { x: 40 + idx * 215, y: 26, isGhost: true, ghostPorts: g.ports });
+  });
+
+  if (!directNodes.length) return;
+  const shifted = directNodes.map((n) => ({ ...n, x: n.x + shiftX, y: n.y + shiftY }));
+  const sorted = shifted.sort((a, b) => a.x - b.x || a.y - b.y || a.id - b.id);
   const lanes = [];
   for (const node of sorted) {
     let lane = lanes.find((entry) => Math.abs(entry.x - node.x) < 165);
@@ -383,11 +540,27 @@ function computeDisplayLayout() {
   }
 }
 
+function groupPosition(grp) {
+  if (gesture?.kind === 'move-group' && gesture.gid === grp.id) return { x: gesture.x, y: gesture.y };
+  return { x: grp.x + submapShift.x, y: grp.y + submapShift.y };
+}
+
 function dimensions() {
   computeDisplayLayout();
+  const { directNodes, collapsedGroupsInView, ghosts } = viewItems();
+  const xs = [
+    ...directNodes.map((n) => (displayLayout.get(n.id)?.x ?? n.x) + 216),
+    ...ghosts.map((g) => (displayLayout.get(g.node.id)?.x ?? 0) + 216),
+    ...collapsedGroupsInView.map((g) => groupPosition(g).x + 240),
+  ];
+  const ys = [
+    ...directNodes.map((n) => (displayLayout.get(n.id)?.y ?? n.y) + cardRenderedHeight(n) + 40),
+    ...ghosts.map((g) => (displayLayout.get(g.node.id)?.y ?? 0) + 190),
+    ...collapsedGroupsInView.map((g) => groupPosition(g).y + 150),
+  ];
   return {
-    width: Math.max(1180, ...lab.nodes.map((node) => (displayLayout.get(node.id)?.x ?? node.x) + 216)),
-    height: Math.max(720, ...lab.nodes.map((node) => (displayLayout.get(node.id)?.y ?? node.y) + cardRenderedHeight(node) + 32)),
+    width: Math.max(1180, ...xs),
+    height: Math.max(720, ...ys),
   };
 }
 
@@ -403,22 +576,32 @@ function sizeWorld() {
 
 function displayPosition(node) {
   if (gesture?.kind === 'move') return gesture.positions.get(node.id) || displayLayout.get(node.id) || node;
+  if (gesture?.kind === 'move-frame' && gesture.positions.has(node.id)) return gesture.positions.get(node.id);
   return displayLayout.get(node.id) || node;
 }
 
 function portSide(endpoint, peer) {
   if (!peer) return 'right';
   const a = displayPosition(nodeById(endpoint[0]));
-  const b = displayPosition(nodeById(peer[0]));
+  const peerNode = nodeById(peer[0]);
+  const collapsed = topCollapsedGroupOnCurrentView(peerNode);
+  const b = collapsed ? groupPosition(collapsed) : displayPosition(peerNode);
   return b.x < a.x - 26 ? 'left' : 'right';
 }
 
 function anchor(endpoint, peer) {
   const node = nodeById(endpoint[0]);
+  const collapsed = topCollapsedGroupOnCurrentView(node);
+  if (collapsed) {
+    const gp = groupPosition(collapsed);
+    const peerObj = peer ? (topCollapsedGroupOnCurrentView(nodeById(peer[0])) ? groupPosition(topCollapsedGroupOnCurrentView(nodeById(peer[0]))) : displayPosition(nodeById(peer[0]))) : null;
+    const right = !peerObj || peerObj.x >= gp.x;
+    return { x: gp.x + (right ? 204 : 0), y: gp.y + 56, direction: right ? 1 : -1 };
+  }
   const location = displayPosition(node);
   const side = portSide(endpoint, peer);
   const btn = devices.querySelector(`.port[data-id="${node.id}"][data-port="${endpoint[1]}"]`);
-  const yOffset = btn ? (btn.offsetTop + 11.5) : (64 + Math.max(0, visiblePorts(node).indexOf(endpoint[1])) * 23);
+  const yOffset = btn ? (btn.offsetTop + 11.5) : (64 + Math.max(0, visiblePortsForView(node, location.ghostPorts).indexOf(endpoint[1])) * 23);
   return { x: location.x + (side === 'right' ? 172 : 0), y: location.y + yOffset, direction: side === 'right' ? 1 : -1 };
 }
 
@@ -446,6 +629,7 @@ function applyTopologyHighlight(nodeId = hoveredNodeId) {
   }
   const hasHover = activeNodes.size > 0;
   for (const card of devices.children) {
+    if (!card.dataset.card) continue;
     const id = Number(card.dataset.card);
     card.classList.toggle('topology-focus', hasHover && activeNodes.has(id));
     card.classList.toggle('topology-dimmed', hasHover && !activeNodes.has(id));
@@ -455,13 +639,43 @@ function applyTopologyHighlight(nodeId = hoveredNodeId) {
   }
   for (const path of cables.querySelectorAll('.cable-visible')) {
     const linkId = path.dataset.linkVisible;
-    path.classList.toggle('topology-focus', hasHover && activeLinks.has(linkId));
-    path.classList.toggle('topology-dimmed', hasHover && !activeLinks.has(linkId));
+    const bundleIds = path.dataset.bundleLinks ? path.dataset.bundleLinks.split(',') : [linkId];
+    const hit = bundleIds.some((id) => activeLinks.has(id));
+    path.classList.toggle('topology-focus', hasHover && hit);
+    path.classList.toggle('topology-dimmed', hasHover && !hit);
   }
 }
 
 function renderCables() {
-  cables.innerHTML = lab.links.map((link) => {
+  const { directIds, ghosts } = viewItems();
+  const ghostIds = new Set(ghosts.map((g) => g.node.id));
+  const visSet = new Set([...directIds, ...ghostIds]);
+  const singleLinks = [];
+  const bundles = new Map();
+
+  for (const link of lab.links) {
+    const aNode = nodeById(link.a[0]);
+    const bNode = nodeById(link.b[0]);
+    const aCol = topCollapsedGroupOnCurrentView(aNode);
+    const bCol = topCollapsedGroupOnCurrentView(bNode);
+    const aKey = aCol ? `g:${aCol.id}` : (visSet.has(link.a[0]) ? `n:${link.a[0]}:${link.a[1]}` : null);
+    const bKey = bCol ? `g:${bCol.id}` : (visSet.has(link.b[0]) ? `n:${link.b[0]}:${link.b[1]}` : null);
+    if (!aKey || !bKey) continue;
+    if (aCol && bCol && aCol.id === bCol.id) continue; // внутренний кабель свёрнутой подкарты скрыт
+    if (!currentGroupId && !aCol && !bCol) {
+      singleLinks.push(link);
+      continue;
+    }
+    if (currentGroupId && !aCol && !bCol && (directIds.has(link.a[0]) || directIds.has(link.b[0]))) {
+      singleLinks.push(link);
+      continue;
+    }
+    const pairKey = [aKey, bKey].sort().join('--');
+    if (!bundles.has(pairKey)) bundles.set(pairKey, []);
+    bundles.get(pairKey).push(link);
+  }
+
+  const singleSvg = singleLinks.map((link) => {
     const path = curve(anchor(link.a, link.b), anchor(link.b, link.a));
     const cap = lab.captures?.[link.id]?.active ? 'capturing' : '';
     const stateCls = link.disabled ? 'disabled' : (linkUp(link) ? 'running' : '');
@@ -470,58 +684,140 @@ function renderCables() {
       <path class="cable-visible ${selectionIs('link', link.id) ? 'selected' : ''} ${stateCls} ${cap}"
             data-link-visible="${link.id}" d="${path}" aria-hidden="true"></path>`;
   }).join('');
+
+  const bundleSvg = [...bundles.values()].map((list) => {
+    const rep = list[0];
+    const aPt = anchor(rep.a, rep.b);
+    const bPt = anchor(rep.b, rep.a);
+    const path = curve(aPt, bPt);
+    const anyUp = list.some((l) => linkUp(l));
+    const allDisabled = list.every((l) => l.disabled);
+    const stateCls = allDisabled ? 'disabled' : (anyUp ? 'running' : '');
+    const idsStr = list.map((l) => l.id).join(',');
+    const midX = Math.round((aPt.x + bPt.x) / 2);
+    const midY = Math.round((aPt.y + bPt.y) / 2);
+    const badge = list.length > 1
+      ? `<g class="cable-bundle-badge" transform="translate(${midX},${midY})"><rect x="-15" y="-9" width="30" height="18"></rect><text>×${list.length}</text></g>`
+      : '';
+    return `<path class="cable" data-link="${rep.id}" d="${path}" tabindex="0" role="button"
+             aria-label="Связка (${list.length})"></path>
+      <path class="cable-visible bundle ${list.some((l) => selectionIs('link', l.id)) ? 'selected' : ''} ${stateCls}"
+            data-link-visible="${rep.id}" data-bundle-links="${idsStr}" d="${path}" aria-hidden="true"></path>${badge}`;
+  }).join('');
+
+  cables.innerHTML = singleSvg + bundleSvg;
   applyTopologyHighlight(hoveredNodeId);
+}
+
+function renderCardHtml(node, opts = {}) {
+  const { isGhost = false, ghostPorts = null } = opts;
+  const kind = kindOf(node);
+  const tier = tierOf(node);
+  const client = node.role === 'Клиент' ? 'client' : '';
+  const issue = hasIssue(node);
+  const shown = visiblePortsForView(node, ghostPorts);
+  const hiddenCount = node.ports.length - shown.length;
+  const isExpanded = expandedCards.has(node.id);
+  const ports = shown.map((port) => {
+    const endpoint = [node.id, port];
+    const link = linkAt(endpoint);
+    const peer = link && farPort(link, endpoint);
+    const peerNode = peer && nodeById(peer[0]);
+    const peerGroup = peerNode && topCollapsedGroupOnCurrentView(peerNode);
+    const peerText = peerGroup ? peerGroup.name : peerNode?.name;
+    const label = portName(node, port);
+    return `<button class="port ${link ? 'wired' : ''} ${link && linkUp(link) ? 'live' : ''} ${samePort(armed, endpoint) ? 'armed' : ''}"
+                   data-id="${node.id}" data-port="${port}" data-side="${portSide(endpoint, peer)}"
+                   aria-label="${portLabel(endpoint)}" title="${peer ? portLabel(peer) : 'Свободный порт'}">
+              <span class="port-name">${escapeText(label)}</span>
+              ${peerText ? `<span class="port-peer">${escapeText(peerText)}</span>` : ''}
+            </button>`;
+  }).join('');
+  const modelLabel = isGhost ? '↗ Внешний (портал)' : (kind === 'router' ? (modelOf(node) || 'CHR') : kinds[kind].label);
+  const httpUrl = node.status === 'running' && node.ready?.includes('http') ? `${location.protocol}//${location.hostname}:${node.http}/` : null;
+  const quickBar = `<div class="card-quick">
+    ${node.console ? `<button type="button" data-quick="console" data-id="${node.id}" title="Консоль QEMU">${icon('terminal')}</button>` : ''}
+    ${httpUrl ? `<a href="${httpUrl}" target="_blank" rel="noopener noreferrer" title="Открыть WebFig">${icon('external')}</a>` : ''}
+    ${hasPowerControls(node) ? `<button type="button" data-quick="${canStartNode(node) ? 'start' : 'stop'}" data-id="${node.id}" title="${canStartNode(node) ? 'Запустить' : 'Остановить'}" ${node.status === 'stopping' ? 'disabled' : ''}>${icon(canStartNode(node) ? 'play' : 'stop')}</button>` : ''}
+    <button type="button" data-quick="menu" data-id="${node.id}" title="Действия">${icon('more')}</button>
+  </div>`;
+  const expandBtn = (hiddenCount > 0 || (compactPorts && isExpanded && node.ports.length > 3))
+    ? `<button type="button" class="card-more-ports" data-toggle-ports="${node.id}">${isExpanded
+      ? (isGhost ? 'Свернуть порты' : 'Свернуть свободные')
+      : (isGhost ? `Все порты (${node.ports.length}п)` : `+${hiddenCount} свободных (${node.ports.length}п)`)}</button>`
+    : '';
+  const pos = displayPosition(node);
+  return `<article class="card ${isGhost ? 'ghost' : ''} ${client} tier-${tier} kind-${kind} ${issue ? 'has-issue' : ''} ${nodeSelection.has(node.id) ? 'selected' : ''}" data-card="${node.id}"
+                  style="top:${pos.y}px;left:${pos.x}px">
+    ${quickBar}
+    <button class="card-head" data-id="${node.id}" aria-label="${escapeText(node.name)}, ${labels[node.status]}" aria-haspopup="menu" aria-pressed="${nodeSelection.has(node.id)}">
+      <span class="node-icon ${kind} tier-${tier} ${client}">${icon(kind)}</span>
+      <span class="card-title-wrap">
+        <span class="title">${escapeText(node.name)}</span>
+        <span class="model-badge">${escapeText(modelLabel)}</span>
+      </span>
+      <i class="status-dot ${issue && node.status === 'running' ? 'warn' : node.status}" title="${escapeText(node.managementError || node.error || labels[node.status])}"></i>
+    </button>
+    <div class="card-ports">${ports}${expandBtn}</div>
+  </article>`;
+}
+
+function renderGroupCardHtml(grp) {
+  const members = nodesInGroupTree(grp.id);
+  const pwr = members.filter(hasPowerControls);
+  const up = pwr.filter((n) => n.status === 'running').length;
+  const issues = members.filter(hasIssue).length;
+  const pos = groupPosition(grp);
+  const badgeCls = issues ? 'warn' : (up === pwr.length && pwr.length ? '' : 'live');
+  const badgeTxt = issues ? `⚠ ${issues} пробл.` : (pwr.length ? `${up}/${pwr.length} раб.` : `${members.length} устр.`);
+  return `<article class="group-card ${issues ? 'has-issue' : ''} ${selectionIs('group', grp.id) ? 'selected' : ''}" data-group-card="${escapeText(grp.id)}" style="top:${pos.y}px;left:${pos.x}px">
+    <div class="group-card-head" data-group-drag="${escapeText(grp.id)}">
+      <span class="group-card-icon">${icon('folder')}</span>
+      <div style="min-width:0">
+        <div class="group-card-title">${escapeText(grp.name)}</div>
+        <div class="group-card-sub">${escapeText(grp.comment || `${members.length} устройств`)}</div>
+      </div>
+    </div>
+    <div class="group-card-body">
+      <div class="group-card-stats">
+        <span>Устройств: <strong>${members.length}</strong></span>
+        <span class="badge ${badgeCls}">${badgeTxt}</span>
+      </div>
+      <div class="group-card-actions">
+        <button type="button" class="button confirm" data-open-group="${escapeText(grp.id)}">Открыть</button>
+        <button type="button" class="button light" data-toggle-expand-group="${escapeText(grp.id)}" title="Развернуть прямо на схеме">⊞</button>
+      </div>
+    </div>
+  </article>`;
+}
+
+function renderGroupFrameHtml(grp) {
+  const members = nodesInGroupTree(grp.id).filter((n) => displayLayout.has(n.id));
+  if (!members.length) return '';
+  const xs = members.map((n) => displayPosition(n).x);
+  const ys = members.map((n) => displayPosition(n).y);
+  const x1 = Math.min(...xs) - 22;
+  const y1 = Math.min(...ys) - 34;
+  const x2 = Math.max(...xs) + 194;
+  const y2 = Math.max(...members.map((n) => displayPosition(n).y + cardRenderedHeight(n))) + 20;
+  return `<div class="group-frame" data-group-frame="${escapeText(grp.id)}" style="left:${x1}px;top:${y1}px;width:${x2 - x1}px;height:${y2 - y1}px">
+    <div class="group-frame-head" data-frame-drag="${escapeText(grp.id)}">
+      <span>${escapeText(grp.name)}</span>
+      <button type="button" data-open-group="${escapeText(grp.id)}" title="Открыть отдельно">↗</button>
+      <button type="button" data-toggle-expand-group="${escapeText(grp.id)}" title="Свернуть в блок">⊟</button>
+    </div>
+  </div>`;
 }
 
 function renderCanvas() {
   sizeWorld();
-  devices.innerHTML = lab.nodes.map((node) => {
-    const kind = kindOf(node);
-    const tier = tierOf(node);
-    const client = node.role === 'Клиент' ? 'client' : '';
-    const issue = hasIssue(node);
-    const shown = visiblePorts(node);
-    const hiddenCount = node.ports.length - shown.length;
-    const isExpanded = expandedCards.has(node.id);
-    const ports = shown.map((port) => {
-      const endpoint = [node.id, port];
-      const link = linkAt(endpoint);
-      const peer = link && farPort(link, endpoint);
-      const peerNode = peer && nodeById(peer[0]);
-      const label = portName(node, port);
-      return `<button class="port ${link ? 'wired' : ''} ${link && linkUp(link) ? 'live' : ''} ${samePort(armed, endpoint) ? 'armed' : ''}"
-                     data-id="${node.id}" data-port="${port}" data-side="${portSide(endpoint, peer)}"
-                     aria-label="${portLabel(endpoint)}" title="${peer ? portLabel(peer) : 'Свободный порт'}">
-                <span class="port-name">${escapeText(label)}</span>
-                ${peerNode ? `<span class="port-peer">${escapeText(peerNode.name)}</span>` : ''}
-              </button>`;
-    }).join('');
-    const modelLabel = kind === 'router' ? (modelOf(node) || 'CHR') : kinds[kind].label;
-    const httpUrl = node.status === 'running' && node.ready?.includes('http') ? `${location.protocol}//${location.hostname}:${node.http}/` : null;
-    const quickBar = `<div class="card-quick">
-      ${node.console ? `<button type="button" data-quick="console" data-id="${node.id}" title="Консоль QEMU">${icon('terminal')}</button>` : ''}
-      ${httpUrl ? `<a href="${httpUrl}" target="_blank" rel="noopener noreferrer" title="Открыть WebFig">${icon('external')}</a>` : ''}
-      ${hasPowerControls(node) ? `<button type="button" data-quick="${canStartNode(node) ? 'start' : 'stop'}" data-id="${node.id}" title="${canStartNode(node) ? 'Запустить' : 'Остановить'}" ${node.status === 'stopping' ? 'disabled' : ''}>${icon(canStartNode(node) ? 'play' : 'stop')}</button>` : ''}
-      <button type="button" data-quick="menu" data-id="${node.id}" title="Действия">${icon('more')}</button>
-    </div>`;
-    const expandBtn = (hiddenCount > 0 || (compactPorts && isExpanded && node.ports.length > 3))
-      ? `<button type="button" class="card-more-ports" data-toggle-ports="${node.id}">${isExpanded ? 'Свернуть свободные' : `+${hiddenCount} свободных (${node.ports.length}п)`}</button>`
-      : '';
-    const pos = displayPosition(node);
-    return `<article class="card ${client} tier-${tier} kind-${kind} ${issue ? 'has-issue' : ''} ${nodeSelection.has(node.id) ? 'selected' : ''}" data-card="${node.id}"
-                    style="top:${pos.y}px;left:${pos.x}px">
-      ${quickBar}
-      <button class="card-head" data-id="${node.id}" aria-label="${escapeText(node.name)}, ${labels[node.status]}" aria-haspopup="menu" aria-pressed="${nodeSelection.has(node.id)}">
-        <span class="node-icon ${kind} tier-${tier} ${client}">${icon(kind)}</span>
-        <span class="card-title-wrap">
-          <span class="title">${escapeText(node.name)}</span>
-          <span class="model-badge">${escapeText(modelLabel)}</span>
-        </span>
-        <i class="status-dot ${issue && node.status === 'running' ? 'warn' : node.status}" title="${escapeText(node.managementError || node.error || labels[node.status])}"></i>
-      </button>
-      <div class="card-ports">${ports}${expandBtn}</div>
-    </article>`;
-  }).join('');
+  const { directNodes, collapsedGroupsInView, expandedGroupsInView, ghosts } = viewItems();
+  devices.innerHTML = [
+    ...expandedGroupsInView.map(renderGroupFrameHtml),
+    ...collapsedGroupsInView.map(renderGroupCardHtml),
+    ...ghosts.map((g) => renderCardHtml(g.node, { isGhost: true, ghostPorts: g.ports })),
+    ...directNodes.map((n) => renderCardHtml(n)),
+  ].join('');
   renderCables();
   hint();
 }
@@ -565,12 +861,107 @@ function renderLabOverview(root) {
     ${issues.length ? `<div class="detail-section"><h4>Требуют внимания</h4><ul class="issue-list">
       ${issues.map((n) => `<li><button type="button" data-focus-node="${n.id}"><strong>${escapeText(n.name)}</strong>: ${escapeText(n.managementError || n.error || n.scriptError || 'Ошибка')}</button></li>`).join('')}
     </ul></div>` : ''}
+    ${(lab.groups || []).length ? `<div class="detail-section"><h4>Подкарты (${lab.groups.length})</h4><ul class="port-list">
+      ${lab.groups.map((g) => {
+        const mems = nodesInGroupTree(g.id);
+        const pwr = mems.filter(hasPowerControls);
+        const up = pwr.filter((n) => n.status === 'running').length;
+        const gIss = mems.filter(hasIssue).length;
+        return `<li>
+          <button type="button" class="button-link" data-select-group="${escapeText(g.id)}" style="text-align:left;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+            📁 ${escapeText(g.name)} <small style="color:#668092">(${mems.length}${pwr.length ? `, ${up}/${pwr.length}` : ''}${gIss ? `, ⚠${gIss}` : ''})</small>
+          </button>
+          <span class="port-row-peer">
+            <button type="button" class="button light submap-btn" data-toggle-expand-group="${escapeText(g.id)}" title="${g.expanded ? 'Свернуть' : 'Развернуть на схеме'}">${g.expanded ? '⊟' : '⊞'}</button>
+            <button type="button" class="button light submap-btn" data-open-group="${escapeText(g.id)}" title="Открыть подкарту">↗</button>
+          </span>
+        </li>`;
+      }).join('')}
+    </ul></div>` : ''}
     <div class="detail-section">
       <h4>Быстрое управление</h4>
-      <p>• Кнопка <strong>Авто-раскладка</strong> над схемой красиво выстроит NAT → ISP → Ядро → Зоны → Шкафы.<br>
+      <p>• Кнопка <strong>Подкарта</strong> объединяет выбранные устройства в сворачиваемый блок.<br>
+      • Двойной клик по подкарте или кнопка <strong>Открыть</strong> — вход внутрь (выход через «хлебные крошки»).<br>
+      • Кнопка <strong>Авто-раскладка</strong> красиво выстроит видимые устройства.<br>
       • Кнопка <strong>Только занятые порты</strong> скрывает десятки пустых портов.<br>
-      • Клик по группе слева запускает/останавливает всю роль сразу.<br>
       • <strong>${isMac ? 'Cmd' : 'Ctrl'}+клик</strong> или рамка — массовый выбор · <strong>Space+drag</strong> — сдвиг схемы.</p>
+    </div>`;
+}
+
+function renderGhostJumpBanner(node) {
+  if (!currentGroupId || isNodeDirectlyVisible(node)) return '';
+  const targetName = node.groupId ? (groupById(node.groupId)?.name || 'Подкарта') : 'Главная схема';
+  return `<div class="detail-section" style="margin-top:8px">
+    <button type="button" class="button light details-action" data-open-group="${escapeText(node.groupId || '')}">↗ Открыть на уровне «${escapeText(targetName)}»</button>
+  </div>`;
+}
+
+function renderNodeGroupSection(node) {
+  const groups = lab.groups || [];
+  if (!groups.length && !node.groupId) return '';
+  const options = [
+    `<option value="" ${!node.groupId ? 'selected' : ''}>Главная схема (без подкарты)</option>`,
+    ...groups.map((g) => {
+      const pathLabel = groupChain(g.id).map((x) => x.name).join(' / ');
+      return `<option value="${escapeText(g.id)}" ${node.groupId === g.id ? 'selected' : ''}>${escapeText(pathLabel)}</option>`;
+    }),
+  ].join('');
+  return `<div class="detail-section"><h4>Подкарта (иерархия)</h4>
+    <div class="winbox-field">
+      <select data-move-node-group="${node.id}" aria-label="Подкарта устройства"
+        style="flex:1;min-width:0;height:30px;border:1px solid #ccd9e0;border-radius:6px;padding:0 6px;font-size:12px">${options}</select>
+      ${node.groupId ? `<button type="button" class="button light" data-open-group="${escapeText(node.groupId)}" title="Открыть подкарту">↗</button>` : ''}
+    </div>
+  </div>`;
+}
+
+function renderGroupDetails(root, grp) {
+  const members = nodesInGroupTree(grp.id);
+  const pwr = members.filter(hasPowerControls);
+  const up = pwr.filter((n) => n.status === 'running').length;
+  const startCnt = pwr.filter(canStartNode).length;
+  const stopCnt = pwr.filter(canStopNode).length;
+  const issues = members.filter(hasIssue).length;
+  const memberSet = new Set(members.map((n) => n.id));
+  const extLinks = lab.links.filter((l) => memberSet.has(l.a[0]) !== memberSet.has(l.b[0])).length;
+  const inCurrent = currentGroupId === grp.id;
+  root.innerHTML = `<div class="details-banner">
+      <span class="detail-icon">${icon('folder')}</span>
+      <div><h3>${escapeText(grp.name)}</h3><p class="device-comment">${escapeText(grp.comment || 'Подкарта (контейнер)')}</p></div>
+    </div>
+    <div class="details-status">
+      <span class="details-status-left">${members.length} устр. · ${pwr.length ? `${up}/${pwr.length} CHR работает` : 'без CHR'}${issues ? ` · ⚠ ${issues}` : ''}</span>
+      <button type="button" class="button-link" data-edit-group="${escapeText(grp.id)}">Изменить</button>
+    </div>
+    <div class="action-pair" style="margin-top:8px">
+      ${inCurrent
+        ? `<button type="button" class="button light" data-open-group="${escapeText(grp.parentGroupId || '')}">← На уровень выше</button>`
+        : `<button type="button" class="button confirm" data-open-group="${escapeText(grp.id)}">Открыть подкарту</button>`}
+      <button type="button" class="button light" data-toggle-expand-group="${escapeText(grp.id)}" title="${grp.expanded ? 'Свернуть обратно в блок' : 'Развернуть устройства прямо на схеме'}">${grp.expanded ? '⊟ Свернуть' : '⊞ Развернуть'}</button>
+    </div>
+    ${pwr.length ? `<div class="action-pair" style="margin-top:6px">
+      <button type="button" class="button confirm" data-group-action="start" data-group-id="${escapeText(grp.id)}" ${startCnt ? '' : 'disabled'}>${icon('play')}Запустить (${startCnt})</button>
+      <button type="button" class="button light" data-group-action="stop" data-group-id="${escapeText(grp.id)}" ${stopCnt ? '' : 'disabled'}>${icon('stop')}Остановить (${stopCnt})</button>
+    </div>` : ''}
+    <div class="detail-section">
+      <h4>Устройства в подкарте (${members.length}) · внешних связей: ${extLinks}</h4>
+      ${members.length ? `<ul class="port-list">${members.map((m) => {
+        const issue = hasIssue(m);
+        return `<li>
+          <a href="#node-${m.id}" data-focus-node="${m.id}" style="display:flex;align-items:center;gap:6px;min-width:0">
+            <i class="status-dot ${issue && m.status === 'running' ? 'warn' : m.status}"></i>
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeText(m.name)}</span>
+          </a>
+          <span class="port-row-peer">
+            <span style="color:#657d90;font-size:11px">${escapeText(kindOf(m) === 'router' ? (modelOf(m) || 'CHR') : kinds[kindOf(m)].label)}</span>
+            <button type="button" class="unlink-mini" data-remove-from-group="${m.id}" data-group-id="${escapeText(grp.id)}" title="Вынести из подкарты">${icon('close')}</button>
+          </span>
+        </li>`;
+      }).join('')}</ul>` : '<p class="form-note">Подкарта пуста. Перенесите сюда устройства через мультивыделение («В подкарту») или инспектор устройства.</p>'}
+    </div>
+    <div class="detail-section">
+      <button type="button" class="button delete-action" data-disband-group="${escapeText(grp.id)}">${icon('trash')}Расформировать подкарту</button>
+      <p class="form-note">Устройства и кабели сохранятся и перенесутся уровнем выше.</p>
     </div>`;
 }
 
@@ -584,6 +975,11 @@ function renderDetails() {
     const prevId = Number(prevForm.dataset.cliForm);
     const prevState = cliState.get(prevId) || { cmd: '/ip/address/print', output: '', busy: false, error: false };
     cliState.set(prevId, { ...prevState, cmd: prevInput.value });
+  }
+  const grp = selected?.type === 'group' && groupById(selected.id);
+  if (grp) {
+    renderGroupDetails(root, grp);
+    return;
   }
   const node = selected?.type === 'node' && nodeById(selected.id);
   const link = selected?.type === 'link' && lab.links.find((entry) => entry.id === selected.id);
@@ -637,6 +1033,7 @@ function renderDetails() {
     root.innerHTML = `<div class="details-banner"><span class="detail-icon pc">${icon('pc')}</span>
       <div><h3>${escapeText(node.name)}</h3><p class="device-comment">${escapeText(subtitleOf(node))}</p></div></div>
       <div class="details-status"><span class="details-status-left"><i class="status-dot ${node.status}"></i>${labels[node.status]}</span></div>
+      ${renderGhostJumpBanner(node)}
       <p class="startup-phase" hidden></p>
       <div class="action-pair">
         <button class="button ${canStart ? 'confirm' : 'light'}" data-action="${canStart ? 'start' : 'stop'}"
@@ -646,6 +1043,7 @@ function renderDetails() {
       <div class="detail-section"><h4>Сеть</h4><ul class="port-list">${ports.join('')}</ul>
         <p class="pc-address"></p>
         <button class="button light details-action" data-action="pc-network" ${canStart ? '' : 'disabled'}>Настроить IPv4</button></div>
+      ${renderNodeGroupSection(node)}
       <div class="detail-section"><button class="button delete-action" data-action="delete" ${canStart ? '' : 'disabled'}>${icon('trash')}Удалить устройство</button></div>`;
     const phase = root.querySelector('.startup-phase');
     phase.hidden = !node.phase && !node.error;
@@ -660,10 +1058,12 @@ function renderDetails() {
       <div class="details-status"><span class="details-status-left"><i class="status-dot ${node.status}"></i>${running ? 'Доступен' : labels[node.status]}</span>
         <button class="button-link" data-action="name">Переименовать</button>
       </div>
+      ${renderGhostJumpBanner(node)}
       ${kind === 'nat' ? `<div class="detail-section"><h4>Доступ через NAT</h4>
         <ul class="port-list"><li>Подсеть DHCP <code>${escapeText(node.subnet)}</code></li><li>Шлюз <code>${escapeText(node.gateway)}</code></li></ul></div>` : ''}
       <div class="detail-section"><h4>Интерфейсы (${node.ports.length})</h4><ul class="port-list">${ports.join('')}</ul>
       ${kind === 'switch' ? '<button class="button light details-action" data-action="ports">Настроить порты</button>' : ''}</div>
+      ${renderNodeGroupSection(node)}
       <div class="detail-section"><button class="button delete-action" data-action="delete">${icon('trash')}Удалить устройство</button></div>`;
     if (node.error) {
       const error = document.createElement('p');
@@ -693,6 +1093,7 @@ function renderDetails() {
       <span class="details-status-left"><i class="status-dot ${hasIssue(node) && running ? 'warn' : node.status}"></i>${labels[node.status]}</span>
       <button type="button" class="button-link" data-action="name">Изменить</button>
     </div>
+    ${renderGhostJumpBanner(node)}
     ${node.phase ? '<p class="startup-phase"></p>' : ''}
     <div class="action-pair">
       <button class="button ${canStart ? 'confirm' : 'light'}" data-action="${canStart ? 'start' : 'stop'}"
@@ -760,6 +1161,7 @@ function renderDetails() {
       <button class="button light details-action" data-action="script">Скрипт запуска</button>
       ${node.scriptError ? '<p class="script-message"></p>' : ''}
     </div>
+    ${renderNodeGroupSection(node)}
     <div class="detail-section">
       <button class="button delete-action" data-action="delete" ${canStart ? '' : 'disabled'}>${icon('trash')}Удалить устройство</button>
     </div>`;
@@ -874,6 +1276,27 @@ function connect(port) {
   }).catch(() => {});
 }
 
+$('#canvas-breadcrumbs')?.addEventListener('click', (event) => {
+  const crumb = event.target.closest('[data-crumb-group]');
+  if (crumb) enterGroup(crumb.dataset.crumbGroup || null);
+});
+
+function focusNodeOnCanvas(id) {
+  const node = nodeById(id);
+  if (!node) return;
+  if (!isNodeDirectlyVisible(node)) {
+    currentGroupId = node.groupId || null;
+    autoFit = false;
+  }
+  select('node', id);
+  const pos = displayPosition(node);
+  viewport.scrollTo({
+    left: Math.max(0, pos.x * scale - viewport.clientWidth * .38),
+    top: Math.max(0, pos.y * scale - viewport.clientHeight * .32),
+    behavior: 'smooth',
+  });
+}
+
 viewport.addEventListener('pointerdown', (event) => {
   if (gesture || canvasMovePending) return;
   if (event.button === 1 || (event.button === 0 && spacePressed)) {
@@ -892,25 +1315,70 @@ viewport.addEventListener('pointerdown', (event) => {
     return;
   }
   if (event.button !== 0) return;
+  if (event.target.closest('.card-quick, .card-more-ports, [data-open-group], [data-toggle-expand-group]')) return;
   const port = endpointOf(event.target);
   const card = event.target.closest('.card');
+  const gCard = !card && event.target.closest('.group-card');
+  const frameHead = !card && !gCard && event.target.closest('.group-frame-head');
   const pointer = { pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, moved: false };
   if (port) {
     gesture = { ...pointer, kind: 'cable', port, hasCable: Boolean(linkAt(port)) };
+  } else if (gCard) {
+    const gid = gCard.dataset.groupCard;
+    const grp = groupById(gid);
+    if (!grp) return;
+    if (!selectionIs('group', gid)) select('group', gid);
+    const gp = groupPosition(grp);
+    gesture = { ...pointer, kind: 'move-group', gid, originX: grp.x, originY: grp.y, dispX: gp.x, dispY: gp.y,
+      x: gp.x, y: gp.y, dx: 0, dy: 0, start: canvasPoint(event.clientX, event.clientY) };
+  } else if (frameHead) {
+    const gid = frameHead.dataset.frameDrag;
+    const grp = groupById(gid);
+    if (!grp) return;
+    if (!selectionIs('group', gid)) select('group', gid);
+    const frameEl = devices.querySelector(`[data-group-frame="${CSS.escape(gid)}"]`);
+    const origins = nodesInGroupTree(gid)
+      .filter((n) => displayLayout.has(n.id))
+      .map((n) => {
+        const disp = displayPosition(n);
+        return { id: n.id, rawX: n.x, rawY: n.y, dispX: disp.x, dispY: disp.y };
+      });
+    gesture = {
+      ...pointer,
+      kind: 'move-frame',
+      gid,
+      grpOriginX: grp.x,
+      grpOriginY: grp.y,
+      frameLeft: parseFloat(frameEl?.style.left || '0'),
+      frameTop: parseFloat(frameEl?.style.top || '0'),
+      origins,
+      positions: new Map(),
+      dx: 0,
+      dy: 0,
+      start: canvasPoint(event.clientX, event.clientY),
+    };
   } else if (card) {
-    if (event.target.closest('.card-quick, .card-more-ports')) return;
     const id = Number(card.dataset.card);
-    if ((isMac ? event.metaKey : event.ctrlKey) || (!isMac && event.metaKey)) {
-      lastCardClick = null;
-      toggleSelectedNode(id);
-      return;
+    if (card.classList.contains('ghost')) {
+      if (!selectionIs('node', id)) select('node', id);
+      gesture = { ...pointer, kind: 'ghost-click', id };
+    } else {
+      if ((isMac ? event.metaKey : event.ctrlKey) || (!isMac && event.metaKey)) {
+        lastCardClick = null;
+        toggleSelectedNode(id);
+        return;
+      }
+      if (isMac && event.ctrlKey) return;
+      if (!nodeSelection.has(id)) select('node', id);
+      else if (!selectionIs('node', id)) selectNodes(nodeSelection, id);
+      const origins = [...nodeSelection].map((nodeId) => {
+        const n = nodeById(nodeId);
+        const disp = displayPosition(n);
+        return { id: n.id, rawX: n.x, rawY: n.y, dispX: disp.x, dispY: disp.y };
+      });
+      gesture = { ...pointer, kind: 'move', id, origins, positions: new Map(), dx: 0, dy: 0,
+        start: canvasPoint(event.clientX, event.clientY) };
     }
-    if (isMac && event.ctrlKey) return;
-    if (!nodeSelection.has(id)) select('node', id);
-    else if (!selectionIs('node', id)) selectNodes(nodeSelection, id);
-    const origins = [...nodeSelection].map((nodeId) => nodeById(nodeId));
-    gesture = { ...pointer, kind: 'move', id, origins, positions: new Map(),
-      start: canvasPoint(event.clientX, event.clientY) };
   } else if (!event.target.closest('[data-link]') && event.pointerType !== 'touch') {
     const initial = (event.ctrlKey || event.metaKey) ? new Set(nodeSelection) : new Set();
     gesture = { ...pointer, kind: 'marquee', initial, selection: initial,
@@ -922,21 +1390,78 @@ viewport.addEventListener('pointerdown', (event) => {
 });
 
 function previewNodeMove(drag, point) {
-  const xs = drag.origins.map((node) => node.x);
-  const ys = drag.origins.map((node) => node.y);
-  const dx = clamp(Math.round(point.x - drag.start.x), -Math.min(...xs), maxCoordinate - Math.max(...xs));
-  const dy = clamp(Math.round(point.y - drag.start.y), -Math.min(...ys), maxCoordinate - Math.max(...ys));
-  for (const node of drag.origins) {
-    const position = { id: node.id, x: node.x + dx, y: node.y + dy };
-    drag.positions.set(node.id, position);
-    const card = devices.querySelector(`[data-card="${node.id}"]`);
-    card.style.left = `${position.x}px`;
-    card.style.top = `${position.y}px`;
-    card.classList.add('moving');
+  const minRawX = Math.min(...drag.origins.map((o) => o.rawX));
+  const maxRawX = Math.max(...drag.origins.map((o) => o.rawX));
+  const minRawY = Math.min(...drag.origins.map((o) => o.rawY));
+  const maxRawY = Math.max(...drag.origins.map((o) => o.rawY));
+  const minDispX = Math.min(...drag.origins.map((o) => o.dispX));
+  const minDispY = Math.min(...drag.origins.map((o) => o.dispY));
+  const dx = clamp(Math.round(point.x - drag.start.x), -Math.min(minRawX, minDispX), maxCoordinate - maxRawX);
+  const dy = clamp(Math.round(point.y - drag.start.y), -Math.min(minRawY, minDispY), maxCoordinate - maxRawY);
+  drag.dx = dx;
+  drag.dy = dy;
+  for (const o of drag.origins) {
+    const position = { id: o.id, x: o.dispX + dx, y: o.dispY + dy };
+    drag.positions.set(o.id, position);
+    const card = devices.querySelector(`[data-card="${o.id}"]`);
+    if (card) {
+      card.style.left = `${position.x}px`;
+      card.style.top = `${position.y}px`;
+      card.classList.add('moving');
+    }
   }
   for (const button of devices.querySelectorAll('.port.wired')) {
     const end = endpointOf(button);
-    button.dataset.side = portSide(end, farPort(linkAt(end), end));
+    const link = end && linkAt(end);
+    if (link) button.dataset.side = portSide(end, farPort(link, end));
+  }
+  renderCables();
+}
+
+function previewGroupMove(drag, point) {
+  const dx = Math.round(point.x - drag.start.x);
+  const dy = Math.round(point.y - drag.start.y);
+  drag.dx = clamp(dx, -Math.min(drag.originX, drag.dispX), maxCoordinate - drag.originX);
+  drag.dy = clamp(dy, -Math.min(drag.originY, drag.dispY), maxCoordinate - drag.originY);
+  drag.x = drag.dispX + drag.dx;
+  drag.y = drag.dispY + drag.dy;
+  const gCard = devices.querySelector(`[data-group-card="${CSS.escape(drag.gid)}"]`);
+  if (gCard) {
+    gCard.style.left = `${drag.x}px`;
+    gCard.style.top = `${drag.y}px`;
+  }
+  renderCables();
+}
+
+function previewFrameMove(drag, point) {
+  if (!drag.origins.length) return;
+  const minRawX = Math.min(drag.grpOriginX, ...drag.origins.map((o) => o.rawX));
+  const maxRawX = Math.max(drag.grpOriginX, ...drag.origins.map((o) => o.rawX));
+  const minRawY = Math.min(drag.grpOriginY, ...drag.origins.map((o) => o.rawY));
+  const maxRawY = Math.max(drag.grpOriginY, ...drag.origins.map((o) => o.rawY));
+  const dx = clamp(Math.round(point.x - drag.start.x), -minRawX, maxCoordinate - maxRawX);
+  const dy = clamp(Math.round(point.y - drag.start.y), -minRawY, maxCoordinate - maxRawY);
+  drag.dx = dx;
+  drag.dy = dy;
+  const frameEl = devices.querySelector(`[data-group-frame="${CSS.escape(drag.gid)}"]`);
+  if (frameEl) {
+    frameEl.style.left = `${drag.frameLeft + dx}px`;
+    frameEl.style.top = `${drag.frameTop + dy}px`;
+  }
+  for (const o of drag.origins) {
+    const pos = { id: o.id, x: o.dispX + dx, y: o.dispY + dy };
+    drag.positions.set(o.id, pos);
+    const card = devices.querySelector(`[data-card="${o.id}"]`);
+    if (card) {
+      card.style.left = `${pos.x}px`;
+      card.style.top = `${pos.y}px`;
+      card.classList.add('moving');
+    }
+  }
+  for (const button of devices.querySelectorAll('.port.wired')) {
+    const end = endpointOf(button);
+    const link = end && linkAt(end);
+    if (link) button.dataset.side = portSide(end, farPort(link, end));
   }
   renderCables();
 }
@@ -954,9 +1479,11 @@ function previewMarquee(drag, point) {
   selectionBox.hidden = false;
   const selection = new Set(drag.initial);
   for (const card of devices.children) {
+    if (!card.dataset.card || card.classList.contains('ghost')) continue;
     const node = nodeById(Number(card.dataset.card));
-    if (node.x < right && node.x + card.offsetWidth > left &&
-        node.y < bottom && node.y + card.offsetHeight > top) {
+    const disp = displayPosition(node);
+    if (disp.x < right && disp.x + card.offsetWidth > left &&
+        disp.y < bottom && disp.y + card.offsetHeight > top) {
       selection.add(node.id);
     }
     card.classList.toggle('selected', selection.has(node.id));
@@ -978,9 +1505,13 @@ viewport.addEventListener('pointermove', (event) => {
   const point = canvasPoint(event.clientX, event.clientY);
   if (gesture.kind === 'move') {
     previewNodeMove(gesture, point);
+  } else if (gesture.kind === 'move-group') {
+    previewGroupMove(gesture, point);
+  } else if (gesture.kind === 'move-frame') {
+    previewFrameMove(gesture, point);
   } else if (gesture.kind === 'marquee') {
     previewMarquee(gesture, point);
-  } else if (!gesture.hasCable) {
+  } else if (gesture.kind === 'cable' && !gesture.hasCable) {
     const from = anchor(gesture.port);
     point.direction = point.x > from.x ? -1 : 1;
     draft.setAttribute('d', curve(from, point));
@@ -1002,10 +1533,65 @@ viewport.addEventListener('pointerup', (event) => {
     selectNodes(complete.selection, selected?.id);
     return;
   }
+  if (complete.kind === 'move-group') {
+    if (complete.moved) {
+      lastGroupClick = null;
+      canvasMovePending = true;
+      void change(`/api/groups/${encodeURIComponent(complete.gid)}`, 'PATCH', {
+        x: coordinate(complete.originX + (complete.dx || 0)),
+        y: coordinate(complete.originY + (complete.dy || 0)),
+      }).catch(() => {}).finally(() => { canvasMovePending = false; renderCanvas(); });
+    } else {
+      const now = performance.now();
+      if (lastGroupClick?.id === complete.gid && now - lastGroupClick.time < 450) {
+        lastGroupClick = null;
+        enterGroup(complete.gid);
+      } else {
+        lastGroupClick = { id: complete.gid, time: now };
+      }
+    }
+    return;
+  }
+  if (complete.kind === 'move-frame') {
+    if (complete.moved && (complete.dx || complete.dy)) {
+      lastGroupClick = null;
+      canvasMovePending = true;
+      void change(`/api/groups/${encodeURIComponent(complete.gid)}`, 'PATCH', {
+        x: coordinate(complete.grpOriginX + complete.dx),
+        y: coordinate(complete.grpOriginY + complete.dy),
+      }).catch(() => {}).finally(() => { canvasMovePending = false; renderCanvas(); });
+    } else {
+      const now = performance.now();
+      if (lastGroupClick?.id === complete.gid && now - lastGroupClick.time < 450) {
+        lastGroupClick = null;
+        enterGroup(complete.gid);
+      } else {
+        lastGroupClick = { id: complete.gid, time: now };
+      }
+    }
+    return;
+  }
+  if (complete.kind === 'ghost-click') {
+    if (!complete.moved) {
+      const now = performance.now();
+      if (lastCardClick?.id === complete.id && now - lastCardClick.time < 450) {
+        lastCardClick = null;
+        const gNode = nodeById(complete.id);
+        if (gNode) enterGroup(gNode.groupId || null);
+      } else {
+        lastCardClick = { id: complete.id, time: now };
+      }
+    }
+    return;
+  }
   if (complete.kind === 'move') {
     if (complete.moved) {
       lastCardClick = null;
-      const positions = [...complete.positions.values()];
+      const positions = complete.origins.map((o) => ({
+        id: o.id,
+        x: coordinate(o.rawX + (complete.dx || 0)),
+        y: coordinate(o.rawY + (complete.dy || 0)),
+      }));
       canvasMovePending = true;
       void change('/api/nodes/positions', 'PATCH', { positions }).catch(() => {}).finally(() => {
         canvasMovePending = false;
@@ -1050,6 +1636,20 @@ viewport.addEventListener('pointercancel', (event) => {
 });
 
 viewport.addEventListener('click', (event) => {
+  const openGrp = event.target.closest('[data-open-group]');
+  if (openGrp) {
+    enterGroup(openGrp.dataset.openGroup || null);
+    return;
+  }
+  const toggleGrp = event.target.closest('[data-toggle-expand-group]');
+  if (toggleGrp) {
+    const gid = toggleGrp.dataset.toggleExpandGroup;
+    const grp = groupById(gid);
+    if (grp) {
+      void change(`/api/groups/${encodeURIComponent(gid)}`, 'PATCH', { expanded: !grp.expanded }).catch(() => {});
+    }
+    return;
+  }
   const toggleBtn = event.target.closest('[data-toggle-ports]');
   if (toggleBtn) {
     const id = Number(toggleBtn.dataset.togglePorts);
@@ -1102,13 +1702,15 @@ cables.addEventListener('pointerover', (event) => {
   const link = lab.links.find((l) => l.id === cableEl.dataset.link);
   if (!link) return;
   for (const card of devices.children) {
+    if (!card.dataset.card) continue;
     const cid = Number(card.dataset.card);
     const hit = cid === link.a[0] || cid === link.b[0];
     card.classList.toggle('topology-focus', hit);
     card.classList.toggle('topology-dimmed', !hit);
   }
   for (const path of cables.querySelectorAll('.cable-visible')) {
-    const hit = path.dataset.linkVisible === link.id;
+    const bundleIds = path.dataset.bundleLinks ? path.dataset.bundleLinks.split(',') : [path.dataset.linkVisible];
+    const hit = bundleIds.includes(link.id);
     path.classList.toggle('topology-focus', hit);
     path.classList.toggle('topology-dimmed', !hit);
   }
@@ -1332,17 +1934,7 @@ inventoryList.addEventListener('click', (event) => {
   if (button) {
     const id = Number(button.dataset.node);
     if (event.ctrlKey || event.metaKey) toggleSelectedNode(id);
-    else {
-      select('node', id);
-      const node = nodeById(id);
-      if (node) {
-        viewport.scrollTo({
-          left: Math.max(0, node.x * scale - viewport.clientWidth * .38),
-          top: Math.max(0, node.y * scale - viewport.clientHeight * .32),
-          behavior: 'smooth',
-        });
-      }
-    }
+    else focusNodeOnCanvas(id);
   }
 });
 
@@ -1374,6 +1966,8 @@ $('#batch-bar')?.addEventListener('click', (event) => {
     render();
   } else if (act === 'start' || act === 'stop') {
     void change('/api/nodes/power', 'POST', { ids: [...nodeSelection], action: act }).catch(() => {});
+  } else if (act === 'group') {
+    openGroupDialog({ mode: 'create', nodeIds: [...nodeSelection] });
   } else if (act === 'delete') {
     openRemoveDevices(lab.nodes.filter((n) => nodeSelection.has(n.id)));
   }
@@ -1399,7 +1993,8 @@ for (const [btnId, cls] of [['#toggle-left-pane', 'collapse-left'], ['#toggle-ri
 $('#auto-layout')?.addEventListener('click', () => { void autoLayout(); });
 
 async function autoLayout() {
-  if (!lab.nodes.length) return;
+  const targetNodes = viewItems().directNodes;
+  if (!targetNodes.length) return;
   const rank = (n) => {
     const k = kindOf(n);
     if (k === 'nat') return 0;
@@ -1417,7 +2012,7 @@ async function autoLayout() {
     cols.get(col).push(n);
   };
   const racks = [];
-  for (const n of lab.nodes) {
+  for (const n of targetNodes) {
     const r = rank(n);
     if (r === 5) racks.push(n);
     else addCol(r, n);
@@ -1472,19 +2067,65 @@ async function autoLayout() {
 }
 
 $('#details').addEventListener('click', (event) => {
+  const openGrp = event.target.closest('[data-open-group]');
+  if (openGrp) {
+    event.preventDefault();
+    enterGroup(openGrp.dataset.openGroup || null);
+    return;
+  }
+  const selGrp = event.target.closest('[data-select-group]');
+  if (selGrp) {
+    select('group', selGrp.dataset.selectGroup);
+    return;
+  }
+  const toggleGrp = event.target.closest('[data-toggle-expand-group]');
+  if (toggleGrp) {
+    const gid = toggleGrp.dataset.toggleExpandGroup;
+    const grp = groupById(gid);
+    if (grp) void change(`/api/groups/${encodeURIComponent(gid)}`, 'PATCH', { expanded: !grp.expanded }).catch(() => {});
+    return;
+  }
+  const editGrp = event.target.closest('[data-edit-group]');
+  if (editGrp) {
+    openGroupDialog({ mode: 'edit', gid: editGrp.dataset.editGroup });
+    return;
+  }
+  const grpAct = event.target.closest('[data-group-action]');
+  if (grpAct) {
+    grpAct.disabled = true;
+    const gid = grpAct.dataset.groupId;
+    const act = grpAct.dataset.groupAction;
+    void change(`/api/groups/${encodeURIComponent(gid)}/${act}`, 'POST', {}).catch(() => renderDetails());
+    return;
+  }
+  const remMember = event.target.closest('[data-remove-from-group]');
+  if (remMember) {
+    const nodeId = Number(remMember.dataset.removeFromGroup);
+    const gid = remMember.dataset.groupId;
+    const grp = groupById(gid);
+    remMember.disabled = true;
+    void change(`/api/nodes/${nodeId}/settings`, 'PATCH', { groupId: grp?.parentGroupId || null })
+      .catch(() => renderDetails());
+    return;
+  }
+  const disbandBtn = event.target.closest('[data-disband-group]');
+  if (disbandBtn) {
+    const gid = disbandBtn.dataset.disbandGroup;
+    const grp = groupById(gid);
+    disbandBtn.disabled = true;
+    void change(`/api/groups/${encodeURIComponent(gid)}`, 'DELETE')
+      .then(() => {
+        if (currentGroupId === gid) currentGroupId = grp?.parentGroupId || null;
+        if (selected?.type === 'group' && selected.id === gid) selected = null;
+        render();
+      })
+      .catch(() => renderDetails());
+    return;
+  }
   const focusBtn = event.target.closest('[data-focus-node]');
   if (focusBtn) {
     event.preventDefault();
-    const id = Number(focusBtn.dataset.focusNode);
-    const node = nodeById(id);
-    if (node) {
-      select('node', id);
-      viewport.scrollTo({
-        left: Math.max(0, node.x * scale - viewport.clientWidth * .38),
-        top: Math.max(0, node.y * scale - viewport.clientHeight * .32),
-        behavior: 'smooth',
-      });
-    }
+    focusNodeOnCanvas(Number(focusBtn.dataset.focusNode));
     return;
   }
   const unlinkBtn = event.target.closest('[data-unlink-id]');
@@ -1554,6 +2195,21 @@ $('#details').addEventListener('click', (event) => {
     return;
   }
   void performDeviceAction(selected.id, button.dataset.action, button);
+});
+
+$('#details').addEventListener('change', (event) => {
+  const sel = event.target.closest('[data-move-node-group]');
+  if (!sel) return;
+  const id = Number(sel.dataset.moveNodeGroup);
+  const targetGid = sel.value || null;
+  sel.disabled = true;
+  void change(`/api/nodes/${id}/settings`, 'PATCH', { groupId: targetGid })
+    .then(() => {
+      if (currentGroupId && !isNodeDirectlyVisible(nodeById(id))) {
+        notify('Устройство перенесено; при клике откроется его подкарта');
+      }
+    })
+    .catch(() => renderDetails());
 });
 
 $('#details').addEventListener('submit', (event) => {
@@ -2384,11 +3040,94 @@ async function openAdd(position, kind, model = null) {
 function addInView(kind, model = null) {
   const rect = viewport.getBoundingClientRect();
   const point = canvasPoint(rect.left + rect.width * .53, rect.top + rect.height * .44);
-  while (lab.nodes.some((node) => Math.abs(node.x - point.x) < 138 && Math.abs(node.y - point.y) < 100)) {
+  const visibleNodes = viewItems().directNodes;
+  while (visibleNodes.some((node) => {
+    const pos = displayPosition(node);
+    return Math.abs(pos.x - point.x) < 138 && Math.abs(pos.y - point.y) < 100;
+  })) {
     point.y += 52;
   }
-  openAdd(point, kind, model);
+  openAdd({ x: Math.max(0, point.x - submapShift.x), y: Math.max(0, point.y - submapShift.y) }, kind, model);
 }
+
+let groupDialogState = null;
+
+function openGroupDialog(opts = { mode: 'create', nodeIds: [] }) {
+  const dialog = $('#group-dialog');
+  if (!dialog) return;
+  groupDialogState = opts;
+  $('#group-dialog-error').hidden = true;
+  if (opts.mode === 'edit') {
+    const grp = groupById(opts.gid);
+    if (!grp) return;
+    $('#group-dialog-title').textContent = 'Изменить подкарту';
+    $('#group-name-input').value = grp.name;
+    $('#group-comment-input').value = grp.comment || '';
+    $('#group-dialog-note').textContent = `Устройств в ветке: ${nodesInGroupTree(grp.id).length}`;
+  } else {
+    const ids = opts.nodeIds || [];
+    const cur = currentGroupId ? groupById(currentGroupId) : null;
+    $('#group-dialog-title').textContent = 'Создать подкарту';
+    $('#group-name-input').value = '';
+    $('#group-comment-input').value = '';
+    $('#group-dialog-note').textContent = ids.length
+      ? `В подкарту будут объединены выбранные устройства (${ids.length}).`
+      : (cur
+        ? `Создаст вложенную подкарту внутри «${cur.name}».`
+        : 'Создаст пустую подкарту на схеме. Перенесите в неё устройства через выделение или инспектор.');
+  }
+  dialog.showModal();
+  $('#group-name-input').focus();
+}
+
+$('#add-group')?.addEventListener('click', () => {
+  openGroupDialog({ mode: 'create', nodeIds: nodeSelection.size >= 2 ? [...nodeSelection] : [] });
+});
+
+$('#cancel-group')?.addEventListener('click', () => $('#group-dialog')?.close());
+
+$('#group-form')?.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (!groupDialogState) return;
+  const name = $('#group-name-input').value.trim();
+  const comment = $('#group-comment-input').value.trim();
+  const errEl = $('#group-dialog-error');
+  const saveBtn = $('#save-group');
+  errEl.hidden = true;
+  saveBtn.disabled = true;
+  try {
+    if (groupDialogState.mode === 'edit') {
+      await change(`/api/groups/${encodeURIComponent(groupDialogState.gid)}`, 'PATCH', { name, comment }, false);
+      $('#group-dialog').close();
+    } else {
+      const ids = groupDialogState.nodeIds || [];
+      let x = 220, y = 180;
+      if (ids.length) {
+        const nodes = ids.map(nodeById).filter(Boolean);
+        if (nodes.length) {
+          x = coordinate(nodes.reduce((s, n) => s + n.x, 0) / nodes.length);
+          y = coordinate(nodes.reduce((s, n) => s + n.y, 0) / nodes.length);
+        }
+      } else {
+        const rect = viewport.getBoundingClientRect();
+        const pt = canvasPoint(rect.left + rect.width * .48, rect.top + rect.height * .42);
+        x = coordinate(pt.x - submapShift.x);
+        y = coordinate(pt.y - submapShift.y);
+      }
+      const payload = { name, comment, x, y, nodeIds: ids };
+      if (currentGroupId) payload.parentGroupId = currentGroupId;
+      const res = await change('/api/groups', 'POST', payload, false);
+      $('#group-dialog').close();
+      nodeSelection.clear();
+      if (res?.group?.id) select('group', res.group.id);
+    }
+  } catch (error) {
+    errEl.textContent = error.message;
+    errEl.hidden = false;
+  } finally {
+    saveBtn.disabled = false;
+  }
+});
 
 $('#add-node').addEventListener('click', () => addInView('router', 'CHR'));
 $('#new-kind').addEventListener('change', (event) => setNewKind(event.target.value));
@@ -2409,7 +3148,8 @@ viewport.addEventListener('drop', (event) => {
   event.preventDefault();
   viewport.classList.remove('drop-target');
   equipmentPicker.open = false;
-  openAdd(canvasPoint(event.clientX, event.clientY), paletteDrag.kind, paletteDrag.model);
+  const dropPt = canvasPoint(event.clientX, event.clientY);
+  openAdd({ x: Math.max(0, dropPt.x - submapShift.x), y: Math.max(0, dropPt.y - submapShift.y) }, paletteDrag.kind, paletteDrag.model);
 });
 
 $('#cancel-add').addEventListener('click', () => $('#new-device').close());
@@ -2428,6 +3168,7 @@ $('#new-device-form').addEventListener('submit', async (event) => {
     if (choice.kind === 'router' && choice.model) payload.model = choice.model;
     if (payload.kind === 'router' && $('#new-image').value) payload.image = $('#new-image').value;
     if (payload.kind === 'router' && $('#new-config').value) payload.config = $('#new-config').value;
+    if (currentGroupId) payload.groupId = currentGroupId;
     const snapshot = await change('/api/nodes', 'POST', payload, false);
     $('#new-device').close();
     select('node', snapshot.nodes.find((node) => node.name === name).id);

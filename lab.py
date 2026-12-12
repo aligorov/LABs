@@ -236,6 +236,10 @@ def archive_graph(data):
                 if not isinstance(image, str) or not IMAGE_ID_RE.fullmatch(image):
                     raise ArchiveError('Некорректный идентификатор прошивки CHR в архиве')
                 node['image'] = image
+        if 'groupId' in source and source['groupId'] is not None:
+            gid = source['groupId']
+            if isinstance(gid, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,32}', gid):
+                node['groupId'] = gid
         if kind == 'pc':
             node['network'] = pc_network(source.get('network', PC_NETWORK))
         nodes[slot] = node
@@ -262,7 +266,37 @@ def archive_graph(data):
         if link.get('disabled') is True:
             item['disabled'] = True
         links.append(item)
-    return {'nodes': list(nodes.values()), 'links': links, 'next_id': next_id}
+    groups, group_ids = [], set()
+    raw_groups = data.get('groups', [])
+    if not isinstance(raw_groups, list) or len(raw_groups) > MAX_DEVICES:
+        raise ArchiveError('Некорректный список подкарт в архиве')
+    for grp in raw_groups:
+        if not isinstance(grp, dict):
+            raise ArchiveError('Некорректная подкарта в архиве')
+        gid, gname = grp.get('id'), grp.get('name')
+        gx, gy = grp.get('x', 0), grp.get('y', 0)
+        if (not isinstance(gid, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,32}', gid) or gid in group_ids
+                or not isinstance(gname, str) or not gname.strip() or len(gname) > 48
+                or any(type(v) is not int or not 0 <= v <= MAX_COORD for v in (gx, gy))):
+            raise ArchiveError('Некорректные данные подкарты в архиве')
+        item = {
+            'id': gid, 'name': gname.strip(),
+            'comment': validate_comment(grp.get('comment', '')),
+            'x': gx, 'y': gy,
+        }
+        if grp.get('parentGroupId') is not None:
+            pg = grp['parentGroupId']
+            if not isinstance(pg, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,32}', pg):
+                raise ArchiveError('Некорректный parentGroupId в архиве')
+            item['parentGroupId'] = pg
+        if grp.get('expanded') is True:
+            item['expanded'] = True
+        group_ids.add(gid)
+        groups.append(item)
+    for node in nodes.values():
+        if 'groupId' in node and node['groupId'] not in group_ids:
+            node.pop('groupId', None)
+    return {'nodes': list(nodes.values()), 'links': links, 'groups': groups, 'next_id': next_id}
 
 
 class Lab:
@@ -307,6 +341,7 @@ class Lab:
             return json.loads((ASSET / 'topology.json').read_text(encoding='utf-8'))
 
         self.graph = self.store.seed('topology', initial_topology)
+        self.graph.setdefault('groups', [])
         for node in self.graph['nodes']:
             normalize_ports(node)
         self.stop_orphans()
@@ -727,6 +762,11 @@ class Lab:
                     node['cpus'] = profile['defaultCpus']
             if 'comment' in data:
                 node['comment'] = validate_comment(data['comment'])
+            if isinstance(data.get('groupId'), str) and data['groupId']:
+                gid = data['groupId']
+                if not any(g['id'] == gid for g in self.graph.get('groups', [])):
+                    raise RequestError('Указанная подкарта не найдена')
+                node['groupId'] = gid
             if isinstance(data.get('portNames'), dict):
                 pn = {str(k): str(v) for k, v in data['portNames'].items()
                       if str(k).isdigit() and int(k) in node['ports'] and PORT_NAME_RE.fullmatch(str(v))}
@@ -868,6 +908,14 @@ class Lab:
                 if self.status(slot) not in ('stopped', 'error'):
                     raise RequestError('Остановите ПК перед изменением настроек IPv4', 409)
                 updated['network'] = pc_network(data['network'])
+            if 'groupId' in data:
+                gid = data['groupId']
+                if gid is None or gid == '':
+                    updated.pop('groupId', None)
+                else:
+                    if not isinstance(gid, str) or not any(g['id'] == gid for g in self.graph.get('groups', [])):
+                        raise RequestError('Указанная подкарта не найдена')
+                    updated['groupId'] = gid
             if 'ram' in data or 'cpus' in data:
                 if node.get('kind', 'router') != 'router':
                     raise RequestError('Настройки RAM/vCPU доступны только для CHR')
@@ -899,6 +947,133 @@ class Lab:
                 self.runs.pop(slot, None)
             self.patch_fabric()
             self.wake_carrier.set()
+
+    def _group_descendants(self, root_gid):
+        groups = self.graph.get('groups', [])
+        res = {root_gid}
+        changed = True
+        while changed:
+            changed = False
+            for g in groups:
+                if g.get('parentGroupId') in res and g['id'] not in res:
+                    res.add(g['id'])
+                    changed = True
+        return res
+
+    def add_group(self, data):
+        with self.lock:
+            groups = list(self.graph.get('groups', []))
+            if len(groups) >= MAX_DEVICES:
+                raise RequestError('Достигнут предел числа подкарт')
+            raw_name = data.get('name', '')
+            if not isinstance(raw_name, str) or not raw_name.strip() or len(raw_name.strip()) > 48:
+                raise RequestError('Укажите название подкарты (до 48 символов)')
+            name = raw_name.strip()
+            comment = validate_comment(data.get('comment', '')) if data.get('comment') else ''
+            parent_gid = data.get('parentGroupId') or None
+            if parent_gid is not None and not any(g['id'] == parent_gid for g in groups):
+                raise RequestError('Родительская подкарта не найдена')
+            node_ids = data.get('nodeIds') or []
+            if not isinstance(node_ids, list) or any(type(i) is not int for i in node_ids):
+                raise RequestError('Некорректный список nodeIds')
+            selected = set(node_ids)
+            if 'x' in data and 'y' in data:
+                x, y = self.coordinates(data)
+            else:
+                pts = [(n['x'], n['y']) for n in self.graph['nodes'] if n['id'] in selected]
+                x = max(0, min(MAX_COORD, int(sum(p[0] for p in pts) / len(pts)))) if pts else 200
+                y = max(0, min(MAX_COORD, int(sum(p[1] for p in pts) / len(pts)))) if pts else 200
+            gid = f'g-{secrets.token_hex(4)}'
+            grp = {'id': gid, 'name': name, 'comment': comment, 'x': x, 'y': y}
+            if parent_gid:
+                grp['parentGroupId'] = parent_gid
+            nodes = [{**n, 'groupId': gid} if n['id'] in selected else n for n in self.graph['nodes']]
+            self.commit({**self.graph, 'groups': [*groups, grp], 'nodes': nodes})
+            return grp
+
+    def edit_group(self, gid, data):
+        with self.lock:
+            groups = list(self.graph.get('groups', []))
+            grp = next((g for g in groups if g['id'] == gid), None)
+            if not grp:
+                raise RequestError('Подкарта не найдена', 404)
+            updated = grp.copy()
+            dx = dy = 0
+            if 'name' in data:
+                raw_name = data['name']
+                if not isinstance(raw_name, str) or not raw_name.strip() or len(raw_name.strip()) > 48:
+                    raise RequestError('Укажите название подкарты (до 48 символов)')
+                updated['name'] = raw_name.strip()
+            if 'comment' in data:
+                updated['comment'] = validate_comment(data['comment'])
+            if 'x' in data and 'y' in data:
+                nx, ny = self.coordinates(data)
+                dx, dy = nx - grp['x'], ny - grp['y']
+                updated['x'], updated['y'] = nx, ny
+            if 'expanded' in data:
+                if data['expanded']:
+                    updated['expanded'] = True
+                else:
+                    updated.pop('expanded', None)
+            if 'parentGroupId' in data:
+                pg = data['parentGroupId'] or None
+                if pg is None:
+                    updated.pop('parentGroupId', None)
+                else:
+                    if pg in self._group_descendants(gid) or not any(g['id'] == pg for g in groups):
+                        raise RequestError('Некорректная родительская подкарта (цикл или не найдена)')
+                    updated['parentGroupId'] = pg
+            nodes = list(self.graph['nodes'])
+            if (dx or dy) and updated.get('expanded'):
+                sub_tree = self._group_descendants(gid)
+                nodes = [
+                    {**n, 'x': max(0, min(MAX_COORD, n['x'] + dx)), 'y': max(0, min(MAX_COORD, n['y'] + dy))}
+                    if n.get('groupId') in sub_tree else n
+                    for n in nodes
+                ]
+                groups = [
+                    {**g, 'x': max(0, min(MAX_COORD, g['x'] + dx)), 'y': max(0, min(MAX_COORD, g['y'] + dy))}
+                    if g['id'] != gid and g['id'] in sub_tree else g
+                    for g in groups
+                ]
+            if isinstance(data.get('addNodes'), list):
+                add_set = {i for i in data['addNodes'] if type(i) is int}
+                nodes = [{**n, 'groupId': gid} if n['id'] in add_set else n for n in nodes]
+            if isinstance(data.get('removeNodes'), list):
+                rem_set = {i for i in data['removeNodes'] if type(i) is int}
+                nodes = [{k: v for k, v in n.items() if k != 'groupId'} if n['id'] in rem_set and n.get('groupId') == gid else n for n in nodes]
+            new_groups = [updated if g['id'] == gid else g for g in groups]
+            self.commit({**self.graph, 'groups': new_groups, 'nodes': nodes})
+
+    def delete_group(self, gid):
+        with self.lock:
+            groups = list(self.graph.get('groups', []))
+            grp = next((g for g in groups if g['id'] == gid), None)
+            if not grp:
+                raise RequestError('Подкарта не найдена', 404)
+            parent = grp.get('parentGroupId')
+            new_groups = []
+            for g in groups:
+                if g['id'] == gid:
+                    continue
+                if g.get('parentGroupId') == gid:
+                    g = {**g, 'parentGroupId': parent} if parent else {k: v for k, v in g.items() if k != 'parentGroupId'}
+                new_groups.append(g)
+            nodes = []
+            for n in self.graph['nodes']:
+                if n.get('groupId') == gid:
+                    n = {**n, 'groupId': parent} if parent else {k: v for k, v in n.items() if k != 'groupId'}
+                nodes.append(n)
+            self.commit({**self.graph, 'groups': new_groups, 'nodes': nodes})
+
+    def power_group(self, gid, action):
+        with self.lock:
+            if not any(g['id'] == gid for g in self.graph.get('groups', [])):
+                raise RequestError('Подкарта не найдена', 404)
+            tree = self._group_descendants(gid)
+            ids = [n['id'] for n in self.graph['nodes'] if n.get('groupId') in tree and n.get('kind', 'router') in STARTABLE]
+        if ids:
+            self.power_selected(ids, action)
 
     def endpoint(self, data):
         if not isinstance(data, list) or len(data) != 2:
@@ -986,7 +1161,7 @@ class Lab:
                             result['effectiveImage'] = default_img
                 nodes.append(result)
             captures = self.fabric.call(self.fabric.capture_status())
-            return {'nodes': nodes, 'links': self.graph['links'], 'captures': captures}
+            return {'nodes': nodes, 'links': self.graph['links'], 'groups': list(self.graph.get('groups', [])), 'captures': captures}
 
     def credentials(self, slot):
         with self.lock:
@@ -1688,13 +1863,15 @@ class Handler(BaseHTTPRequestHandler):
     def json_reply(self, data, status=200):
         self.reply(json.dumps(data, ensure_ascii=False).encode(), 'application/json; charset=utf-8', status)
 
-    def read_json(self, limit=MAX_JSON):
-        if self.headers.get_content_type() != 'application/json':
-            raise RequestError('Ожидается application/json', 415)
+    def read_json(self, limit=MAX_JSON, allow_empty=False):
         if self.headers.get('Sec-Fetch-Site') == 'cross-site':
             raise RequestError('Запрос с другого сайта отклонён', 403)
         try:
             size = int(self.headers.get('Content-Length', '0'))
+            if allow_empty and size == 0:
+                return {}
+            if self.headers.get_content_type() != 'application/json':
+                raise RequestError('Ожидается application/json', 415)
             if size > limit:
                 raise RequestError('Размер тела запроса превышает допустимый', 413)
             if size <= 0:
@@ -2024,11 +2201,22 @@ class Handler(BaseHTTPRequestHandler):
                 return
             node = re.fullmatch(r'/api/nodes/(\d+)(?:/(start|stop|credentials|console|settings|terminal|cli|capsman|packages))?', path)
             settings = method == 'PATCH' and node and node[2] == 'settings'
-            data = self.read_json(MAX_SETTINGS_JSON if settings else MAX_JSON)
+            grp = re.fullmatch(r'/api/groups/([A-Za-z0-9_-]+)(?:/(start|stop))?', path)
+            allow_empty = (method == 'DELETE' and grp and grp[2] is None) or (method == 'POST' and grp and grp[2] in ('start', 'stop'))
+            data = self.read_json(MAX_SETTINGS_JSON if settings else MAX_JSON, allow_empty=bool(allow_empty))
             link = re.fullmatch(r'/api/links/([A-Za-z0-9-]+)(?:/(state|pcap))?', path)
             action = re.fullmatch(r'/api/lab/(start|stop)', path)
             if method == 'POST' and path == '/api/nodes':
                 lab.add_node(data)
+            elif method == 'POST' and path == '/api/groups':
+                self.json_reply({'group': lab.add_group(data), **lab.snapshot()})
+                return
+            elif method == 'PATCH' and grp and grp[2] is None:
+                lab.edit_group(grp[1], data)
+            elif method == 'DELETE' and grp and grp[2] is None:
+                lab.delete_group(grp[1])
+            elif method == 'POST' and grp and grp[2] in ('start', 'stop'):
+                lab.power_group(grp[1], grp[2])
             elif method == 'DELETE' and path == '/api/nodes':
                 lab.delete_nodes(data.get('ids'))
             elif method == 'POST' and path == '/api/nodes/power':

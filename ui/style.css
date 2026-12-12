@@ -194,7 +194,53 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round
 .cable-visible.selected, .cable:hover + .cable-visible, .cable:focus-visible + .cable-visible { stroke: #077568; stroke-width: 4; opacity: 1; }
 .cable-visible.topology-focus { stroke: #068978; stroke-width: 3.6; opacity: 1; }
 .cable-visible.topology-dimmed { opacity: .16; }
+.cable-visible.bundle { stroke-width: 3.6; }
+.cable-bundle-badge { pointer-events: none; font: 700 10.5px Inter, system-ui, sans-serif; }
+.cable-bundle-badge rect { fill: #0f2438; stroke: #294c68; stroke-width: 1; rx: 7; }
+.cable-bundle-badge text { fill: #eef6fb; text-anchor: middle; dominant-baseline: central; }
 .draft { stroke: #087f72; stroke-width: 2.3; stroke-dasharray: 6 4; }
+
+.breadcrumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-bottom: 4px; font-size: 12px; }
+.crumb { display: inline-flex; align-items: center; gap: 4px; border: 1px solid #cfe0e6; background: #fff; color: #19455a; padding: 2px 8px; border-radius: 99px; font-weight: 650; cursor: pointer; }
+.crumb:hover { background: #e1f3ef; border-color: #7cc0b5; color: #075d56; }
+.crumb.is-current { background: #0f8273; border-color: #0f8273; color: #fff; cursor: default; }
+.crumb-sep { color: #7e96a7; font-weight: 700; }
+
+.group-card {
+  position: absolute; width: 204px; border: 1.5px solid #9cb8c7; border-top: 4px solid #0e7c8a; border-radius: 12px;
+  background: linear-gradient(180deg, #f3faf9 0%, #ffffff 42%); box-shadow: 0 5px 14px #1633481c; pointer-events: auto; z-index: 2;
+  transition: box-shadow .15s ease, border-color .15s ease, opacity .15s ease;
+}
+.group-card:hover { box-shadow: 0 8px 22px #10324a26; }
+.group-card.selected { border-color: #0f8273; box-shadow: 0 0 0 2.5px #15967f3d, 0 8px 20px #18364a22; z-index: 4; }
+.group-card.has-issue { border-color: #cf5c68; border-top-color: #b52a38; }
+.group-card-head { display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: 8px; align-items: center; padding: 9px 10px 7px; cursor: grab; border-bottom: 1px solid #dfebee; }
+.group-card-head:active { cursor: grabbing; }
+.group-card-icon { width: 28px; height: 28px; border-radius: 7px; display: grid; place-items: center; background: #ddf2ef; color: #08685d; }
+.group-card-icon svg { width: 15px; height: 15px; }
+.group-card-title { font-size: 13.5px; font-weight: 760; color: #12283a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group-card-sub { font-size: 11px; color: #546d80; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group-card-body { padding: 7px 10px 9px; display: grid; gap: 7px; }
+.group-card-stats { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11.5px; }
+.group-card-actions { display: grid; grid-template-columns: 1fr auto; gap: 5px; }
+.group-card-actions button { min-height: 26px; font-size: 11.5px; padding: 2px 8px; }
+
+.group-frame {
+  position: absolute; border: 1.5px dashed #148c7d; border-radius: 14px;
+  background: rgba(20, 140, 125, 0.045); pointer-events: none; z-index: 0;
+}
+.group-frame-head {
+  position: absolute; top: -15px; left: 14px; display: inline-flex; align-items: center; gap: 6px;
+  padding: 2px 9px; border-radius: 99px; background: #0f7b72; color: #fff; font-size: 11.5px; font-weight: 700;
+  pointer-events: auto; cursor: grab; box-shadow: 0 2px 8px #0f243826;
+}
+.group-frame-head button { border: 0; background: rgba(255,255,255,.18); color: #fff; border-radius: 99px; padding: 1px 6px; font-size: 11px; cursor: pointer; }
+.group-frame-head button:hover { background: rgba(255,255,255,.32); }
+
+.card.ghost { border-style: dashed; border-color: #638aa0; background: rgba(248, 251, 253, 0.9); box-shadow: 0 3px 10px #1b344610; }
+.card.ghost .card-head { background: #edf4f8; border-bottom-style: dashed; }
+.ghost-badge { font-size: 9.5px; font-weight: 700; color: #2b5b78; background: #dcebf4; padding: 1px 5px; border-radius: 4px; width: fit-content; }
+.submap-btn { padding: 3px 7px; font-size: 11.5px; }
 
 .card {
   position: absolute; width: 172px; border: 1px solid #b8c8d2; border-radius: 10px; background: #fff;

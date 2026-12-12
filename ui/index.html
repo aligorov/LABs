@@ -118,6 +118,7 @@
         <div class="canvas-title-row">
           <button id="toggle-left-pane" type="button" class="mini-icon-btn panel-toggle" title="Скрыть/показать список устройств"><svg><use href="#i-panel-left"></use></svg></button>
           <div>
+            <nav id="canvas-breadcrumbs" class="breadcrumbs" aria-label="Навигация по подкартам" hidden></nav>
             <h1 id="canvas-title">Топология</h1>
             <p id="canvas-subtitle">Лабораторный стенд RouterOS</p>
           </div>
@@ -129,6 +130,7 @@
           <button id="auto-layout" type="button" class="button light" title="Аккуратно разложить устройства по уровням (NAT → ISP → Ядро → Зоны → Шкафы)">
             <svg><use href="#i-layout"></use></svg><span>Авто-раскладка</span>
           </button>
+          <button id="add-group" type="button" class="button light" title="Создать подкарту (контейнер для группы устройств)"><svg><use href="#i-folder"></use></svg><span>Подкарта</span></button>
           <button id="add-node" class="button confirm"><svg><use href="#i-plus"></use></svg>Устройство</button>
           <button id="toggle-right-pane" type="button" class="mini-icon-btn panel-toggle" title="Скрыть/показать инспектор"><svg><use href="#i-panel-right"></use></svg></button>
         </div>
@@ -147,6 +149,7 @@
         <span id="batch-count">Выбрано: 0</span>
         <button type="button" class="button confirm" data-batch="start"><svg><use href="#i-play"></use></svg>Запустить</button>
         <button type="button" class="button light" data-batch="stop"><svg><use href="#i-stop"></use></svg>Остановить</button>
+        <button type="button" class="button light" data-batch="group"><svg><use href="#i-folder"></use></svg>В подкарту</button>
         <button type="button" class="button destructive" data-batch="delete"><svg><use href="#i-trash"></use></svg>Удалить</button>
         <button type="button" class="button light" data-batch="clear" title="Снять выделение"><svg><use href="#i-close"></use></svg></button>
       </div>
@@ -480,6 +483,23 @@
     <div class="modal-scroll" id="capsman-body">
       <p class="form-note">Выберите запущенный маршрутизатор CHR для управления CAPsMAN контроллером или точкой доступа CAP по официальной документации MikroTik.</p>
     </div>
+  </dialog>
+  <dialog id="group-dialog" aria-labelledby="group-dialog-title">
+    <form id="group-form">
+      <h2 id="group-dialog-title">Создать подкарту</h2>
+      <label>Название подкарты (например: Шкаф 1 или Зона 1)
+        <input id="group-name-input" required minlength="1" maxlength="48" autocomplete="off">
+      </label>
+      <label>Описание (необязательно)
+        <input id="group-comment-input" maxlength="200" autocomplete="off" placeholder="R1A + R1B + серверы VLAN 20">
+      </label>
+      <p id="group-dialog-note" class="form-note"></p>
+      <p id="group-dialog-error" class="form-error" hidden></p>
+      <div class="dialog-actions">
+        <button id="cancel-group" type="button" class="button light">Отмена</button>
+        <button id="save-group" type="submit" class="button confirm">Сохранить</button>
+      </div>
+    </form>
   </dialog>
 </body>
 </html>
