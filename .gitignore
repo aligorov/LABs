@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.qcow2
+*.img
+*.zip
+*.log
+.DS_Store
+._*
+/run/
+/images/
+/configurations/
+mcp_config.json

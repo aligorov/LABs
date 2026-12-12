@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>MikroTik Lab</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/vendor/xterm.css">
+  <script src="/vendor/xterm.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <svg class="icon-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-network" viewBox="0 0 24 24"><path d="M12 7v5m-6 5v-5h12v5"/><rect x="9" y="2" width="6" height="5" rx="1"/><rect x="3" y="17" width="6" height="5" rx="1"/><rect x="15" y="17" width="6" height="5" rx="1"/></symbol>
+    <symbol id="i-router" viewBox="0 0 24 24"><rect x="3" y="8" width="18" height="11" rx="2"/><path d="M7 8V5m10 3V5m-10 9h2m3 0h2m3 0h.01"/></symbol>
+    <symbol id="i-switch" viewBox="0 0 24 24"><rect x="2.5" y="7" width="19" height="10" rx="2"/><path d="M6 11h2m3 0h2m3 0h2M6 14h2m3 0h2m3 0h2"/></symbol>
+    <symbol id="i-nat" viewBox="0 0 24 24"><path d="M6 17a4 4 0 1 1 .8-7.9A5.5 5.5 0 0 1 17.4 8a4.5 4.5 0 0 1 1.1 8.9M12 12v8m-3-3 3 3 3-3"/></symbol>
+    <symbol id="i-pc" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M12 16v4m-4 0h8"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 19V6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v11z"/></symbol>
+    <symbol id="i-archive" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10h14V9m-9 4h4"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 12 7-12 7z"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m8 10 4 4 4-4"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="m14 6 4 4M4 20l5-1 11-11a1.4 1.4 0 0 0 0-2l-2-2a1.4 1.4 0 0 0-2 0L5 15z"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4 10-10"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="i-fit" viewBox="0 0 24 24"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/><rect x="9" y="9" width="6" height="6" rx="1"/></symbol>
+    <symbol id="i-grip" viewBox="0 0 24 24"><path d="M9 6h.01M15 6h.01M9 12h.01m6 0h.01M9 18h.01m6 0h.01" stroke-width="3"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="m9 15 6-6m-7 9-2 2a3.5 3.5 0 0 1-5-5l5-5a3.5 3.5 0 0 1 5 0m5-4 2-2a3.5 3.5 0 0 1 5 5l-5 5a3.5 3.5 0 0 1-5 0" transform="translate(0 1) scale(.96)"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M13 5h6v6m0-6-8 8m6 0v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1h5"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16m-2 0-1 13H7L6 7m3 0V4h6v3m-5 4v5m4-5v5"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><path d="M5 12h.01m7 0h.01m7 0h.01" stroke-width="3"/></symbol>
+    <symbol id="i-layout" viewBox="0 0 24 24"><rect x="3" y="4" width="5" height="6" rx="1"/><rect x="3" y="14" width="5" height="6" rx="1"/><rect x="14" y="4" width="7" height="5" rx="1"/><rect x="14" y="15" width="7" height="5" rx="1"/><path d="M8 7h6M8 17h6"/></symbol>
+    <symbol id="i-ports" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 10h2m3 0h2m3 0h0M7 14h2m3 0h2m3 0h0"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+  </svg>
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark"><svg><use href="#i-network"></use></svg></span>
+      <span>MikroTik<span class="brand-divider"></span><strong>Lab</strong></span>
+      <span id="lab-health-pill" class="health-pill" title="Состояние виртуального стенда"></span>
+    </div>
+    <div class="top-actions">
+      <button id="images-button" class="button secondary"><svg><use href="#i-archive"></use></svg>Прошивки</button>
+      <button id="mcp-button" class="button secondary"><svg><use href="#i-terminal"></use></svg>MCP / ИИ</button>
+      <button id="configurations" class="button secondary" disabled><svg><use href="#i-archive"></use></svg>Конфигурации</button>
+      <button id="stop-all" class="button secondary" disabled><svg><use href="#i-stop"></use></svg>Остановить все</button>
+      <button id="start-all" class="button primary" disabled><svg><use href="#i-play"></use></svg>Запустить все</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <aside class="inventory" aria-label="Устройства">
+      <div class="inventory-top">
+        <details id="equipment-picker" class="equipment-picker">
+          <summary class="button light">
+            <svg aria-hidden="true"><use href="#i-plus"></use></svg>
+            <span>Добавить устройство</span>
+            <svg class="disclosure-arrow" aria-hidden="true"><use href="#i-chevron"></use></svg>
+          </summary>
+          <div class="equipment-options" id="equipment-options">
+            <div id="model-palette-items">
+              <button type="button" class="palette" data-kind="router" data-model="CHR" draggable="true" aria-label="Добавить MikroTik CHR">
+                <span class="palette-icon"><svg><use href="#i-router"></use></svg></span>
+                <span>MikroTik CHR</span>
+                <svg class="grip"><use href="#i-grip"></use></svg>
+              </button>
+            </div>
+            <button type="button" class="palette" data-kind="switch" draggable="true" aria-label="Добавить коммутатор">
+              <span class="palette-icon switch"><svg><use href="#i-switch"></use></svg></span>
+              <span>Коммутатор</span>
+              <svg class="grip"><use href="#i-grip"></use></svg>
+            </button>
+            <button type="button" class="palette" data-kind="nat" draggable="true" aria-label="Добавить облако NAT">
+              <span class="palette-icon nat"><svg><use href="#i-nat"></use></svg></span>
+              <span>Облако NAT</span>
+              <svg class="grip"><use href="#i-grip"></use></svg>
+            </button>
+            <button type="button" class="palette" data-kind="pc" draggable="true" aria-label="Добавить тестовый ПК">
+              <span class="palette-icon pc"><svg><use href="#i-pc"></use></svg></span>
+              <span>Тестовый ПК</span>
+              <svg class="grip"><use href="#i-grip"></use></svg>
+            </button>
+          </div>
+        </details>
+      </div>
+      <div class="inventory-filters">
+        <div class="search-box">
+          <svg><use href="#i-search"></use></svg>
+          <input id="inventory-search" type="search" placeholder="Поиск устройства, модели..." autocomplete="off" aria-label="Поиск устройства">
+        </div>
+        <div class="filter-pills" role="tablist" aria-label="Фильтр устройств">
+          <button type="button" class="filter-pill is-active" data-filter="all">Все <span id="filter-count-all">0</span></button>
+          <button type="button" class="filter-pill" data-filter="running">Активные <span id="filter-count-running">0</span></button>
+          <button type="button" class="filter-pill" data-filter="issues">Проблемы <span id="filter-count-issues">0</span></button>
+        </div>
+      </div>
+      <div class="inventory-heading">
+        <h2>Топология и роли</h2>
+        <span id="node-count" class="count">0</span>
+      </div>
+      <ul id="inventory-list" class="device-list"></ul>
+    </aside>
+
+    <section class="canvas" aria-labelledby="canvas-title">
+      <div class="canvas-header">
+        <div>
+          <h1 id="canvas-title">Топология</h1>
+          <p id="canvas-subtitle">Лабораторный стенд RouterOS</p>
+        </div>
+        <div class="canvas-toolbar">
+          <button id="toggle-compact-ports" type="button" class="button light is-toggled" title="Показывать только подключённые порты или все интерфейсы моделей">
+            <svg><use href="#i-ports"></use></svg><span>Только занятые порты</span>
+          </button>
+          <button id="auto-layout" type="button" class="button light" title="Аккуратно разложить устройства по уровням (NAT → ISP → Ядро → Зоны → Шкафы)">
+            <svg><use href="#i-layout"></use></svg><span>Авто-раскладка</span>
+          </button>
+          <button id="add-node" class="button confirm"><svg><use href="#i-plus"></use></svg>Устройство</button>
+        </div>
+      </div>
+      <div id="viewport" aria-label="Рабочая область топологии">
+        <div id="world">
+          <svg id="cables" xmlns="http://www.w3.org/2000/svg" aria-label="Связи интерфейсов">
+            <g id="cable-edges"></g>
+            <path id="draft-edge" class="draft" hidden></path>
+          </svg>
+          <div id="devices"></div>
+          <div id="selection-box" aria-hidden="true" hidden></div>
+        </div>
+      </div>
+      <div id="batch-bar" class="batch-bar" hidden>
+        <span id="batch-count">Выбрано: 0</span>
+        <button type="button" class="button confirm" data-batch="start"><svg><use href="#i-play"></use></svg>Запустить</button>
+        <button type="button" class="button light" data-batch="stop"><svg><use href="#i-stop"></use></svg>Остановить</button>
+        <button type="button" class="button destructive" data-batch="delete"><svg><use href="#i-trash"></use></svg>Удалить</button>
+        <button type="button" class="button light" data-batch="clear" title="Снять выделение"><svg><use href="#i-close"></use></svg></button>
+      </div>
+      <div class="canvas-footer">
+        <div id="canvas-hint" role="status">Соедините два порта перетаскиванием или нажмите на них по очереди.</div>
+        <div class="zoom" aria-label="Масштаб схемы">
+          <button id="zoom-out" title="Уменьшить" aria-label="Уменьшить"><svg><use href="#i-minus"></use></svg></button>
+          <output id="zoom-level">100%</output>
+          <button id="zoom-in" title="Увеличить" aria-label="Увеличить"><svg><use href="#i-plus"></use></svg></button>
+          <button id="fit" title="Показать всю схему" aria-label="Показать всю схему"><svg><use href="#i-fit"></use></svg></button>
+        </div>
+      </div>
+      <div id="notification" class="notification" role="status" hidden></div>
+    </section>
+
+    <aside id="inspector" class="inspector" aria-label="Сведения об устройстве">
+      <div class="inspector-head">
+        <h2>Инспектор</h2>
+        <button id="clear-selection" type="button" class="button-link" hidden>Обзор стенда</button>
+      </div>
+      <div id="details"></div>
+    </aside>
+  </main>
+  <div id="node-menu" class="node-menu" popover="manual" role="menu" aria-label="Действия устройства"></div>
+
+  <footer class="statusbar">
+    <span><i class="status-dot running"></i><span id="running-count">0 из 0</span> запущено</span>
+    <span id="link-count">Соединений: 0</span>
+    <span class="shortcut-hint">Наведите на узел для подсветки связей · Space+перетаскивание = сдвиг схемы</span>
+    <span id="server-status" role="status">Соединение с сервером…</span>
+  </footer>
+
+  <dialog id="new-device">
+    <form id="new-device-form">
+      <h2>Добавить устройство</h2>
+      <label>Тип / модель MikroTik
+        <select id="new-kind" name="kind">
+          <option value="router">MikroTik CHR</option>
+          <option value="switch">Коммутатор</option>
+          <option value="nat">Облако NAT</option>
+          <option value="pc">Тестовый ПК</option>
+        </select>
+      </label>
+      <div class="form-row-2">
+        <label>Имя устройства
+          <input id="new-name" name="name" required minlength="1" maxlength="21" pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,20}" autocomplete="off">
+        </label>
+        <label id="new-ports-field">Портов
+          <input id="new-ports" name="ports" type="number" min="1" max="27" value="3" required>
+        </label>
+      </div>
+      <label>Описание / роль
+        <textarea id="new-comment" class="device-comment-input" name="comment" rows="2" maxlength="500" placeholder="Например: Зона 5 или Внешний аплинк"></textarea>
+      </label>
+      <div class="form-row-2" id="new-chr-fields">
+        <label id="new-image-field">Прошивка CHR
+          <select id="new-image" name="image"></select>
+        </label>
+        <label id="new-config-field">Шаблон .rsc
+          <select id="new-config" name="config"><option value="">Чистый RouterOS</option></select>
+        </label>
+      </div>
+      <div id="new-device-specs" class="specs-box" hidden></div>
+      <p id="new-device-note" class="form-note"></p>
+      <p id="form-error" class="form-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="button light" id="cancel-add">Отмена</button>
+        <button type="submit" class="button confirm" id="create-device">Добавить</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="configuration-dialog" aria-labelledby="configuration-title">
+    <header class="configuration-header">
+      <h2 id="configuration-title">Конфигурации стенда</h2>
+      <div class="configuration-actions">
+        <a id="download-configuration" class="button light" href="/api/lab/archive" download="mikrotik-lab.zip">Скачать архив</a>
+        <button id="choose-configuration" class="button light" type="button">Загрузить из файла</button>
+        <input id="configuration-file" type="file" accept=".zip,application/zip" aria-label="ZIP-архив конфигурации" hidden>
+        <form method="dialog"><button class="button light">Закрыть</button></form>
+      </div>
+    </header>
+    <div class="configuration-layout">
+      <nav class="configuration-sidebar" aria-labelledby="catalog-heading">
+        <div class="catalog-header">
+          <h3 id="catalog-heading">Локальное хранилище</h3>
+          <button type="button" class="button light" id="new-configuration-folder"><svg><use href="#i-plus"></use></svg>Папка</button>
+        </div>
+        <form id="new-folder-form" class="catalog-form" hidden>
+          <input id="new-folder-name" aria-label="Название новой папки" placeholder="Название папки" maxlength="60" required>
+          <button class="button light">Создать</button>
+        </form>
+        <ul id="configuration-list" class="catalog-tree"></ul>
+        <form id="save-configuration-form" class="catalog-form">
+          <label for="configuration-name">Сохранить стенд в выбранную папку</label>
+          <input id="configuration-name" placeholder="Название конфигурации" maxlength="80" required>
+          <button id="save-configuration" class="button confirm">Сохранить</button>
+        </form>
+      </nav>
+      <section class="configuration-main" aria-label="Выбранная конфигурация">
+        <header class="configuration-meta">
+          <p id="configuration-location" class="configuration-location"></p>
+          <h3 id="selected-configuration-name">Выберите конфигурацию</h3>
+          <p id="selected-configuration-info" class="form-note" hidden></p>
+          <details id="configuration-devices" open hidden>
+            <summary>Состав устройств</summary>
+            <ul id="configuration-device-list"></ul>
+          </details>
+        </header>
+        <div class="configuration-figure">
+          <div class="configuration-preview" id="configuration-preview">
+            <p>Здесь появится схема сохранённого стенда.</p>
+          </div>
+          <div class="configuration-zoom" id="configuration-zoom" aria-label="Масштаб предпросмотра" hidden>
+            <button type="button" class="button light" id="preview-zoom-out" aria-label="Уменьшить схему"><svg><use href="#i-minus"></use></svg></button>
+            <button type="button" class="button light" id="preview-zoom-fit" aria-label="Показать схему целиком"><svg><use href="#i-fit"></use></svg></button>
+            <button type="button" class="button light" id="preview-zoom-in" aria-label="Увеличить схему"><svg><use href="#i-plus"></use></svg></button>
+          </div>
+        </div>
+        <footer class="configuration-footer">
+          <div class="configuration-feedback">
+            <p id="configuration-running" class="form-note" hidden>Для сохранения или загрузки остановите CHR и тестовые ПК.</p>
+            <p id="configuration-message" role="status" hidden></p>
+          </div>
+          <div class="configuration-actions">
+            <button type="button" id="delete-catalog-folder" class="button light danger" hidden disabled>Удалить папку</button>
+            <select id="move-catalog-entry" aria-label="Переместить конфигурацию в папку" hidden></select>
+            <button type="button" id="delete-catalog-entry" class="button light danger" disabled>Удалить</button>
+            <button type="button" id="load-catalog-entry" class="button confirm" disabled>Загрузить</button>
+          </div>
+        </footer>
+      </section>
+    </div>
+  </dialog>
+  <dialog id="remove-device">
+    <form method="dialog">
+      <h2>Удалить устройство?</h2>
+      <p id="remove-message"></p>
+      <div class="dialog-actions">
+        <button value="cancel" class="button light">Отмена</button>
+        <button value="remove" class="button destructive">Удалить</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="node-settings" aria-labelledby="settings-title">
+    <form id="settings-form">
+      <h2 id="settings-title"></h2>
+      <div id="settings-identity" hidden>
+        <label>Имя на схеме
+          <input id="settings-name-input" minlength="1" maxlength="21" pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,20}" autocomplete="off">
+        </label>
+        <label>Комментарий
+          <textarea id="settings-comment-input" class="device-comment-input" rows="3" maxlength="500"></textarea>
+        </label>
+      </div>
+      <fieldset id="settings-ports" hidden>
+        <legend>Интерфейсы</legend>
+        <div id="port-choices"></div>
+        <p class="form-note">Подключённые порты можно удалить после отключения кабеля.</p>
+      </fieldset>
+      <label id="settings-script" hidden>Команды RouterOS (.rsc)
+        <textarea id="script-content" rows="10" spellcheck="false" maxlength="4096"></textarea>
+        <small>Выполняется при каждом запуске после подготовки роутера.</small>
+      </label>
+      <div id="settings-image" hidden>
+        <label>Прошивка CHR
+          <select id="settings-image-select"></select>
+        </label>
+        <label id="settings-recreate-wrap" class="port-choice" hidden>
+          <input type="checkbox" id="settings-recreate-disk">
+          <span>Пересоздать диск CHR под выбранную прошивку (текущая конфигурация роутера будет сброшена)</span>
+        </label>
+      </div>
+      <div id="settings-model" hidden>
+        <label>Модель MikroTik
+          <select id="settings-model-select"></select>
+        </label>
+        <p id="settings-model-note" class="form-note"></p>
+      </div>
+      <p id="settings-error" class="form-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button id="cancel-settings" type="button" class="button light">Отмена</button>
+        <button type="submit" class="button confirm">Сохранить</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="console-dialog" aria-labelledby="console-title">
+    <div class="console-bar">
+      <div><h2 id="console-title"></h2><p id="console-message" role="status"></p></div>
+      <form method="dialog"><button class="button light">Закрыть</button></form>
+    </div>
+    <div id="terminal-holder"><div id="terminal"></div></div>
+  </dialog>
+  <dialog id="pc-network-dialog" aria-labelledby="pc-network-title">
+    <form id="pc-network-form">
+      <h2 id="pc-network-title">Сеть тестового ПК</h2>
+      <label>Настройка IPv4
+        <select id="pc-network-mode"><option value="dhcp">Получать по DHCP</option><option value="static">Задать вручную</option></select>
+      </label>
+      <div id="pc-static-network" hidden>
+        <label>IPv4 и префикс <input id="pc-network-address" placeholder="192.0.2.10/24" maxlength="18"></label>
+        <label>Шлюз <input id="pc-network-gateway" placeholder="192.0.2.1" maxlength="15"></label>
+        <label>DNS <input id="pc-network-dns" placeholder="192.0.2.53" maxlength="15"></label>
+      </div>
+      <p class="form-error" id="pc-network-error" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="button light" id="cancel-pc-network">Отмена</button>
+        <button class="button confirm">Сохранить</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="pc-terminal-dialog" aria-labelledby="pc-terminal-title">
+    <div class="console-bar">
+      <h2 id="pc-terminal-title"></h2>
+      <form method="dialog"><button class="button light">Закрыть</button></form>
+    </div>
+    <pre id="pc-output" role="log" tabindex="0"></pre>
+    <form id="pc-command-form">
+      <label for="pc-command">Команда</label>
+      <input id="pc-command" placeholder="help" autocomplete="off" spellcheck="false" maxlength="1024" required>
+      <button type="submit" class="button confirm">Выполнить</button>
+    </form>
+  </dialog>
+  <dialog id="images-dialog" aria-labelledby="images-title">
+    <header class="configuration-header">
+      <h2 id="images-title">Прошивки RouterOS CHR</h2>
+      <div class="configuration-actions">
+        <button id="refresh-feeds" class="button light" type="button">Обновить список</button>
+        <button id="choose-image-file" class="button light" type="button">Загрузить .img / .zip</button>
+        <input id="image-file" type="file" accept=".img,.zip,application/zip,application/octet-stream" hidden>
+        <form method="dialog"><button class="button light">Закрыть</button></form>
+      </div>
+    </header>
+    <div class="modal-scroll">
+      <p id="images-message" class="form-note" hidden></p>
+      <section id="image-downloads-section" class="modal-section" hidden>
+        <h3>Активные загрузки</h3>
+        <div id="image-downloads" class="image-cards"></div>
+      </section>
+      <section class="modal-section">
+        <h3>Скачать с download.mikrotik.com</h3>
+        <div id="image-feeds" class="feed-grid"></div>
+        <form id="custom-image-form" class="inline-form">
+          <input id="custom-image-version" placeholder="Любая версия, например 7.25.3 или 7.26rc2" maxlength="32" required>
+          <button type="submit" class="button confirm">Скачать версию</button>
+        </form>
+      </section>
+      <section class="modal-section">
+        <h3>Установленные образы</h3>
+        <div id="image-list" class="image-cards"></div>
+      </section>
+    </div>
+  </dialog>
+  <dialog id="mcp-dialog" aria-labelledby="mcp-title">
+    <header class="configuration-header">
+      <h2 id="mcp-title">MCP и внешнее подключение</h2>
+      <div class="configuration-actions">
+        <form method="dialog"><button class="button light">Закрыть</button></form>
+      </div>
+    </header>
+    <div class="modal-scroll">
+      <section class="modal-section">
+        <h3>Встроенный MCP-сервер (для ИИ-клиентов)</h3>
+        <div class="mcp-toggles">
+          <label class="port-choice"><input type="checkbox" id="mcp-enabled"><span>MCP-сервер включён</span></label>
+          <label class="port-choice"><input type="checkbox" id="mcp-require-auth"><span>Требовать Bearer-токен</span></label>
+        </div>
+        <label class="winbox-label">Streamable HTTP Endpoint
+          <span class="winbox-field"><input id="mcp-http-url" readonly><button type="button" class="button light" data-copy-target="mcp-http-url">Копировать</button></span>
+        </label>
+        <label class="winbox-label">SSE Endpoint (для старых клиентов)
+          <span class="winbox-field"><input id="mcp-sse-url" readonly><button type="button" class="button light" data-copy-target="mcp-sse-url">Копировать</button></span>
+        </label>
+        <label class="winbox-label">Bearer Token
+          <span class="winbox-field">
+            <input id="mcp-token" readonly>
+            <button type="button" class="button light" data-copy-target="mcp-token">Копировать</button>
+            <button type="button" class="button light" id="mcp-regen-token">Обновить токен</button>
+          </span>
+        </label>
+        <label class="winbox-label">Конфиг для Antigravity / Cursor / Claude
+          <textarea id="mcp-client-json" class="mcp-snippet" rows="8" readonly></textarea>
+        </label>
+        <button type="button" class="button light" data-copy-target="mcp-client-json">Копировать JSON</button>
+      </section>
+      <section class="modal-section">
+        <h3>Внешние порты запущенных CHR (вне ИИ: WinBox, SSH, REST, API)</h3>
+        <div id="mcp-routers-list" class="image-cards"></div>
+      </section>
+    </div>
+  </dialog>
+</body>
+</html>

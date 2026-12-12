@@ -1,0 +1,558 @@
+"""Built-in MCP (Streamable HTTP + SSE) server exposing the MikroTik Lab and CHR routers."""
+
+import base64
+import json
+from pathlib import Path
+import queue
+import secrets
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+PROTOCOL_VERSION = '2025-03-26'
+ASKPASS = Path(__file__).resolve().parent / 'ssh-askpass.sh'
+
+TOOLS = [
+    {
+        'name': 'lab_topology',
+        'description': 'Get the full MikroTik Lab topology in AI-friendly format: devices, readable port-to-port wiring (e.g. CHR1:ether2 <-> CHR2:ether2), collapsed L2 broadcast domains across switches, NAT subnets, external ports, and optional live L3 addresses/routes/neighbors from running CHRs.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'include_l3': {'type': 'boolean', 'default': True, 'description': 'Also query live interfaces, IP addresses, and routes from running CHR routers'},
+            },
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'lab_node_power',
+        'description': 'Start or stop a MikroTik CHR router or test PC in the lab.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'node': {'type': ['string', 'integer'], 'description': 'Device name (e.g. "CHR1") or numeric slot ID'},
+                'action': {'type': 'string', 'enum': ['start', 'stop']},
+            },
+            'required': ['node', 'action'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'lab_pc_command',
+        'description': 'Execute a network diagnostic command on a running test PC (ip, dhcp, ping HOST, traceroute HOST, port HOST PORT, curl URL, help).',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'node': {'type': ['string', 'integer'], 'description': 'Test PC name (e.g. "PC1") or numeric slot ID'},
+                'command': {'type': 'string', 'description': 'Command to run inside the test PC'},
+            },
+            'required': ['node', 'command'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'mikrotik_list_routers',
+        'description': 'List MikroTik CHR routers in the lab with their running state, firmware image, and management ports (HTTP, HTTPS, WinBox, SSH, API, API-SSL).',
+        'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False},
+    },
+    {
+        'name': 'mikrotik_rest_request',
+        'description': 'Send an HTTP request to a running CHR router /rest API (RouterOS 7.1+). Example paths: "ip/address", "ip/route", "interface", "system/resource", "ip/firewall/filter/print".',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'router': {'type': ['string', 'integer'], 'description': 'CHR router name (e.g. "CHR1") or slot ID'},
+                'method': {'type': 'string', 'enum': ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']},
+                'path': {'type': 'string', 'description': 'Path under /rest, e.g. "ip/address"'},
+                'query': {'type': 'object', 'description': 'Optional URL query parameters for GET'},
+                'body': {'type': 'object', 'description': 'Optional JSON body for POST/PUT/PATCH'},
+            },
+            'required': ['router', 'method', 'path'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'mikrotik_execute_cli',
+        'description': 'Execute a RouterOS CLI command on a running CHR router over internal SSH (works on both RouterOS v6 and v7).',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'router': {'type': ['string', 'integer'], 'description': 'CHR router name (e.g. "CHR1") or slot ID'},
+                'command': {'type': 'string', 'description': 'RouterOS CLI command, e.g. "/ip/address/print"'},
+            },
+            'required': ['router', 'command'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'mikrotik_export_config',
+        'description': 'Export RouterOS configuration (/export) from a running CHR router.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'router': {'type': ['string', 'integer'], 'description': 'CHR router name or slot ID'},
+                'section': {'type': 'string', 'description': 'Optional menu prefix, e.g. "/ip/firewall"'},
+                'show_sensitive': {'type': 'boolean', 'default': False},
+            },
+            'required': ['router'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'mikrotik_get_interfaces',
+        'description': 'Get interfaces, IPv4 addresses, and IPv4 routes from a running CHR router.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'router': {'type': ['string', 'integer'], 'description': 'CHR router name or slot ID'},
+            },
+            'required': ['router'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'mikrotik_get_logs',
+        'description': 'Fetch recent log entries from a running CHR router.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'router': {'type': ['string', 'integer'], 'description': 'CHR router name or slot ID'},
+                'limit': {'type': 'integer', 'default': 50, 'minimum': 1, 'maximum': 500},
+                'topics': {'type': 'string', 'description': 'Optional substring filter for topics'},
+            },
+            'required': ['router'],
+            'additionalProperties': False,
+        },
+    },
+]
+
+
+class McpError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class McpServer:
+    def __init__(self, lab):
+        self.lab = lab
+        self.config_path = lab.state / 'mcp_config.json'
+        self.lock = threading.Lock()
+        self.sessions = {}
+        self._ensure_config()
+
+    def _ensure_config(self):
+        with self.lock:
+            if not self.config_path.is_file():
+                cfg = {'enabled': True, 'require_auth': True, 'token': secrets.token_urlsafe(24)}
+                self._write_config(cfg)
+                return cfg
+            try:
+                cfg = json.loads(self.config_path.read_text(encoding='utf-8'))
+                if not isinstance(cfg, dict) or not isinstance(cfg.get('token'), str) or len(cfg['token']) < 16:
+                    raise ValueError()
+                cfg.setdefault('enabled', True)
+                cfg.setdefault('require_auth', True)
+                return cfg
+            except (ValueError, OSError):
+                cfg = {'enabled': True, 'require_auth': True, 'token': secrets.token_urlsafe(24)}
+                self._write_config(cfg)
+                return cfg
+
+    def _write_config(self, cfg):
+        tmp = self.config_path.with_suffix('.json.tmp')
+        tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        tmp.replace(self.config_path)
+
+    def get_config(self):
+        return self._ensure_config()
+
+    def update_config(self, enabled=None, require_auth=None):
+        with self.lock:
+            cfg = self._ensure_config()
+            if enabled is not None:
+                if type(enabled) is not bool:
+                    raise ValueError('enabled must be boolean')
+                cfg['enabled'] = enabled
+            if require_auth is not None:
+                if type(require_auth) is not bool:
+                    raise ValueError('require_auth must be boolean')
+                cfg['require_auth'] = require_auth
+            self._write_config(cfg)
+            return cfg
+
+    def regenerate_token(self):
+        with self.lock:
+            cfg = self._ensure_config()
+            cfg['token'] = secrets.token_urlsafe(24)
+            self._write_config(cfg)
+            return cfg
+
+    def is_authorized(self, headers, query):
+        cfg = self.get_config()
+        if not cfg['enabled']:
+            return False, 503, 'MCP server is disabled in MikroTik Lab settings'
+        if not cfg['require_auth']:
+            return True, 200, ''
+        auth = headers.get('Authorization', '')
+        supplied = ''
+        if auth.lower().startswith('bearer '):
+            supplied = auth[7:].strip()
+        elif 'token' in query:
+            supplied = query['token'][0]
+        if supplied and secrets.compare_digest(supplied, cfg['token']):
+            return True, 200, ''
+        return False, 401, 'Unauthorized: invalid or missing MCP Bearer token'
+
+    def open_sse_session(self):
+        session_id = secrets.token_hex(16)
+        q = queue.Queue(maxsize=128)
+        with self.lock:
+            self.sessions[session_id] = q
+        return session_id, q
+
+    def close_sse_session(self, session_id):
+        with self.lock:
+            self.sessions.pop(session_id, None)
+
+    def post_sse_message(self, session_id, payload):
+        with self.lock:
+            q = self.sessions.get(session_id)
+        if q is None:
+            return None
+        response = self.handle_rpc(payload)
+        if response is not None:
+            try:
+                q.put_nowait(response)
+            except queue.Full:
+                return False
+        return True
+
+    def handle_rpc(self, payload):
+        if isinstance(payload, list):
+            if not payload:
+                return self._error(None, -32600, 'Empty batch')
+            replies = [res for item in payload if (res := self._handle_single(item)) is not None]
+            return replies or None
+        if not isinstance(payload, dict):
+            return self._error(None, -32600, 'Invalid JSON-RPC request')
+        return self._handle_single(payload)
+
+    def _handle_single(self, req):
+        if not isinstance(req, dict) or req.get('jsonrpc') != '2.0':
+            return self._error(req.get('id') if isinstance(req, dict) else None, -32600, 'Invalid JSON-RPC 2.0 request')
+        req_id = req.get('id')
+        method = req.get('method')
+        params = req.get('params') or {}
+        if not isinstance(method, str):
+            return self._error(req_id, -32600, 'Missing method')
+        if method.startswith('notifications/'):
+            return None
+        try:
+            if method == 'initialize':
+                result = {
+                    'protocolVersion': PROTOCOL_VERSION,
+                    'capabilities': {'tools': {'listChanged': False}},
+                    'serverInfo': {'name': 'mikrotik-lab-mcp', 'version': '1.0.0'},
+                }
+            elif method == 'ping':
+                result = {}
+            elif method == 'tools/list':
+                result = {'tools': TOOLS}
+            elif method == 'tools/call':
+                name = params.get('name')
+                arguments = params.get('arguments') or {}
+                if not isinstance(name, str) or not isinstance(arguments, dict):
+                    raise McpError(-32602, 'Invalid tools/call parameters')
+                result = self._call_tool(name, arguments)
+            else:
+                raise McpError(-32601, f'Method not found: {method}')
+            return {'jsonrpc': '2.0', 'id': req_id, 'result': result} if req_id is not None else None
+        except McpError as exc:
+            return self._error(req_id, exc.code, exc.message) if req_id is not None else None
+        except Exception as exc:
+            return self._error(req_id, -32603, str(exc)) if req_id is not None else None
+
+    @staticmethod
+    def _error(req_id, code, message):
+        return {'jsonrpc': '2.0', 'id': req_id, 'error': {'code': code, 'message': message}}
+
+    @staticmethod
+    def _text_result(data, is_error=False):
+        text = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False, indent=2)
+        return {'content': [{'type': 'text', 'text': text}], 'isError': is_error}
+
+    def _build_topology(self, include_l3=True):
+        snapshot = self.lab.snapshot()
+        nodes = snapshot['nodes']
+        links = snapshot['links']
+        by_id = {n['id']: n for n in nodes}
+
+        def port_label(node, port):
+            if node and isinstance(node.get('portNames'), dict):
+                return node['portNames'].get(str(port), f'ether{port}')
+            return f'ether{port}'
+
+        def ep_label(ep):
+            node = by_id.get(ep[0])
+            pname = port_label(node, ep[1])
+            return f'{node["name"]}:{pname}' if node else f'node{ep[0]}:{pname}'
+
+        connections = []
+        wiring = {n['id']: {} for n in nodes}
+        components = {}
+
+        def join(first, second):
+            merged = components.get(first, {first}) | components.get(second, {second})
+            for member in merged:
+                components[member] = merged
+
+        for link in links:
+            a, b = tuple(link['a']), tuple(link['b'])
+            join(a, b)
+            up = by_id.get(a[0], {}).get('status') == 'running' and by_id.get(b[0], {}).get('status') == 'running'
+            connections.append({
+                'id': link['id'],
+                'from': ep_label(a),
+                'to': ep_label(b),
+                'link_up': up,
+            })
+            if a[0] in wiring:
+                wiring[a[0]][port_label(by_id.get(a[0]), a[1])] = ep_label(b)
+            if b[0] in wiring:
+                wiring[b[0]][port_label(by_id.get(b[0]), b[1])] = ep_label(a)
+
+        switches = {n['id'] for n in nodes if n.get('kind') == 'switch'}
+        for n in nodes:
+            if n['id'] in switches and len(n['ports']) > 1:
+                first = (n['id'], n['ports'][0])
+                for p in n['ports'][1:]:
+                    join(first, (n['id'], p))
+
+        seen_domains = set()
+        l2_domains = []
+        for ep, members in components.items():
+            if ep[0] in switches:
+                continue
+            endpoints = frozenset(m for m in members if m[0] not in switches)
+            if not endpoints or endpoints in seen_domains:
+                continue
+            seen_domains.add(endpoints)
+            domain_info = {'endpoints': sorted(ep_label(m) for m in endpoints)}
+            nat_nodes = [by_id[m[0]] for m in endpoints if by_id.get(m[0], {}).get('kind') == 'nat']
+            if nat_nodes:
+                domain_info['nat'] = [{'name': nat['name'], 'subnet': nat.get('subnet'), 'gateway': nat.get('gateway')} for nat in nat_nodes]
+            l2_domains.append(domain_info)
+
+        l3 = {}
+        if include_l3:
+            for n in nodes:
+                if n['status'] != 'running':
+                    continue
+                kind = n.get('kind', 'router')
+                if kind == 'router':
+                    try:
+                        creds = self.lab.credentials(n['id'])
+                        addrs = self._rest_call(n['id'], creds['username'], creds['password'], 'GET', 'ip/address')
+                        routes = self._rest_call(n['id'], creds['username'], creds['password'], 'GET', 'ip/route')
+                        neighbors = self._rest_call(n['id'], creds['username'], creds['password'], 'GET', 'ip/neighbor')
+                        l3[n['name']] = {
+                            'addresses': [{'interface': a.get('interface'), 'address': a.get('address'), 'disabled': a.get('disabled')}
+                                          for a in (addrs if isinstance(addrs, list) else [])],
+                            'routes': [{'dst': r.get('dst-address'), 'gateway': r.get('gateway'), 'active': r.get('active')}
+                                       for r in (routes if isinstance(routes, list) else [])],
+                            'neighbors': [{'interface': nb.get('interface'), 'identity': nb.get('identity'), 'address': nb.get('address'), 'platform': nb.get('platform')}
+                                          for nb in (neighbors if isinstance(neighbors, list) else [])],
+                        }
+                    except Exception as exc:
+                        l3[n['name']] = {'error': str(exc)}
+                elif kind == 'pc':
+                    try:
+                        l3[n['name']] = {'ip': self.lab.pc_command(n['id'], 'ip').strip()}
+                    except Exception as exc:
+                        l3[n['name']] = {'error': str(exc)}
+
+        summary_lines = []
+        for n in nodes:
+            kind = n.get('kind', 'router')
+            kind_label = n.get('model') or kind if kind == 'router' else kind
+            w = ', '.join(f'{p}->{peer}' for p, peer in sorted(wiring[n['id']].items())) or 'no cables'
+            extra = f' [{n.get("image") or n.get("effectiveImage")}]' if kind == 'router' else (
+                f' [DHCP {n.get("subnet")}, gw {n.get("gateway")}]' if kind == 'nat' else '')
+            summary_lines.append(f'{n["name"]} ({kind_label}, {n["status"]}{extra}): {w}')
+
+        enriched_nodes = [{**n, 'connections': wiring[n['id']]} for n in nodes]
+        result = {
+            'summary': summary_lines,
+            'connections': connections,
+            'l2_domains': l2_domains,
+            'nodes': enriched_nodes,
+            'links': links,
+        }
+        if include_l3:
+            result['l3'] = l3
+        return result
+
+    def _resolve_node(self, identifier, expected_kind=None):
+        snapshot = self.lab.snapshot()
+        nodes = snapshot['nodes']
+        matched = None
+        if isinstance(identifier, int) or (isinstance(identifier, str) and identifier.isdigit()):
+            slot = int(identifier)
+            matched = next((n for n in nodes if n['id'] == slot), None)
+        elif isinstance(identifier, str):
+            lower = identifier.strip().lower()
+            matched = next((n for n in nodes if n['name'].lower() == lower), None)
+        if not matched:
+            raise McpError(-32602, f'Device not found: {identifier}')
+        if expected_kind and matched.get('kind', 'router') != expected_kind:
+            raise McpError(-32602, f'Device {matched["name"]} is {matched.get("kind", "router")}, expected {expected_kind}')
+        return matched
+
+    def _router_auth(self, router_ref):
+        node = self._resolve_node(router_ref, expected_kind='router')
+        if node['status'] != 'running':
+            raise McpError(-32000, f'Router {node["name"]} is not running (status={node["status"]})')
+        creds = self.lab.credentials(node['id'])
+        return node, creds['username'], creds['password']
+
+    def _internal_http_port(self, slot):
+        return self.lab.internal_ports(slot)['http']
+
+    def _internal_ssh_port(self, slot):
+        return self.lab.internal_ports(slot)['ssh']
+
+    def _rest_call(self, slot, username, password, method, path, query=None, body=None):
+        clean_path = path.lstrip('/')
+        if clean_path.startswith('rest/'):
+            clean_path = clean_path[5:]
+        url = f'http://127.0.0.1:{self._internal_http_port(slot)}/rest/{clean_path}'
+        if query:
+            url += '?' + urllib.parse.urlencode(query)
+        token = base64.b64encode(f'{username}:{password}'.encode()).decode('ascii')
+        headers = {'Authorization': f'Basic {token}', 'Accept': 'application/json'}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode('utf-8')
+            headers['Content-Type'] = 'application/json'
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                raw = resp.read().decode('utf-8', 'replace')
+                return json.loads(raw) if raw.strip() else {}
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode('utf-8', 'replace')
+            raise RuntimeError(f'RouterOS REST HTTP {exc.code}: {detail}') from exc
+        except (OSError, urllib.error.URLError) as exc:
+            raise RuntimeError(f'RouterOS REST connection failed: {exc}') from exc
+
+    def _ssh_exec(self, slot, username, password, command, timeout=25):
+        port = self._internal_ssh_port(slot)
+        env = {
+            'PATH': '/usr/bin:/bin',
+            'LANG': 'C.UTF-8',
+            'SSH_ASKPASS': str(ASKPASS),
+            'SSH_ASKPASS_REQUIRE': 'force',
+            'DISPLAY': 'none',
+            'LAB_SSH_PW': password,
+        }
+        cmd = [
+            '/usr/bin/ssh',
+            '-o', 'StrictHostKeyChecking=no',
+            '-o', 'UserKnownHostsFile=/dev/null',
+            '-o', 'LogLevel=ERROR',
+            '-o', 'ConnectTimeout=6',
+            '-o', 'PubkeyAuthentication=no',
+            '-o', 'PreferredAuthentications=password',
+            '-p', str(port),
+            f'{username}@127.0.0.1',
+            command,
+        ]
+        res = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, timeout=timeout)
+        if res.returncode != 0 and not res.stdout.strip():
+            raise RuntimeError(f'SSH exited with status {res.returncode}')
+        return res.stdout.replace('\r\n', '\n')
+
+    def _call_tool(self, name, args):
+        try:
+            if name == 'lab_topology':
+                return self._text_result(self._build_topology(include_l3=bool(args.get('include_l3', True))))
+
+            if name == 'lab_node_power':
+                node = self._resolve_node(args.get('node'))
+                action = args.get('action')
+                if action not in ('start', 'stop'):
+                    raise McpError(-32602, 'action must be "start" or "stop"')
+                getattr(self.lab, action)(node['id'])
+                return self._text_result({'id': node['id'], 'name': node['name'], 'requested': action})
+
+            if name == 'lab_pc_command':
+                node = self._resolve_node(args.get('node'), expected_kind='pc')
+                command = args.get('command', '')
+                return self._text_result(self.lab.pc_command(node['id'], command))
+
+            if name == 'mikrotik_list_routers':
+                snapshot = self.lab.snapshot()
+                routers = [n for n in snapshot['nodes'] if n.get('kind', 'router') == 'router']
+                return self._text_result({'routers': routers})
+
+            if name == 'mikrotik_rest_request':
+                node, user, pw = self._router_auth(args.get('router'))
+                method = args.get('method', 'GET')
+                path = args.get('path', '')
+                if method not in ('GET', 'POST', 'PUT', 'PATCH', 'DELETE') or not isinstance(path, str) or not path:
+                    raise McpError(-32602, 'Valid method and path are required')
+                res = self._rest_call(node['id'], user, pw, method, path, args.get('query'), args.get('body'))
+                return self._text_result(res)
+
+            if name == 'mikrotik_execute_cli':
+                node, user, pw = self._router_auth(args.get('router'))
+                command = args.get('command', '')
+                if not isinstance(command, str) or not command.strip():
+                    raise McpError(-32602, 'command is required')
+                out = self._ssh_exec(node['id'], user, pw, command)
+                return self._text_result(out)
+
+            if name == 'mikrotik_export_config':
+                node, user, pw = self._router_auth(args.get('router'))
+                section = (args.get('section') or '').strip()
+                if section and not section.startswith('/'):
+                    section = '/' + section
+                cmd = f'{section}/export' if section else '/export'
+                if args.get('show_sensitive'):
+                    cmd += ' show-sensitive'
+                out = self._ssh_exec(node['id'], user, pw, cmd, timeout=40)
+                return self._text_result(out)
+
+            if name == 'mikrotik_get_interfaces':
+                node, user, pw = self._router_auth(args.get('router'))
+                data = {
+                    'router': node['name'],
+                    'interfaces': self._rest_call(node['id'], user, pw, 'GET', 'interface'),
+                    'addresses': self._rest_call(node['id'], user, pw, 'GET', 'ip/address'),
+                    'routes': self._rest_call(node['id'], user, pw, 'GET', 'ip/route'),
+                }
+                return self._text_result(data)
+
+            if name == 'mikrotik_get_logs':
+                node, user, pw = self._router_auth(args.get('router'))
+                logs = self._rest_call(node['id'], user, pw, 'GET', 'log')
+                topics = (args.get('topics') or '').lower()
+                if topics and isinstance(logs, list):
+                    logs = [entry for entry in logs if topics in str(entry.get('topics', '')).lower()]
+                limit = int(args.get('limit', 50))
+                if isinstance(logs, list):
+                    logs = logs[-max(1, min(500, limit)):]
+                return self._text_result({'router': node['name'], 'count': len(logs), 'logs': logs})
+
+            raise McpError(-32601, f'Unknown tool: {name}')
+        except McpError:
+            raise
+        except Exception as exc:
+            return self._text_result(f'Error: {exc}', is_error=True)

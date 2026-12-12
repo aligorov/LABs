@@ -1,0 +1,2880 @@
+'use strict';
+
+const $ = (selector) => document.querySelector(selector);
+const icon = (name) => `<svg aria-hidden="true"><use href="#i-${name}"></use></svg>`;
+const labels = {
+  stopped: 'Остановлен',
+  starting: 'Запускается',
+  queued: 'В очереди',
+  running: 'Работает',
+  stopping: 'Останавливается',
+  error: 'Ошибка запуска',
+};
+const kinds = {
+  router: { label: 'MikroTik CHR', group: 'MikroTik CHR', prefix: 'CHR', ports: 3, note: 'Порт управления выделяется отдельно.' },
+  switch: { label: 'Коммутатор', group: 'Коммутаторы', prefix: 'SW', ports: 8, note: 'Соединяет подключённые порты в один сегмент Ethernet.' },
+  nat: { label: 'Облако NAT', group: 'Облака NAT', prefix: 'NAT', ports: 1, note: 'Подключите один интерфейс или коммутатор. Адрес выдаётся по DHCP.' },
+  pc: { label: 'Тестовый ПК', group: 'Тестовые ПК', prefix: 'PC', ports: 1, note: 'Один Ethernet-порт. Поддерживаются DHCP и статический IPv4.' },
+};
+const kindOf = (node) => node.kind || 'router';
+const modelOf = (node) => (kindOf(node) === 'router' ? (node.model || 'CHR') : '');
+const commentOf = (node) => node.comment ?? node.role ?? '';
+const subtitleOf = (node) => {
+  const kind = kindOf(node);
+  const typeLabel = kind === 'router' && node.model && node.model !== 'CHR' ? node.model : kinds[kind].label;
+  return [typeLabel, commentOf(node)].filter(Boolean).join(' · ');
+};
+const escapeText = (text) => String(text ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+const viewport = $('#viewport');
+const world = $('#world');
+const devices = $('#devices');
+const cables = $('#cable-edges');
+const draft = $('#draft-edge');
+const selectionBox = $('#selection-box');
+const status = $('#server-status');
+const inventoryList = $('#inventory-list');
+const equipmentPicker = $('#equipment-picker');
+const nodeMenu = $('#node-menu');
+const collapsedGroups = new Set();
+const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
+
+let compactPorts = true;
+const expandedCards = new Set();
+let inventorySearch = '';
+let inventoryFilter = 'all';
+let hoveredNodeId = null;
+let spacePressed = false;
+let displayLayout = new Map();
+const cliState = new Map();
+
+function tierOf(node) {
+  const kind = kindOf(node);
+  if (kind !== 'router') return kind;
+  const model = (node.model || '').toUpperCase();
+  const name = (node.name || '').toUpperCase();
+  if (model.startsWith('CRS520') || name.includes('CRS520')) return 'core';
+  if (model.startsWith('CCR') || name.includes('CCR')) return 'transit';
+  if (model.startsWith('CRS510') || name.includes('CRS510')) return 'zone';
+  if (model.startsWith('CRS326') || name.includes('CRS326')) return 'rack';
+  if (/^ISP\d/.test(name) || name.includes('ISP')) return 'isp';
+  return 'router';
+}
+
+const inventoryGroups = [
+  { id: 'core', label: 'Ядро (CRS520)', symbol: 'router', match: (n) => tierOf(n) === 'core' },
+  { id: 'transit', label: 'Транзит (CCR)', symbol: 'router', match: (n) => tierOf(n) === 'transit' },
+  { id: 'zone', label: 'Зоны (CRS510)', symbol: 'router', match: (n) => tierOf(n) === 'zone' },
+  { id: 'rack', label: 'Шкафы (CRS326)', symbol: 'router', match: (n) => tierOf(n) === 'rack' },
+  { id: 'isp', label: 'Провайдеры (ISP)', symbol: 'router', match: (n) => tierOf(n) === 'isp' },
+  { id: 'router', label: 'Другие CHR', symbol: 'router', match: (n) => kindOf(n) === 'router' && tierOf(n) === 'router' },
+  { id: 'switch', label: 'Коммутаторы', symbol: 'switch', match: (n) => kindOf(n) === 'switch' },
+  { id: 'nat', label: 'Облака NAT', symbol: 'nat', match: (n) => kindOf(n) === 'nat' },
+  { id: 'pc', label: 'Тестовые ПК', symbol: 'pc', match: (n) => kindOf(n) === 'pc' },
+];
+
+const hasIssue = (node) => node.status === 'error' || Boolean(node.managementError || node.scriptError || node.error);
+
+function visiblePorts(node) {
+  if (!compactPorts || expandedCards.has(node.id) || node.ports.length <= 3) return node.ports;
+  const wired = node.ports.filter((port) => Boolean(linkAt([node.id, port])) || (armed && armed[0] === node.id && armed[1] === port));
+  return wired.length ? wired : node.ports.slice(0, 2);
+}
+
+let lab = { nodes: [], links: [] };
+let selected = null;
+let nodeSelection = new Set();
+let armed = null;
+let gesture = null;
+let canvasMovePending = false;
+let paletteDrag = null;
+let scale = 1;
+let autoFit = true;
+let hasLoaded = false;
+let nodePlacement = null;
+let writes = 0;
+let version = 0;
+let notificationTimer;
+let shownCredentials = null;
+let lastCardClick = null;
+let terminalSession = null;
+let closingConsole = Promise.resolve();
+let menuAnchor = null;
+let imageState = { images: [], default: null, downloads: [], feeds: [], feedError: '' };
+let configTemplates = [];
+let modelCatalog = [];
+let imagePollTimer = null;
+
+async function copyText(text, successMessage = 'Скопировано') {
+  try {
+    if (navigator.clipboard) await navigator.clipboard.writeText(text);
+    else {
+      const area = document.createElement('textarea');
+      area.value = text;
+      document.body.append(area);
+      area.select();
+      const ok = document.execCommand('copy');
+      area.remove();
+      if (!ok) throw new Error();
+    }
+    notify(successMessage);
+  } catch {
+    notify('Не удалось скопировать автоматически — выделите текст и нажмите Ctrl+C');
+  }
+}
+
+function formatBytes(bytes) {
+  if (!bytes) return '0 Б';
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} КиБ`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} МиБ`;
+}
+
+const nodeById = (id) => lab.nodes.find((node) => node.id === id);
+const samePort = (a, b) => a && b && a[0] === b[0] && a[1] === b[1];
+const linkAt = (endpoint) => lab.links.find((link) => samePort(link.a, endpoint) || samePort(link.b, endpoint));
+const farPort = (link, endpoint) => samePort(link.a, endpoint) ? link.b : link.a;
+const portName = (node, port) => (node?.portNames && node.portNames[String(port)]) || `ether${port}`;
+const portLabel = (endpoint) => {
+  const node = nodeById(endpoint[0]);
+  return `${node.name} · ${portName(node, endpoint[1])}`;
+};
+const selectionIs = (type, id) => selected?.type === type && selected.id === id;
+const linkUp = (link) => [link.a, link.b].every(([id]) => nodeById(id)?.status === 'running');
+const hasPowerControls = (node) => ['router', 'pc'].includes(kindOf(node));
+const canStartNode = (node) => ['stopped', 'error'].includes(node.status);
+const canStopNode = (node) => ['running', 'starting', 'queued'].includes(node.status);
+const canDeleteNode = (node) => !hasPowerControls(node) || canStartNode(node);
+const startable = () => lab.nodes.filter(hasPowerControls);
+
+async function api(path, method = 'GET', body = null, timeout = 8000) {
+  const options = { method, cache: 'no-store' };
+  if (timeout) options.signal = AbortSignal.timeout(timeout);
+  if (method !== 'GET') {
+    options.headers = { 'Content-Type': 'application/json' };
+    options.body = JSON.stringify(body ?? {});
+  }
+  const response = await fetch(path, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+  return data;
+}
+
+function apply(snapshot) {
+  const changed = !hasLoaded || JSON.stringify(snapshot) !== JSON.stringify(lab);
+  lab = snapshot;
+  if (!hasLoaded) {
+    hasLoaded = true;
+    if (lab.nodes.length) {
+      const { id } = lab.nodes[0];
+      selected = { type: 'node', id };
+      nodeSelection.add(id);
+    }
+  }
+  if (changed) render();
+}
+
+async function poll() {
+  const pendingVersion = version;
+  if (!writes) {
+    try {
+      const snapshot = await api('/api/lab');
+      status.textContent = 'Сервер подключён';
+      if (pendingVersion === version && !gesture) apply(snapshot);
+    } catch (error) {
+      status.textContent = 'Связь с сервером потеряна';
+    }
+  }
+  window.setTimeout(poll, 1200);
+}
+
+async function change(path, method = 'POST', data = {}, report = true) {
+  version += 1;
+  writes += 1;
+  try {
+    const snapshot = await api(path, method, data);
+    if (writes === 1) apply(snapshot);
+    return snapshot;
+  } catch (error) {
+    if (report) notify(error.message);
+    throw error;
+  } finally {
+    writes -= 1;
+  }
+}
+
+function notify(message) {
+  const notification = $('#notification');
+  notification.textContent = message;
+  notification.hidden = false;
+  window.clearTimeout(notificationTimer);
+  notificationTimer = window.setTimeout(() => { notification.hidden = true; }, 5000);
+}
+
+function select(type, id) {
+  nodeSelection = new Set(type === 'node' ? [id] : []);
+  selected = { type, id };
+  shownCredentials = null;
+  render();
+}
+
+function selectNodes(ids, preferred) {
+  nodeSelection = new Set(ids);
+  const primary = nodeSelection.has(preferred) ? preferred : [...nodeSelection].at(-1);
+  selected = primary === undefined ? null : { type: 'node', id: primary };
+  shownCredentials = null;
+  render();
+}
+
+function toggleSelectedNode(id) {
+  const ids = new Set(nodeSelection);
+  if (!ids.delete(id)) ids.add(id);
+  selectNodes(ids, id);
+}
+
+function render() {
+  for (const id of nodeSelection) {
+    if (!nodeById(id)) nodeSelection.delete(id);
+  }
+  if (selected?.type === 'node' && !nodeSelection.has(selected.id)) {
+    const id = [...nodeSelection].at(-1);
+    selected = id === undefined ? null : { type: 'node', id };
+  }
+  if (selected?.type === 'link' && !lab.links.some((link) => link.id === selected.id)) selected = null;
+  if (armed && (!nodeById(armed[0]) || linkAt(armed))) armed = null;
+  const devicesList = startable();
+  const running = devicesList.filter((node) => node.status === 'running').length;
+  const issues = lab.nodes.filter(hasIssue);
+  const activeCount = lab.nodes.filter((node) => node.status === 'running').length;
+  $('#node-count').textContent = lab.nodes.length;
+  $('#running-count').textContent = `${running} из ${devicesList.length}`;
+  $('#link-count').textContent = `Соединений: ${lab.links.length}`;
+  $('#start-all').disabled = !devicesList.some(canStartNode);
+  $('#stop-all').disabled = !devicesList.some(canStopNode);
+  $('#configurations').disabled = false;
+
+  const pill = $('#lab-health-pill');
+  if (pill) {
+    if (!devicesList.length) {
+      pill.className = 'health-pill';
+      pill.textContent = `Узлов: ${lab.nodes.length}`;
+    } else if (issues.length) {
+      pill.className = 'health-pill warn';
+      pill.textContent = `Проблем: ${issues.length} · ${running}/${devicesList.length} CHR`;
+    } else if (running === devicesList.length) {
+      pill.className = 'health-pill ok';
+      pill.textContent = `${running}/${devicesList.length} CHR готовы · ${lab.links.length} связей`;
+    } else {
+      pill.className = 'health-pill';
+      pill.textContent = `${running}/${devicesList.length} CHR · ${lab.links.length} связей`;
+    }
+  }
+  const sub = $('#canvas-subtitle');
+  if (sub) {
+    sub.textContent = compactPorts
+      ? `Компактный режим: показаны занятые порты · Узлов: ${lab.nodes.length}, связей: ${lab.links.length}`
+      : `Полный режим: показаны все интерфейсы · Узлов: ${lab.nodes.length}, связей: ${lab.links.length}`;
+  }
+  $('#filter-count-all').textContent = lab.nodes.length;
+  $('#filter-count-running').textContent = activeCount;
+  const issuesCountEl = $('#filter-count-issues');
+  issuesCountEl.textContent = issues.length;
+  issuesCountEl.closest('.filter-pill')?.classList.toggle('has-issues', issues.length > 0);
+  for (const pillBtn of document.querySelectorAll('.filter-pill[data-filter]')) {
+    pillBtn.classList.toggle('is-active', pillBtn.dataset.filter === inventoryFilter);
+  }
+  $('#clear-selection').hidden = !selected;
+  const batchBar = $('#batch-bar');
+  if (batchBar) {
+    batchBar.hidden = nodeSelection.size < 2;
+    $('#batch-count').textContent = `Выбрано: ${nodeSelection.size}`;
+  }
+
+  renderConfigurationControls();
+  renderInventory();
+  renderCanvas();
+  renderDetails();
+  renderNodeMenu();
+}
+
+function renderInventory() {
+  const active = document.activeElement;
+  const focus = inventoryList.contains(active) ? active.dataset : {};
+  const query = inventorySearch.trim().toLowerCase();
+  const matchesFilter = (node) => {
+    if (inventoryFilter === 'running' && node.status !== 'running') return false;
+    if (inventoryFilter === 'issues' && !hasIssue(node)) return false;
+    if (!query) return true;
+    return [node.name, modelOf(node), commentOf(node)].some((text) => text.toLowerCase().includes(query));
+  };
+  const html = inventoryGroups.map((group) => {
+    const nodes = lab.nodes.filter((node) => group.match(node) && matchesFilter(node));
+    if (!nodes.length) return '';
+    const expanded = query || inventoryFilter !== 'all' || !collapsedGroups.has(group.id);
+    const startIds = nodes.filter((n) => hasPowerControls(n) && canStartNode(n)).map((n) => n.id);
+    const stopIds = nodes.filter((n) => hasPowerControls(n) && canStopNode(n)).map((n) => n.id);
+    const groupActions = (startIds.length || stopIds.length) ? `<div class="device-group-actions">
+      ${startIds.length ? `<button type="button" class="mini-icon-btn" data-group-power="start" data-group-id="${group.id}" title="Запустить группу (${startIds.length})">${icon('play')}</button>` : ''}
+      ${stopIds.length ? `<button type="button" class="mini-icon-btn" data-group-power="stop" data-group-id="${group.id}" title="Остановить группу (${stopIds.length})">${icon('stop')}</button>` : ''}
+    </div>` : '';
+    return `<li class="device-group">
+      <div class="device-group-head">
+        <button type="button" class="device-group-toggle" data-group="${group.id}" aria-expanded="${expanded}" aria-controls="group-${group.id}">
+          ${icon('chevron')}${icon(group.symbol)}<span>${group.label}</span><small class="count">${nodes.length}</small>
+        </button>
+        ${groupActions}
+      </div>
+      <ul class="device-group-items" id="group-${group.id}" ${expanded ? '' : 'hidden'}>
+        ${nodes.map((node) => {
+          const kind = kindOf(node);
+          const tier = tierOf(node);
+          const subtitle = [modelOf(node) !== 'CHR' ? modelOf(node) : '', commentOf(node)].filter(Boolean).join(' · ');
+          const issue = hasIssue(node);
+          return `<li class="device-row ${nodeSelection.has(node.id) ? 'is-selected' : ''}">
+            <button type="button" class="device-select" data-node="${node.id}" aria-haspopup="menu" aria-pressed="${nodeSelection.has(node.id)}">
+              <span class="node-icon ${kind} tier-${tier} ${node.role === 'Клиент' ? 'client' : ''}">${icon(kind)}</span>
+              <span class="label"><strong>${escapeText(node.name)}</strong>${subtitle
+                ? `<small class="device-comment">${escapeText(subtitle)}</small>` : ''}</span>
+              <i class="status-dot ${issue && node.status === 'running' ? 'warn' : node.status}" title="${escapeText(node.managementError || node.error || labels[node.status])}"></i>
+            </button>
+            <div class="device-row-actions">
+              ${node.console ? `<button type="button" class="mini-icon-btn" data-row-action="console" data-node-id="${node.id}" title="Консоль QEMU">${icon('terminal')}</button>` : ''}
+              ${hasPowerControls(node) ? `<button type="button" class="mini-icon-btn" data-row-action="${canStartNode(node) ? 'start' : 'stop'}" data-node-id="${node.id}" title="${canStartNode(node) ? 'Запустить' : 'Остановить'}" ${node.status === 'stopping' ? 'disabled' : ''}>${icon(canStartNode(node) ? 'play' : 'stop')}</button>` : ''}
+            </div>
+          </li>`;
+        }).join('')}
+      </ul>
+    </li>`;
+  }).join('');
+  inventoryList.innerHTML = html || '<li class="inspect-empty" style="padding:14px">Ничего не найдено</li>';
+  if (focus.group) inventoryList.querySelector(`[data-group="${focus.group}"]`)?.focus({ preventScroll: true });
+  if (focus.node) inventoryList.querySelector(`[data-node="${focus.node}"]`)?.focus({ preventScroll: true });
+}
+
+function cardRenderedHeight(node) {
+  const shown = visiblePorts(node).length;
+  const extra = shown < node.ports.length || (compactPorts && expandedCards.has(node.id) && node.ports.length > 3) ? 28 : 0;
+  return 68 + 23 * shown + extra;
+}
+
+function computeDisplayLayout() {
+  displayLayout = new Map();
+  if (!lab.nodes.length) return;
+  const sorted = [...lab.nodes].sort((a, b) => a.x - b.x || a.y - b.y || a.id - b.id);
+  const lanes = [];
+  for (const node of sorted) {
+    let lane = lanes.find((entry) => Math.abs(entry.x - node.x) < 165);
+    if (!lane) {
+      lane = { x: node.x, nodes: [] };
+      lanes.push(lane);
+    }
+    lane.nodes.push(node);
+  }
+  const expandCollision = !compactPorts || expandedCards.size > 0;
+  for (const lane of lanes) {
+    lane.nodes.sort((a, b) => a.y - b.y || a.id - b.id);
+    let cursorY = -Infinity;
+    for (const node of lane.nodes) {
+      const y = expandCollision ? Math.max(node.y, cursorY) : node.y;
+      displayLayout.set(node.id, { x: node.x, y });
+      cursorY = y + cardRenderedHeight(node) + 22;
+    }
+  }
+}
+
+function dimensions() {
+  computeDisplayLayout();
+  return {
+    width: Math.max(1180, ...lab.nodes.map((node) => (displayLayout.get(node.id)?.x ?? node.x) + 216)),
+    height: Math.max(720, ...lab.nodes.map((node) => (displayLayout.get(node.id)?.y ?? node.y) + cardRenderedHeight(node) + 32)),
+  };
+}
+
+function sizeWorld() {
+  const { width, height } = dimensions();
+  if (autoFit) scale = Math.max(.31, Math.min(1, (viewport.clientWidth - 16) / width, (viewport.clientHeight - 16) / height));
+  world.style.width = `${width}px`;
+  world.style.height = `${height}px`;
+  world.style.zoom = scale;
+  world.style.marginInline = width * scale < viewport.clientWidth ? 'auto' : '0';
+  $('#zoom-level').textContent = `${Math.round(scale * 100)}%`;
+}
+
+function displayPosition(node) {
+  if (gesture?.kind === 'move') return gesture.positions.get(node.id) || displayLayout.get(node.id) || node;
+  return displayLayout.get(node.id) || node;
+}
+
+function portSide(endpoint, peer) {
+  if (!peer) return 'right';
+  const a = displayPosition(nodeById(endpoint[0]));
+  const b = displayPosition(nodeById(peer[0]));
+  return b.x < a.x - 26 ? 'left' : 'right';
+}
+
+function anchor(endpoint, peer) {
+  const node = nodeById(endpoint[0]);
+  const location = displayPosition(node);
+  const side = portSide(endpoint, peer);
+  const btn = devices.querySelector(`.port[data-id="${node.id}"][data-port="${endpoint[1]}"]`);
+  const yOffset = btn ? (btn.offsetTop + 11.5) : (64 + Math.max(0, visiblePorts(node).indexOf(endpoint[1])) * 23);
+  return { x: location.x + (side === 'right' ? 172 : 0), y: location.y + yOffset, direction: side === 'right' ? 1 : -1 };
+}
+
+function curve(a, b) {
+  const offset = Math.min(120, Math.max(14, Math.abs(b.x - a.x) * .45, Math.abs(b.y - a.y) * .18));
+  return `M ${a.x} ${a.y} C ${a.x + a.direction * offset} ${a.y}, ${b.x + b.direction * offset} ${b.y}, ${b.x} ${b.y}`;
+}
+
+function applyTopologyHighlight(nodeId = hoveredNodeId) {
+  hoveredNodeId = nodeId;
+  const activeNodes = new Set();
+  const activePorts = new Set();
+  const activeLinks = new Set();
+  if (nodeId !== null && nodeById(nodeId)) {
+    activeNodes.add(nodeId);
+    for (const link of lab.links) {
+      if (link.a[0] === nodeId || link.b[0] === nodeId) {
+        activeLinks.add(link.id);
+        activeNodes.add(link.a[0]);
+        activeNodes.add(link.b[0]);
+        activePorts.add(`${link.a[0]}:${link.a[1]}`);
+        activePorts.add(`${link.b[0]}:${link.b[1]}`);
+      }
+    }
+  }
+  const hasHover = activeNodes.size > 0;
+  for (const card of devices.children) {
+    const id = Number(card.dataset.card);
+    card.classList.toggle('topology-focus', hasHover && activeNodes.has(id));
+    card.classList.toggle('topology-dimmed', hasHover && !activeNodes.has(id));
+  }
+  for (const btn of devices.querySelectorAll('.port')) {
+    btn.classList.toggle('topology-focus', hasHover && activePorts.has(`${btn.dataset.id}:${btn.dataset.port}`));
+  }
+  for (const path of cables.querySelectorAll('.cable-visible')) {
+    const linkId = path.dataset.linkVisible;
+    path.classList.toggle('topology-focus', hasHover && activeLinks.has(linkId));
+    path.classList.toggle('topology-dimmed', hasHover && !activeLinks.has(linkId));
+  }
+}
+
+function renderCables() {
+  cables.innerHTML = lab.links.map((link) => {
+    const path = curve(anchor(link.a, link.b), anchor(link.b, link.a));
+    return `<path class="cable" data-link="${link.id}" d="${path}" tabindex="0" role="button"
+             aria-label="${portLabel(link.a)} — ${portLabel(link.b)}"></path>
+      <path class="cable-visible ${selectionIs('link', link.id) ? 'selected' : ''} ${linkUp(link) ? 'running' : ''}"
+            data-link-visible="${link.id}" d="${path}" aria-hidden="true"></path>`;
+  }).join('');
+  applyTopologyHighlight(hoveredNodeId);
+}
+
+function renderCanvas() {
+  sizeWorld();
+  devices.innerHTML = lab.nodes.map((node) => {
+    const kind = kindOf(node);
+    const tier = tierOf(node);
+    const client = node.role === 'Клиент' ? 'client' : '';
+    const issue = hasIssue(node);
+    const shown = visiblePorts(node);
+    const hiddenCount = node.ports.length - shown.length;
+    const isExpanded = expandedCards.has(node.id);
+    const ports = shown.map((port) => {
+      const endpoint = [node.id, port];
+      const link = linkAt(endpoint);
+      const peer = link && farPort(link, endpoint);
+      const peerNode = peer && nodeById(peer[0]);
+      const label = portName(node, port);
+      return `<button class="port ${link ? 'wired' : ''} ${link && linkUp(link) ? 'live' : ''} ${samePort(armed, endpoint) ? 'armed' : ''}"
+                     data-id="${node.id}" data-port="${port}" data-side="${portSide(endpoint, peer)}"
+                     aria-label="${portLabel(endpoint)}" title="${peer ? portLabel(peer) : 'Свободный порт'}">
+                <span class="port-name">${escapeText(label)}</span>
+                ${peerNode ? `<span class="port-peer">${escapeText(peerNode.name)}</span>` : ''}
+              </button>`;
+    }).join('');
+    const modelLabel = kind === 'router' ? (modelOf(node) || 'CHR') : kinds[kind].label;
+    const httpUrl = node.status === 'running' && node.ready?.includes('http') ? `${location.protocol}//${location.hostname}:${node.http}/` : null;
+    const quickBar = `<div class="card-quick">
+      ${node.console ? `<button type="button" data-quick="console" data-id="${node.id}" title="Консоль QEMU">${icon('terminal')}</button>` : ''}
+      ${httpUrl ? `<a href="${httpUrl}" target="_blank" rel="noopener noreferrer" title="Открыть WebFig">${icon('external')}</a>` : ''}
+      ${hasPowerControls(node) ? `<button type="button" data-quick="${canStartNode(node) ? 'start' : 'stop'}" data-id="${node.id}" title="${canStartNode(node) ? 'Запустить' : 'Остановить'}" ${node.status === 'stopping' ? 'disabled' : ''}>${icon(canStartNode(node) ? 'play' : 'stop')}</button>` : ''}
+      <button type="button" data-quick="menu" data-id="${node.id}" title="Действия">${icon('more')}</button>
+    </div>`;
+    const expandBtn = (hiddenCount > 0 || (compactPorts && isExpanded && node.ports.length > 3))
+      ? `<button type="button" class="card-more-ports" data-toggle-ports="${node.id}">${isExpanded ? 'Свернуть свободные' : `+${hiddenCount} свободных (${node.ports.length}п)`}</button>`
+      : '';
+    const pos = displayPosition(node);
+    return `<article class="card ${client} tier-${tier} kind-${kind} ${issue ? 'has-issue' : ''} ${nodeSelection.has(node.id) ? 'selected' : ''}" data-card="${node.id}"
+                    style="top:${pos.y}px;left:${pos.x}px">
+      ${quickBar}
+      <button class="card-head" data-id="${node.id}" aria-label="${escapeText(node.name)}, ${labels[node.status]}" aria-haspopup="menu" aria-pressed="${nodeSelection.has(node.id)}">
+        <span class="node-icon ${kind} tier-${tier} ${client}">${icon(kind)}</span>
+        <span class="card-title-wrap">
+          <span class="title">${escapeText(node.name)}</span>
+          <span class="model-badge">${escapeText(modelLabel)}</span>
+        </span>
+        <i class="status-dot ${issue && node.status === 'running' ? 'warn' : node.status}" title="${escapeText(node.managementError || node.error || labels[node.status])}"></i>
+      </button>
+      <div class="card-ports">${ports}${expandBtn}</div>
+    </article>`;
+  }).join('');
+  renderCables();
+  hint();
+}
+
+function hint() {
+  $('#canvas-hint').textContent = armed
+    ? `${portLabel(armed)} → выберите второй порт (можно нажать «+ свободных» на нужной карточке). Esc — отмена.`
+    : nodeSelection.size > 1
+      ? `Выделено устройств: ${nodeSelection.size}. Перетащите или используйте панель действий ниже.`
+      : 'Нажмите два порта чтобы соединить, кликните по устройству для инспектора или ПКМ для меню.';
+}
+
+function renderLabOverview(root) {
+  const devicesList = startable();
+  const running = devicesList.filter((n) => n.status === 'running').length;
+  const stopped = devicesList.filter((n) => n.status === 'stopped').length;
+  const starting = devicesList.filter((n) => ['starting', 'queued'].includes(n.status)).length;
+  const issues = lab.nodes.filter(hasIssue);
+  const modelCounts = new Map();
+  for (const n of lab.nodes) {
+    const key = kindOf(n) === 'router' ? (modelOf(n) || 'CHR') : kinds[kindOf(n)].label;
+    modelCounts.set(key, (modelCounts.get(key) || 0) + 1);
+  }
+  root.innerHTML = `
+    <div class="details-banner">
+      <span class="detail-icon">${icon('network')}</span>
+      <div><h3>Обзор стенда</h3><p>${lab.nodes.length} устройств · ${lab.links.length} связей</p></div>
+    </div>
+    <div class="overview-grid">
+      <div class="stat-card ok"><strong>${running}/${devicesList.length}</strong><span>CHR работают</span></div>
+      <div class="stat-card ${issues.length ? 'err' : ''}"><strong>${issues.length}</strong><span>С проблемами</span></div>
+      <div class="stat-card"><strong>${starting}</strong><span>Запускаются</span></div>
+      <div class="stat-card"><strong>${stopped}</strong><span>Остановлены</span></div>
+    </div>
+    <div class="detail-section">
+      <h4>Состав по моделям</h4>
+      <div class="model-chips">
+        ${[...modelCounts.entries()].map(([name, cnt]) => `<span class="model-chip">${cnt}× ${escapeText(name)}</span>`).join('')}
+      </div>
+    </div>
+    ${issues.length ? `<div class="detail-section"><h4>Требуют внимания</h4><ul class="issue-list">
+      ${issues.map((n) => `<li><button type="button" data-focus-node="${n.id}"><strong>${escapeText(n.name)}</strong>: ${escapeText(n.managementError || n.error || n.scriptError || 'Ошибка')}</button></li>`).join('')}
+    </ul></div>` : ''}
+    <div class="detail-section">
+      <h4>Быстрое управление</h4>
+      <p>• Кнопка <strong>Авто-раскладка</strong> над схемой красиво выстроит NAT → ISP → Ядро → Зоны → Шкафы.<br>
+      • Кнопка <strong>Только занятые порты</strong> скрывает десятки пустых портов.<br>
+      • Клик по группе слева запускает/останавливает всю роль сразу.<br>
+      • <strong>${isMac ? 'Cmd' : 'Ctrl'}+клик</strong> или рамка — массовый выбор · <strong>Space+drag</strong> — сдвиг схемы.</p>
+    </div>`;
+}
+
+function renderDetails() {
+  const root = $('#details');
+  const prevInput = root.querySelector('.cli-input');
+  const prevForm = prevInput?.closest('[data-cli-form]');
+  const cliFocused = prevInput && document.activeElement === prevInput;
+  const cliPos = cliFocused ? [prevInput.selectionStart, prevInput.selectionEnd] : null;
+  if (prevForm && prevInput) {
+    const prevId = Number(prevForm.dataset.cliForm);
+    const prevState = cliState.get(prevId) || { cmd: '/ip/address/print', output: '', busy: false, error: false };
+    cliState.set(prevId, { ...prevState, cmd: prevInput.value });
+  }
+  const node = selected?.type === 'node' && nodeById(selected.id);
+  const link = selected?.type === 'link' && lab.links.find((entry) => entry.id === selected.id);
+  if (!node && !link) {
+    renderLabOverview(root);
+    return;
+  }
+  if (link) {
+    const aNode = nodeById(link.a[0]);
+    const bNode = nodeById(link.b[0]);
+    root.innerHTML = `<div class="details-banner"><span class="detail-icon">${icon('link')}</span>
+      <div><h3>Соединение</h3><p>${linkUp(link) ? 'Активно (оба узла работают)' : 'Неактивно (узел выключен)'}</p></div></div>
+      <ul class="port-list">
+        <li><code>${escapeText(portLabel(link.a))}</code><a href="#node-${aNode.id}" data-focus-node="${aNode.id}">К устройству</a></li>
+        <li><code>${escapeText(portLabel(link.b))}</code><a href="#node-${bNode.id}" data-focus-node="${bNode.id}">К устройству</a></li>
+      </ul>
+      <div class="detail-section"><button class="button delete-action" data-action="unlink">${icon('trash')}Удалить кабель</button></div>`;
+    return;
+  }
+  const canStart = canStartNode(node);
+  const running = node.status === 'running';
+  const ports = node.ports.map((port) => {
+    const endpoint = [node.id, port];
+    const cable = linkAt(endpoint);
+    const peer = cable && farPort(cable, endpoint);
+    const peerNode = peer && nodeById(peer[0]);
+    return `<li><code>${escapeText(portName(node, port))}</code>${cable
+      ? `<span class="port-row-peer">
+           <a href="#node-${peerNode.id}" data-focus-node="${peerNode.id}" title="Перейти к ${escapeText(peerNode.name)}">${escapeText(portLabel(peer))}</a>
+           <button type="button" class="unlink-mini" data-unlink-id="${cable.id}" title="Отключить кабель">${icon('close')}</button>
+         </span>`
+      : '<span>Свободен</span>'}</li>`;
+  });
+  const kind = kindOf(node);
+  if (kind === 'pc') {
+    root.innerHTML = `<div class="details-banner"><span class="detail-icon pc">${icon('pc')}</span>
+      <div><h3>${escapeText(node.name)}</h3><p class="device-comment">${escapeText(subtitleOf(node))}</p></div></div>
+      <div class="details-status"><span class="details-status-left"><i class="status-dot ${node.status}"></i>${labels[node.status]}</span></div>
+      <p class="startup-phase" hidden></p>
+      <div class="action-pair">
+        <button class="button ${canStart ? 'confirm' : 'light'}" data-action="${canStart ? 'start' : 'stop'}"
+          ${node.status === 'stopping' ? 'disabled' : ''}>${icon(canStart ? 'play' : 'stop')}${canStart ? 'Запустить' : 'Остановить'}</button>
+        <button class="button light" data-action="pc-terminal" ${running ? '' : 'disabled'}>${icon('terminal')}Терминал</button>
+      </div>
+      <div class="detail-section"><h4>Сеть</h4><ul class="port-list">${ports.join('')}</ul>
+        <p class="pc-address"></p>
+        <button class="button light details-action" data-action="pc-network" ${canStart ? '' : 'disabled'}>Настроить IPv4</button></div>
+      <div class="detail-section"><button class="button delete-action" data-action="delete" ${canStart ? '' : 'disabled'}>${icon('trash')}Удалить устройство</button></div>`;
+    const phase = root.querySelector('.startup-phase');
+    phase.hidden = !node.phase && !node.error;
+    phase.textContent = node.phase || node.error || '';
+    phase.classList.toggle('failure', !!node.error);
+    root.querySelector('.pc-address').textContent = node.network?.mode === 'static' ? node.network.address : 'IPv4 по DHCP';
+    return;
+  }
+  if (kind !== 'router') {
+    root.innerHTML = `<div class="details-banner"><span class="detail-icon ${kind}">${icon(kind)}</span>
+      <div><h3>${escapeText(node.name)}</h3><p class="device-comment">${escapeText(subtitleOf(node))}</p></div></div>
+      <div class="details-status"><span class="details-status-left"><i class="status-dot ${node.status}"></i>${running ? 'Доступен' : labels[node.status]}</span>
+        <button class="button-link" data-action="name">Переименовать</button>
+      </div>
+      ${kind === 'nat' ? `<div class="detail-section"><h4>Доступ через NAT</h4>
+        <ul class="port-list"><li>Подсеть DHCP <code>${escapeText(node.subnet)}</code></li><li>Шлюз <code>${escapeText(node.gateway)}</code></li></ul></div>` : ''}
+      <div class="detail-section"><h4>Интерфейсы (${node.ports.length})</h4><ul class="port-list">${ports.join('')}</ul>
+      ${kind === 'switch' ? '<button class="button light details-action" data-action="ports">Настроить порты</button>' : ''}</div>
+      <div class="detail-section"><button class="button delete-action" data-action="delete">${icon('trash')}Удалить устройство</button></div>`;
+    if (node.error) {
+      const error = document.createElement('p');
+      error.className = 'failure';
+      error.textContent = node.error;
+      root.querySelector('.details-status').after(error);
+    }
+    return;
+  }
+  const webfig = running ? ['http', 'https'].map((protocol) => {
+    if (!node.ready.includes(protocol)) return `<button class="button light" disabled>${protocol.toUpperCase()}</button>`;
+    const url = new URL(location.href);
+    url.protocol = protocol + ':';
+    url.port = node[protocol];
+    url.pathname = '/';
+    url.search = '';
+    url.hash = '';
+    return `<a class="button light" href="${url.origin}/" target="_blank" rel="noopener noreferrer">${protocol.toUpperCase()}${icon('external')}</a>`;
+  }).join('') : '';
+  const cli = cliState.get(node.id) || { cmd: '/ip/address/print', output: '', busy: false, error: false };
+  const tier = tierOf(node);
+  root.innerHTML = `<div class="details-banner">
+    <span class="detail-icon tier-${tier} ${node.role === 'Клиент' ? 'client' : ''}">${icon('router')}</span>
+    <div><h3>${escapeText(node.name)}</h3><p class="device-comment">${escapeText(subtitleOf(node))}</p></div>
+    </div>
+    <div class="details-status">
+      <span class="details-status-left"><i class="status-dot ${hasIssue(node) && running ? 'warn' : node.status}"></i>${labels[node.status]}</span>
+      <button type="button" class="button-link" data-action="name">Изменить</button>
+    </div>
+    ${node.phase ? '<p class="startup-phase"></p>' : ''}
+    <div class="action-pair">
+      <button class="button ${canStart ? 'confirm' : 'light'}" data-action="${canStart ? 'start' : 'stop'}"
+              ${node.status === 'stopping' ? 'disabled' : ''}>${icon(canStart ? 'play' : 'stop')}${canStart ? 'Запустить' : 'Остановить'}</button>
+      <button class="button light console-button" data-action="console" ${node.console ? '' : 'disabled'}>
+        ${icon('terminal')}Консоль
+      </button>
+    </div>
+    <div class="detail-section">
+      <h4>Доступ к устройству</h4>
+      ${running ? `<div class="web-actions">${webfig}</div>
+        <button class="password-button" data-action="credentials">${shownCredentials?.id === node.id ? 'Скрыть пароль' : 'Показать логин и пароль'}</button>
+        ${shownCredentials?.id === node.id ? '<div class="credentials"></div>' : ''}
+        <label class="winbox-label">WinBox
+          <span class="winbox-field"><input class="winbox-input" readonly aria-label="Адрес WinBox"><button type="button" class="button light" data-action="copy-winbox" title="Копировать WinBox">${icon('copy')}</button></span>
+        </label>
+        <label class="winbox-label">SSH
+          <span class="winbox-field"><input class="ssh-input" readonly aria-label="Команда SSH"><button type="button" class="button light" data-action="copy-ssh" title="Копировать SSH">${icon('copy')}</button></span>
+        </label>
+        <label class="winbox-label">RouterOS API (8728 / TLS 8729)
+          <span class="winbox-field"><input class="api-input" readonly aria-label="Адрес RouterOS API"><button type="button" class="button light" data-action="copy-api" title="Копировать API">${icon('copy')}</button></span>
+        </label>` : '<p>WebFig, WinBox, SSH и API доступны после запуска.</p>'}
+      ${node.managementError ? '<p class="management-message"></p>' : ''}
+    </div>
+    ${running ? `<div class="detail-section">
+      <h4>Быстрая CLI-диагностика</h4>
+      <div class="cli-presets">
+        <button type="button" class="cli-chip" data-cli-cmd="/ip/address/print">IP адреса</button>
+        <button type="button" class="cli-chip" data-cli-cmd="/interface/vrrp/print">VRRP</button>
+        <button type="button" class="cli-chip" data-cli-cmd="/ip/dhcp-server/print">DHCP</button>
+        <button type="button" class="cli-chip" data-cli-cmd="/ip/route/print where active">Маршруты</button>
+        <button type="button" class="cli-chip" data-cli-cmd="/system/resource/print">Ресурсы</button>
+        <button type="button" class="cli-chip" data-cli-cmd="/ping 1.1.1.1 count=3">Ping 1.1.1.1</button>
+        <button type="button" class="cli-chip" data-cli-cmd="/log/print where topics~&quot;error|vrrp&quot;">Логи</button>
+      </div>
+      <form class="cli-form" data-cli-form="${node.id}">
+        <input class="cli-input" value="${escapeText(cli.cmd)}" placeholder="/system/resource/print" spellcheck="false" autocomplete="off">
+        <button type="submit" class="button confirm" ${cli.busy ? 'disabled' : ''}>${cli.busy ? '…' : 'Выполнить'}</button>
+      </form>
+      ${cli.output ? `<pre class="cli-output">${escapeText(cli.output)}</pre>
+        <div class="cli-out-bar">
+          <button type="button" class="button-link" data-cli-copy="${node.id}">Копировать</button>
+          <button type="button" class="button-link" data-cli-clear="${node.id}">Очистить</button>
+        </div>` : ''}
+    </div>` : ''}
+    <div class="detail-section"><h4>Модель MikroTik</h4>
+      <p class="device-model-label"></p>
+      <p class="form-note device-model-note"></p>
+      <button class="button light details-action" data-action="model" ${canStart ? '' : 'disabled'}>Сменить модель</button>
+    </div>
+    <div class="detail-section"><h4>Прошивка CHR</h4>
+      <p class="device-image-label"></p>
+      <button class="button light details-action" data-action="image" ${canStart ? '' : 'disabled'}>Сменить прошивку</button>
+    </div>
+    <div class="detail-section"><h4>Интерфейсы (${node.ports.length})</h4><ul class="port-list">${ports.join('')}</ul>
+      <button class="button light details-action" data-action="ports" ${canStart ? '' : 'disabled'}>Настроить порты</button>
+    </div>
+    <div class="detail-section">
+      <button class="button light details-action" data-action="script">Скрипт запуска</button>
+      ${node.scriptError ? '<p class="script-message"></p>' : ''}
+    </div>
+    <div class="detail-section">
+      <button class="button delete-action" data-action="delete" ${canStart ? '' : 'disabled'}>${icon('trash')}Удалить устройство</button>
+    </div>`;
+  const modelLabel = node.modelInfo?.label || (modelOf(node) !== 'CHR' ? modelOf(node) : 'MikroTik CHR (произвольный)');
+  root.querySelector('.device-model-label').textContent = modelLabel;
+  root.querySelector('.device-model-note').textContent = node.modelInfo?.note || '';
+  const assignedImage = node.image || node.effectiveImage;
+  const imgLabel = assignedImage
+    ? `Образ: ${assignedImage}.img`
+    : 'Автоматически (Stable при первом запуске)';
+  root.querySelector('.device-image-label').textContent = node.config
+    ? `${imgLabel} · Шаблон: ${node.config}`
+    : imgLabel;
+  if (running) {
+    const winboxVal = `${location.hostname}:${node.winbox}`;
+    const sshVal = `ssh admin@${location.hostname} -p ${node.ssh}`;
+    const apiVal = `${location.hostname}:${node.api} (TLS ${node.apiSsl})`;
+    const wEl = root.querySelector('.winbox-input');
+    const sEl = root.querySelector('.ssh-input');
+    const aEl = root.querySelector('.api-input');
+    wEl.value = winboxVal; wEl.title = winboxVal;
+    sEl.value = sshVal; sEl.title = sshVal;
+    aEl.value = apiVal; aEl.title = apiVal;
+  }
+  if (node.phase) root.querySelector('.startup-phase').textContent = node.phase;
+  if (node.managementError) root.querySelector('.management-message').textContent = node.managementError;
+  if (node.scriptError) root.querySelector('.script-message').textContent = node.scriptError;
+  if (node.status === 'error') {
+    const error = document.createElement('pre');
+    error.className = 'failure';
+    error.textContent = node.error;
+    root.querySelector('.action-pair').after(error);
+  }
+  if (running && shownCredentials?.id === node.id) {
+    const element = root.querySelector('.credentials');
+    const code = document.createElement('code');
+    element.textContent = `Логин: ${shownCredentials.username} · пароль`;
+    code.textContent = shownCredentials.password;
+    element.append(code);
+  }
+  if (cliFocused) {
+    const restored = root.querySelector('.cli-input');
+    if (restored) {
+      restored.focus({ preventScroll: true });
+      if (cliPos) restored.setSelectionRange(cliPos[0], cliPos[1]);
+    }
+  }
+}
+
+function canvasPoint(clientX, clientY) {
+  const rect = world.getBoundingClientRect();
+  return { x: (clientX - rect.left) / scale, y: (clientY - rect.top) / scale };
+}
+
+const maxCoordinate = 8192;
+const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+const coordinate = (value) => Math.round(clamp(value, 0, maxCoordinate));
+
+function endpointOf(element) {
+  const port = element?.closest('.port');
+  return port ? [+port.dataset.id, +port.dataset.port] : null;
+}
+
+function connect(port) {
+  if (!port) return;
+  const existing = linkAt(port);
+  if (existing && !armed) {
+    select('link', existing.id);
+    return;
+  }
+  if (existing) {
+    notify('Этот порт уже подключён.');
+    return;
+  }
+  if (!armed || samePort(armed, port)) {
+    armed = armed ? null : port;
+    renderCanvas();
+    const target = devices.querySelector(`.port[data-id="${port[0]}"][data-port="${port[1]}"]`);
+    target?.focus({ preventScroll: true });
+    return;
+  }
+  if (armed[0] === port[0]) {
+    notify('Выберите порт другого устройства.');
+    return;
+  }
+  const a = armed;
+  armed = null;
+  renderCanvas();
+  void change('/api/links', 'POST', { a, b: port }).then((snapshot) => {
+    const link = snapshot.links.find((entry) => samePort(entry.a, a) && samePort(entry.b, port));
+    if (link) select('link', link.id);
+  }).catch(() => {});
+}
+
+viewport.addEventListener('pointerdown', (event) => {
+  if (gesture || canvasMovePending) return;
+  if (event.button === 1 || (event.button === 0 && spacePressed)) {
+    event.preventDefault();
+    gesture = {
+      pointerId: event.pointerId,
+      kind: 'pan',
+      startX: event.clientX,
+      startY: event.clientY,
+      scrollLeft: viewport.scrollLeft,
+      scrollTop: viewport.scrollTop,
+      moved: true,
+    };
+    viewport.classList.add('is-panning');
+    viewport.setPointerCapture(event.pointerId);
+    return;
+  }
+  if (event.button !== 0) return;
+  const port = endpointOf(event.target);
+  const card = event.target.closest('.card');
+  const pointer = { pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, moved: false };
+  if (port) {
+    gesture = { ...pointer, kind: 'cable', port, hasCable: Boolean(linkAt(port)) };
+  } else if (card) {
+    if (event.target.closest('.card-quick, .card-more-ports')) return;
+    const id = Number(card.dataset.card);
+    if ((isMac ? event.metaKey : event.ctrlKey) || (!isMac && event.metaKey)) {
+      lastCardClick = null;
+      toggleSelectedNode(id);
+      return;
+    }
+    if (isMac && event.ctrlKey) return;
+    if (!nodeSelection.has(id)) select('node', id);
+    else if (!selectionIs('node', id)) selectNodes(nodeSelection, id);
+    const origins = [...nodeSelection].map((nodeId) => nodeById(nodeId));
+    gesture = { ...pointer, kind: 'move', id, origins, positions: new Map(),
+      start: canvasPoint(event.clientX, event.clientY) };
+  } else if (!event.target.closest('[data-link]') && event.pointerType !== 'touch') {
+    const initial = (event.ctrlKey || event.metaKey) ? new Set(nodeSelection) : new Set();
+    gesture = { ...pointer, kind: 'marquee', initial, selection: initial,
+      start: canvasPoint(event.clientX, event.clientY) };
+  } else {
+    return;
+  }
+  viewport.setPointerCapture(event.pointerId);
+});
+
+function previewNodeMove(drag, point) {
+  const xs = drag.origins.map((node) => node.x);
+  const ys = drag.origins.map((node) => node.y);
+  const dx = clamp(Math.round(point.x - drag.start.x), -Math.min(...xs), maxCoordinate - Math.max(...xs));
+  const dy = clamp(Math.round(point.y - drag.start.y), -Math.min(...ys), maxCoordinate - Math.max(...ys));
+  for (const node of drag.origins) {
+    const position = { id: node.id, x: node.x + dx, y: node.y + dy };
+    drag.positions.set(node.id, position);
+    const card = devices.querySelector(`[data-card="${node.id}"]`);
+    card.style.left = `${position.x}px`;
+    card.style.top = `${position.y}px`;
+    card.classList.add('moving');
+  }
+  for (const button of devices.querySelectorAll('.port.wired')) {
+    const end = endpointOf(button);
+    button.dataset.side = portSide(end, farPort(linkAt(end), end));
+  }
+  renderCables();
+}
+
+function previewMarquee(drag, point) {
+  const width = world.offsetWidth, height = world.offsetHeight;
+  const left = clamp(Math.min(drag.start.x, point.x), 0, width);
+  const right = clamp(Math.max(drag.start.x, point.x), 0, width);
+  const top = clamp(Math.min(drag.start.y, point.y), 0, height);
+  const bottom = clamp(Math.max(drag.start.y, point.y), 0, height);
+  selectionBox.style.left = `${left}px`;
+  selectionBox.style.top = `${top}px`;
+  selectionBox.style.width = `${right - left}px`;
+  selectionBox.style.height = `${bottom - top}px`;
+  selectionBox.hidden = false;
+  const selection = new Set(drag.initial);
+  for (const card of devices.children) {
+    const node = nodeById(Number(card.dataset.card));
+    if (node.x < right && node.x + card.offsetWidth > left &&
+        node.y < bottom && node.y + card.offsetHeight > top) {
+      selection.add(node.id);
+    }
+    card.classList.toggle('selected', selection.has(node.id));
+  }
+  drag.selection = selection;
+}
+
+viewport.addEventListener('pointermove', (event) => {
+  if (!gesture || event.pointerId !== gesture.pointerId) return;
+  if (gesture.kind === 'pan') {
+    viewport.scrollLeft = gesture.scrollLeft - (event.clientX - gesture.startX);
+    viewport.scrollTop = gesture.scrollTop - (event.clientY - gesture.startY);
+    return;
+  }
+  const dx = event.clientX - gesture.startX;
+  const dy = event.clientY - gesture.startY;
+  if (!gesture.moved && Math.abs(dx) + Math.abs(dy) < 5) return;
+  gesture.moved = true;
+  const point = canvasPoint(event.clientX, event.clientY);
+  if (gesture.kind === 'move') {
+    previewNodeMove(gesture, point);
+  } else if (gesture.kind === 'marquee') {
+    previewMarquee(gesture, point);
+  } else if (!gesture.hasCable) {
+    const from = anchor(gesture.port);
+    point.direction = point.x > from.x ? -1 : 1;
+    draft.setAttribute('d', curve(from, point));
+    draft.removeAttribute('hidden');
+  }
+});
+
+viewport.addEventListener('pointerup', (event) => {
+  if (!gesture || event.pointerId !== gesture.pointerId) return;
+  const complete = gesture;
+  gesture = null;
+  viewport.classList.remove('is-panning');
+  selectionBox.hidden = true;
+  draft.setAttribute('hidden', '');
+  if (complete.kind === 'pan') return;
+  if (complete.kind === 'marquee') {
+    lastCardClick = null;
+    armed = null;
+    selectNodes(complete.selection, selected?.id);
+    return;
+  }
+  if (complete.kind === 'move') {
+    if (complete.moved) {
+      lastCardClick = null;
+      const positions = [...complete.positions.values()];
+      canvasMovePending = true;
+      void change('/api/nodes/positions', 'PATCH', { positions }).catch(() => {}).finally(() => {
+        canvasMovePending = false;
+        renderCanvas();
+      });
+    } else {
+      if (nodeSelection.size > 1) select('node', complete.id);
+      const now = performance.now();
+      if (lastCardClick?.id === complete.id && now - lastCardClick.time < 450) {
+        lastCardClick = null;
+        void openConsole(complete.id);
+      } else {
+        lastCardClick = { id: complete.id, time: now };
+      }
+    }
+    return;
+  }
+  if (!complete.moved) {
+    connect(complete.port);
+  } else if (!complete.hasCable) {
+    const target = endpointOf(document.elementFromPoint(event.clientX, event.clientY));
+    if (target && !samePort(complete.port, target)) {
+      armed = complete.port;
+      connect(target);
+      renderCanvas();
+    }
+  }
+});
+
+function cancelCanvasGesture() {
+  const { pointerId } = gesture;
+  gesture = null;
+  viewport.classList.remove('is-panning');
+  if (viewport.hasPointerCapture(pointerId)) viewport.releasePointerCapture(pointerId);
+  selectionBox.hidden = true;
+  draft.setAttribute('hidden', '');
+  renderCanvas();
+}
+
+viewport.addEventListener('pointercancel', (event) => {
+  if (gesture?.pointerId === event.pointerId) cancelCanvasGesture();
+});
+
+viewport.addEventListener('click', (event) => {
+  const toggleBtn = event.target.closest('[data-toggle-ports]');
+  if (toggleBtn) {
+    const id = Number(toggleBtn.dataset.togglePorts);
+    if (!expandedCards.delete(id)) expandedCards.add(id);
+    renderCanvas();
+    return;
+  }
+  const quickBtn = event.target.closest('[data-quick]');
+  if (quickBtn) {
+    const id = Number(quickBtn.dataset.id);
+    const act = quickBtn.dataset.quick;
+    if (act === 'menu') {
+      const rect = quickBtn.getBoundingClientRect();
+      openNodeMenu(id, rect.right, rect.bottom + 4, viewport);
+    } else {
+      void performDeviceAction(id, act, quickBtn);
+    }
+    return;
+  }
+  const cable = event.target.closest('[data-link]');
+  if (cable) select('link', cable.dataset.link);
+  if (event.detail === 0) {
+    const port = endpointOf(event.target);
+    const head = event.target.closest('.card-head');
+    if (port) connect(port);
+    else if (head) {
+      const id = Number(head.dataset.id);
+      if (event.ctrlKey || event.metaKey) toggleSelectedNode(id);
+      else select('node', id);
+    }
+  }
+});
+
+devices.addEventListener('pointerover', (event) => {
+  const card = event.target.closest('.card');
+  const id = card ? Number(card.dataset.card) : null;
+  if (id !== hoveredNodeId) applyTopologyHighlight(id);
+});
+devices.addEventListener('pointerleave', () => applyTopologyHighlight(null));
+viewport.addEventListener('mouseleave', () => applyTopologyHighlight(null));
+window.addEventListener('blur', () => {
+  spacePressed = false;
+  viewport.classList.remove('can-pan', 'is-panning');
+  applyTopologyHighlight(null);
+});
+
+cables.addEventListener('pointerover', (event) => {
+  const cableEl = event.target.closest('[data-link]');
+  if (!cableEl) return;
+  const link = lab.links.find((l) => l.id === cableEl.dataset.link);
+  if (!link) return;
+  for (const card of devices.children) {
+    const cid = Number(card.dataset.card);
+    const hit = cid === link.a[0] || cid === link.b[0];
+    card.classList.toggle('topology-focus', hit);
+    card.classList.toggle('topology-dimmed', !hit);
+  }
+  for (const path of cables.querySelectorAll('.cable-visible')) {
+    const hit = path.dataset.linkVisible === link.id;
+    path.classList.toggle('topology-focus', hit);
+    path.classList.toggle('topology-dimmed', !hit);
+  }
+  $('#canvas-hint').textContent = `${portLabel(link.a)} ↔ ${portLabel(link.b)}`;
+});
+cables.addEventListener('pointerleave', () => {
+  applyTopologyHighlight(hoveredNodeId);
+  hint();
+});
+
+viewport.addEventListener('keydown', (event) => {
+  const cable = event.target.closest('[data-link]');
+  if (cable && ['Enter', ' '].includes(event.key)) {
+    event.preventDefault();
+    select('link', cable.dataset.link);
+  }
+});
+
+function bindNodeMenu(root, key) {
+  function open(event, fromKeyboard) {
+    const target = event.target.closest(`[data-${key}]`);
+    if (!target || gesture) return;
+    event.preventDefault();
+    const anchor = fromKeyboard ? target.getBoundingClientRect() : null;
+    const x = anchor ? anchor.left + 12 : event.clientX;
+    const y = anchor ? Math.min(anchor.top + 26, anchor.bottom) : event.clientY;
+    openNodeMenu(Number(target.dataset[key]), x, y, root);
+  }
+  root.addEventListener('contextmenu', (event) => open(event, false));
+  root.addEventListener('keydown', (event) => {
+    if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) open(event, true);
+  });
+}
+
+bindNodeMenu(viewport, 'card');
+bindNodeMenu(inventoryList, 'node');
+
+function openNodeMenu(id, x, y, root) {
+  if (!nodeById(id)) return;
+  armed = null;
+  lastCardClick = null;
+  menuAnchor = { id, x, y, root };
+  if (nodeSelection.has(id)) selectNodes(nodeSelection, id);
+  else select('node', id);
+}
+
+function closeNodeMenu(restoreFocus = false) {
+  if (!menuAnchor) return;
+  const { id, root } = menuAnchor;
+  menuAnchor = null;
+  nodeMenu.hidePopover();
+  if (restoreFocus) {
+    const selector = root === inventoryList ? `[data-node="${id}"]` : `.card-head[data-id="${id}"]`;
+    root.querySelector(selector)?.focus({ preventScroll: true });
+  }
+}
+
+function groupNodeActions(nodes) {
+  const devices = nodes.filter(hasPowerControls);
+  const stoppedCount = devices.filter((node) => node.status === 'stopped').length;
+  const runningCount = devices.filter((node) => node.status === 'running').length;
+  return [
+    ['start-selected', `Запустить выделенные (${stoppedCount})`, 'play', stoppedCount > 0],
+    ['stop-selected', `Остановить выделенные (${runningCount})`, 'stop', runningCount > 0],
+    ['delete-selected', `Удалить выделенные (${nodes.length})`, 'trash', nodes.every(canDeleteNode)],
+  ];
+}
+
+function singleNodeActions(node) {
+  const kind = kindOf(node);
+  const canStart = canStartNode(node);
+  const running = node.status === 'running';
+  return [
+    ...(hasPowerControls(node) ? [
+      ['start', 'Запустить', 'play', canStart],
+      ['stop', 'Остановить', 'stop', canStopNode(node)],
+    ] : []),
+    ['name', 'Редактировать', 'edit', true],
+    ...(kind === 'router' ? [
+      ['console', 'Консоль QEMU', 'terminal', node.console],
+      ['copy-winbox', 'Копировать адрес WinBox', 'link', running],
+      ['model', 'Модель MikroTik', 'router', canStart],
+      ['ports', 'Настроить порты', 'network', canStart],
+      ['image', 'Сменить прошивку', 'archive', canStart],
+      ['script', 'Скрипт запуска', 'edit', true],
+    ] : []),
+    ...(kind === 'switch' ? [['ports', 'Настроить порты', 'network', true]] : []),
+    ...(kind === 'pc' ? [
+      ['pc-terminal', 'Терминал', 'terminal', running],
+      ['pc-network', 'Настроить IPv4', 'network', canStart],
+    ] : []),
+    ['delete', 'Удалить', 'trash', canDeleteNode(node)],
+  ];
+}
+
+function renderNodeMenu() {
+  if (!menuAnchor) return;
+  const node = nodeById(menuAnchor.id);
+  if (!node) {
+    closeNodeMenu();
+    return;
+  }
+  const currentAction = nodeMenu.contains(document.activeElement) ? document.activeElement.dataset.action : null;
+  const group = nodeSelection.size > 1;
+  const nodes = lab.nodes.filter((device) => nodeSelection.has(device.id));
+  const actions = group ? groupNodeActions(nodes) : singleNodeActions(node);
+  const title = group ? `Выделенные устройства (${nodes.length})` : node.name;
+  nodeMenu.setAttribute('aria-label', group ? title : `Действия устройства ${title}`);
+  nodeMenu.innerHTML = `<div class="node-menu-title" aria-hidden="true">${title}</div>
+    ${actions.map(([action, label, symbol, enabled]) => `<button type="button" role="menuitem" tabindex="-1"
+      data-action="${action}" ${enabled ? '' : 'disabled'}>${icon(symbol)}${label}</button>`).join('')}`;
+  if (!nodeMenu.matches(':popover-open')) nodeMenu.showPopover();
+  const left = Math.max(8, Math.min(menuAnchor.x, document.documentElement.clientWidth - nodeMenu.offsetWidth - 8));
+  const top = Math.max(8, Math.min(menuAnchor.y, document.documentElement.clientHeight - nodeMenu.offsetHeight - 8));
+  nodeMenu.style.left = `${left}px`;
+  nodeMenu.style.top = `${top}px`;
+  const button = currentAction && nodeMenu.querySelector(`[data-action="${currentAction}"]:enabled`);
+  (button || nodeMenu.querySelector('button:enabled'))?.focus({ preventScroll: true });
+}
+
+nodeMenu.addEventListener('click', (event) => {
+  const button = event.target.closest('button:enabled');
+  if (!button || !menuAnchor) return;
+  const { id } = menuAnchor;
+  const { action } = button.dataset;
+  closeNodeMenu(true);
+  if (action === 'start-selected' || action === 'stop-selected') {
+    void change('/api/nodes/power', 'POST', { ids: [...nodeSelection], action: action.split('-')[0] }).catch(() => {});
+    return;
+  }
+  if (action === 'delete-selected') {
+    openRemoveDevices(lab.nodes.filter((node) => nodeSelection.has(node.id)));
+    return;
+  }
+  void performDeviceAction(id, action);
+});
+
+nodeMenu.addEventListener('keydown', (event) => {
+  const { key } = event;
+  if (key === 'Escape' || key === 'Tab') {
+    if (key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    closeNodeMenu(true);
+    return;
+  }
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(key)) return;
+  event.preventDefault();
+  const buttons = [...nodeMenu.querySelectorAll('button:enabled')];
+  const index = buttons.indexOf(document.activeElement);
+  const delta = key === 'ArrowDown' ? 1 : -1;
+  const next = key === 'Home' ? 0 : key === 'End' ? buttons.length - 1
+    : (index + delta + buttons.length) % buttons.length;
+  buttons[next]?.focus();
+});
+
+document.addEventListener('pointerdown', (event) => {
+  if (!nodeMenu.contains(event.target)) closeNodeMenu();
+  if (equipmentPicker.open && !equipmentPicker.contains(event.target)) equipmentPicker.open = false;
+});
+document.addEventListener('scroll', (event) => {
+  if (event.target !== nodeMenu) closeNodeMenu();
+}, true);
+window.addEventListener('resize', () => closeNodeMenu());
+
+document.addEventListener('keydown', (event) => {
+  if (event.code === 'Space' && !event.target.closest('input, textarea, select, button, [contenteditable]')) {
+    event.preventDefault();
+    if (!spacePressed) {
+      spacePressed = true;
+      viewport.classList.add('can-pan');
+    }
+    return;
+  }
+  if (event.defaultPrevented || event.key !== 'Escape') return;
+  if (equipmentPicker.open && equipmentPicker.contains(document.activeElement)) {
+    equipmentPicker.open = false;
+    equipmentPicker.querySelector('summary').focus();
+  }
+  if (gesture) cancelCanvasGesture();
+  if (armed) {
+    armed = null;
+    renderCanvas();
+  }
+});
+
+document.addEventListener('keyup', (event) => {
+  if (event.code === 'Space') {
+    spacePressed = false;
+    viewport.classList.remove('can-pan');
+  }
+});
+
+inventoryList.addEventListener('click', (event) => {
+  const groupPower = event.target.closest('[data-group-power]');
+  if (groupPower) {
+    const group = inventoryGroups.find((g) => g.id === groupPower.dataset.groupId);
+    const act = groupPower.dataset.groupPower;
+    if (group) {
+      const ids = lab.nodes
+        .filter((n) => group.match(n) && hasPowerControls(n) && (act === 'start' ? canStartNode(n) : canStopNode(n)))
+        .map((n) => n.id);
+      if (ids.length) void change('/api/nodes/power', 'POST', { ids, action: act }).catch(() => {});
+    }
+    return;
+  }
+  const rowAction = event.target.closest('[data-row-action]');
+  if (rowAction) {
+    void performDeviceAction(Number(rowAction.dataset.nodeId), rowAction.dataset.rowAction, rowAction);
+    return;
+  }
+  const group = event.target.closest('[data-group]');
+  if (group) {
+    const { group: kind } = group.dataset;
+    if (!collapsedGroups.delete(kind)) collapsedGroups.add(kind);
+    renderInventory();
+    return;
+  }
+  const button = event.target.closest('[data-node]');
+  if (button) {
+    const id = Number(button.dataset.node);
+    if (event.ctrlKey || event.metaKey) toggleSelectedNode(id);
+    else {
+      select('node', id);
+      const node = nodeById(id);
+      if (node) {
+        viewport.scrollTo({
+          left: Math.max(0, node.x * scale - viewport.clientWidth * .38),
+          top: Math.max(0, node.y * scale - viewport.clientHeight * .32),
+          behavior: 'smooth',
+        });
+      }
+    }
+  }
+});
+
+$('#inventory-search')?.addEventListener('input', (event) => {
+  inventorySearch = event.target.value;
+  renderInventory();
+});
+
+for (const pillBtn of document.querySelectorAll('.filter-pill[data-filter]')) {
+  pillBtn.addEventListener('click', () => {
+    inventoryFilter = pillBtn.dataset.filter;
+    render();
+  });
+}
+
+$('#clear-selection')?.addEventListener('click', () => {
+  nodeSelection.clear();
+  selected = null;
+  render();
+});
+
+$('#batch-bar')?.addEventListener('click', (event) => {
+  const btn = event.target.closest('[data-batch]');
+  if (!btn) return;
+  const act = btn.dataset.batch;
+  if (act === 'clear') {
+    nodeSelection.clear();
+    selected = null;
+    render();
+  } else if (act === 'start' || act === 'stop') {
+    void change('/api/nodes/power', 'POST', { ids: [...nodeSelection], action: act }).catch(() => {});
+  } else if (act === 'delete') {
+    openRemoveDevices(lab.nodes.filter((n) => nodeSelection.has(n.id)));
+  }
+});
+
+$('#toggle-compact-ports')?.addEventListener('click', () => {
+  compactPorts = !compactPorts;
+  if (compactPorts) expandedCards.clear();
+  $('#toggle-compact-ports').classList.toggle('is-toggled', compactPorts);
+  render();
+});
+
+$('#auto-layout')?.addEventListener('click', () => { void autoLayout(); });
+
+async function autoLayout() {
+  if (!lab.nodes.length) return;
+  const rank = (n) => {
+    const k = kindOf(n);
+    if (k === 'nat') return 0;
+    const t = tierOf(n);
+    if (t === 'isp') return 1;
+    if (k === 'switch') return 2;
+    if (t === 'core') return 3;
+    if (t === 'transit' || t === 'zone') return 4;
+    if (t === 'rack' || t === 'router') return 5;
+    return 7;
+  };
+  const cols = new Map();
+  const addCol = (col, n) => {
+    if (!cols.has(col)) cols.set(col, []);
+    cols.get(col).push(n);
+  };
+  const racks = [];
+  for (const n of lab.nodes) {
+    const r = rank(n);
+    if (r === 5) racks.push(n);
+    else addCol(r, n);
+  }
+  const byName = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true });
+  racks.sort(byName);
+  if (racks.length > 4) {
+    const half = Math.ceil(racks.length / 2);
+    racks.slice(0, half).forEach((n) => addCol(5, n));
+    racks.slice(half).forEach((n) => addCol(6, n));
+  } else if (racks.length) {
+    racks.forEach((n) => addCol(5, n));
+  }
+
+  const positions = [];
+  const colXs = { 0: 40, 1: 270, 2: 500, 3: 750, 4: 1030, 5: 1300, 6: 1545, 7: 1790 };
+  const colList = [...cols.keys()].sort((a, b) => a - b);
+  const gap = 26;
+  const colHeights = new Map();
+  let maxColH = 620;
+  for (const c of colList) {
+    const items = cols.get(c).sort((a, b) => {
+      if (c === 4) {
+        const ta = tierOf(a) === 'transit' ? 0 : 1;
+        const tb = tierOf(b) === 'transit' ? 0 : 1;
+        if (ta !== tb) return ta - tb;
+      }
+      return byName(a, b);
+    });
+    const heights = items.map(cardRenderedHeight);
+    const totalH = heights.reduce((sum, h) => sum + h, 0) + Math.max(0, items.length - 1) * gap;
+    colHeights.set(c, { items, heights, totalH });
+    if (totalH > maxColH) maxColH = totalH;
+  }
+  const centerY = 40 + maxColH / 2;
+  for (const c of colList) {
+    const { items, heights, totalH } = colHeights.get(c);
+    let y = Math.max(40, Math.round(centerY - totalH / 2));
+    items.forEach((n, i) => {
+      positions.push({ id: n.id, x: colXs[c] ?? (40 + c * 255), y });
+      y += heights[i] + gap;
+    });
+  }
+  try {
+    await change('/api/nodes/positions', 'PATCH', { positions });
+    autoFit = true;
+    sizeWorld();
+    notify('Схема аккуратно выровнена по уровням');
+  } catch {
+    // change reports error
+  }
+}
+
+$('#details').addEventListener('click', (event) => {
+  const focusBtn = event.target.closest('[data-focus-node]');
+  if (focusBtn) {
+    event.preventDefault();
+    const id = Number(focusBtn.dataset.focusNode);
+    const node = nodeById(id);
+    if (node) {
+      select('node', id);
+      viewport.scrollTo({
+        left: Math.max(0, node.x * scale - viewport.clientWidth * .38),
+        top: Math.max(0, node.y * scale - viewport.clientHeight * .32),
+        behavior: 'smooth',
+      });
+    }
+    return;
+  }
+  const unlinkBtn = event.target.closest('[data-unlink-id]');
+  if (unlinkBtn) {
+    unlinkBtn.disabled = true;
+    void change(`/api/links/${unlinkBtn.dataset.unlinkId}`, 'DELETE').catch(() => renderDetails());
+    return;
+  }
+  const cliChip = event.target.closest('[data-cli-cmd]');
+  if (cliChip && selected?.type === 'node') {
+    void runRouterCli(selected.id, cliChip.dataset.cliCmd);
+    return;
+  }
+  const cliCopy = event.target.closest('[data-cli-copy]');
+  if (cliCopy) {
+    const out = cliState.get(Number(cliCopy.dataset.cliCopy))?.output;
+    if (out) void copyText(out, 'Вывод CLI скопирован');
+    return;
+  }
+  const cliClear = event.target.closest('[data-cli-clear]');
+  if (cliClear) {
+    const id = Number(cliClear.dataset.cliClear);
+    const prev = cliState.get(id) || { cmd: '/ip/address/print' };
+    cliState.set(id, { ...prev, output: '', busy: false, error: false });
+    renderDetails();
+    return;
+  }
+  const portLink = event.target.closest('[data-inspect-link]');
+  if (portLink) {
+    event.preventDefault();
+    select('link', portLink.dataset.inspectLink);
+    return;
+  }
+  const button = event.target.closest('[data-action]');
+  if (!button || !selected) return;
+  if (button.dataset.action === 'unlink') {
+    button.disabled = true;
+    void change(`/api/links/${selected.id}`, 'DELETE').catch(() => renderDetails());
+    return;
+  }
+  void performDeviceAction(selected.id, button.dataset.action, button);
+});
+
+$('#details').addEventListener('submit', (event) => {
+  const form = event.target.closest('[data-cli-form]');
+  if (!form) return;
+  event.preventDefault();
+  const id = Number(form.dataset.cliForm);
+  const cmd = form.querySelector('.cli-input')?.value?.trim();
+  if (cmd) void runRouterCli(id, cmd);
+});
+
+async function runRouterCli(id, command) {
+  cliState.set(id, { cmd: command, output: cliState.get(id)?.output || 'Выполнение…', busy: true, error: false });
+  renderDetails();
+  try {
+    const res = await api(`/api/nodes/${id}/cli`, 'POST', { command }, 22000);
+    cliState.set(id, { cmd: command, output: res.output?.trim() || '(пустой вывод)', busy: false, error: false });
+  } catch (err) {
+    cliState.set(id, { cmd: command, output: `Ошибка: ${err.message}`, busy: false, error: true });
+  }
+  if (selected?.type === 'node' && selected.id === id) renderDetails();
+}
+
+async function performDeviceAction(id, action, trigger) {
+  const node = nodeById(id);
+  if (!node) return;
+  if (action === 'console') {
+    void openConsole(id);
+    return;
+  }
+  if (action === 'pc-terminal') {
+    openPcTerminal(id);
+    return;
+  }
+  if (action === 'pc-network') {
+    openPcNetwork(id);
+    return;
+  }
+  if (['name', 'ports', 'script', 'image', 'model'].includes(action)) {
+    void openSettings(id, action);
+    return;
+  }
+  if (action === 'copy-winbox') {
+    await copyText(`${location.hostname}:${node.winbox}`, 'Адрес WinBox скопирован');
+    return;
+  }
+  if (action === 'copy-ssh') {
+    await copyText(`ssh admin@${location.hostname} -p ${node.ssh}`, 'Команда SSH скопирована');
+    return;
+  }
+  if (action === 'copy-api') {
+    await copyText(`${location.hostname}:${node.api}`, 'Адрес RouterOS API скопирован');
+    return;
+  }
+  if (action === 'delete') {
+    openRemoveDevices([node]);
+    return;
+  }
+  if (action === 'credentials') {
+    try {
+      if (shownCredentials) shownCredentials = null;
+      else shownCredentials = { id, ...await api(`/api/nodes/${id}/credentials`, 'POST') };
+      renderDetails();
+    } catch (error) {
+      notify(error.message);
+    }
+    return;
+  }
+  if (trigger) trigger.disabled = true;
+  try {
+    await change(`/api/nodes/${id}/${action}`);
+  } catch (error) {
+    renderDetails();
+  }
+}
+
+const removeDeviceDialog = $('#remove-device');
+let devicesToRemove = [];
+
+function openRemoveDevices(nodes) {
+  const group = nodes.length > 1;
+  const names = nodes.map((node) => node.name).join(', ');
+  const diskNote = nodes.some((node) => kindOf(node) === 'router') ? ' Файлы дисков CHR останутся в каталоге стенда.' : '';
+  devicesToRemove = nodes.map((node) => node.id);
+  removeDeviceDialog.querySelector('h2').textContent = group ? 'Удалить выделенные устройства?' : 'Удалить устройство?';
+  $('#remove-message').textContent = group
+    ? `Со схемы будут удалены устройства ${names} и их кабели.${diskNote}`
+    : `${names} и его кабели исчезнут со схемы.${diskNote}`;
+  removeDeviceDialog.returnValue = 'cancel';
+  removeDeviceDialog.showModal();
+}
+
+removeDeviceDialog.addEventListener('close', () => {
+  const ids = devicesToRemove;
+  devicesToRemove = [];
+  if (removeDeviceDialog.returnValue === 'remove') {
+    void change('/api/nodes', 'DELETE', { ids }).catch(() => {});
+  }
+});
+
+for (const action of ['start', 'stop']) {
+  $(`#${action}-all`).addEventListener('click', () => { void change(`/api/lab/${action}`).catch(() => {}); });
+}
+
+const configurationDialog = $('#configuration-dialog');
+const configurationList = $('#configuration-list');
+const configurationDestination = $('#move-catalog-entry');
+const configurationDate = new Intl.DateTimeFormat('ru', { dateStyle: 'medium', timeStyle: 'short' });
+let configurationBusy = false;
+let configurationItems = [];
+let configurationFolders = [];
+let emptyConfigurationFolders = new Set();
+let configurationFolder = '';
+let configurationSelection = null;
+let configurationDetails = null;
+let previewScale = 1;
+let configurationDrag = null;
+let configurationDropTarget = null;
+let ignoreCatalogClick = false;
+const expandedFolders = new Set(['']);
+
+function renderConfigurationControls() {
+  const active = startable().some((node) => !['stopped', 'error'].includes(node.status));
+  const blocked = active || configurationBusy;
+  $('#configuration-running').hidden = !active;
+  $('#download-configuration').setAttribute('aria-disabled', String(blocked));
+  $('#choose-configuration').disabled = blocked;
+  $('#save-configuration').disabled = blocked;
+  $('#new-configuration-folder').disabled = configurationBusy;
+  $('#new-folder-form button').disabled = configurationBusy;
+  $('#load-catalog-entry').disabled = blocked || !configurationDetails;
+  $('#delete-catalog-entry').disabled = configurationBusy || !configurationSelection;
+  const folderButton = $('#delete-catalog-folder');
+  folderButton.hidden = !configurationFolder || !!configurationSelection;
+  folderButton.disabled = configurationBusy || !emptyConfigurationFolders.has(configurationFolder);
+  $('#delete-catalog-entry').hidden = !folderButton.hidden;
+  $('#load-catalog-entry').hidden = !folderButton.hidden;
+  configurationDestination.disabled = configurationBusy || !configurationSelection;
+  configurationList.querySelectorAll('button').forEach((button) => { button.disabled = configurationBusy; });
+}
+
+function configurationStatus(message, failed = false) {
+  const element = $('#configuration-message');
+  element.textContent = message;
+  element.classList.toggle('form-error', failed);
+  element.hidden = !message;
+}
+
+const folderParent = (path) => path.split('/').slice(0, -1).join('/');
+const folderLabel = (path) => path.split('/').at(-1) || 'Конфигурации';
+const folderBreadcrumb = (path) => ['Конфигурации', ...path.split('/').filter(Boolean)].join(' / ');
+const catalogEntry = (button) => configurationItems.find((item) =>
+  item.id === button.dataset.configuration && item.folder === button.dataset.parent);
+
+function expandConfigurationPath(path) {
+  for (let folder = path; folder; folder = folderParent(folder)) expandedFolders.add(folder);
+}
+
+function configurationPath(entry, action = '') {
+  const folder = entry.folder ? `?folder=${encodeURIComponent(entry.folder)}` : '';
+  return `/api/configurations/${entry.id}${action}${folder}`;
+}
+
+function renderConfigurationTree() {
+  const folderChildren = new Map();
+  for (const path of configurationFolders) {
+    const parent = folderParent(path);
+    if (!folderChildren.has(parent)) folderChildren.set(parent, []);
+    folderChildren.get(parent).push(path);
+  }
+  const archiveChildren = new Map();
+  for (const entry of configurationItems) {
+    const folder = entry.folder || '';
+    if (!archiveChildren.has(folder)) archiveChildren.set(folder, []);
+    archiveChildren.get(folder).push(entry);
+  }
+  function treeRow(label, symbol, selected) {
+    const row = document.createElement('li');
+    const controls = document.createElement('div');
+    controls.className = 'catalog-row';
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'catalog-entry';
+    button.setAttribute('aria-current', selected ? 'true' : 'false');
+    button.innerHTML = icon(symbol);
+    const text = document.createElement('span');
+    text.textContent = label;
+    button.append(text);
+    controls.append(button);
+    row.append(controls);
+    return { row, button, controls };
+  }
+  function addRenameButton(controls, label) {
+    const rename = document.createElement('button');
+    rename.type = 'button';
+    rename.className = 'catalog-rename-button';
+    rename.setAttribute('aria-label', `Переименовать ${label}`);
+    rename.title = 'Переименовать (F2)';
+    rename.innerHTML = icon('edit');
+    controls.append(rename);
+  }
+  function folderRow(path) {
+    const open = expandedFolders.has(path);
+    const label = folderLabel(path);
+    const { row, button, controls } = treeRow(label, 'folder', configurationFolder === path && !configurationSelection);
+    button.dataset.folder = path;
+    if (path) addRenameButton(controls, label);
+    const folders = folderChildren.get(path) || [];
+    const archives = archiveChildren.get(path) || [];
+    if (folders.length || archives.length) button.setAttribute('aria-expanded', String(open));
+    if (open && (folders.length || archives.length)) {
+      const branches = document.createElement('ul');
+      branches.append(...folders.map(folderRow));
+      for (const entry of archives) {
+        const selected = configurationSelection?.id === entry.id && configurationFolder === path;
+        const archive = treeRow(entry.name, 'archive', selected);
+        archive.button.dataset.configuration = entry.id;
+        archive.button.dataset.parent = path;
+        addRenameButton(archive.controls, entry.name);
+        branches.append(archive.row);
+      }
+      row.append(branches);
+    }
+    return row;
+  }
+  configurationList.replaceChildren(folderRow(''));
+}
+
+function renderConfigurationPreview() {
+  const entry = configurationSelection;
+  const details = configurationDetails;
+  $('#configuration-location').textContent = folderBreadcrumb(configurationFolder);
+  $('#selected-configuration-name').textContent = entry?.name ||
+    (configurationFolder ? folderLabel(configurationFolder) : 'Выберите конфигурацию');
+  const info = $('#selected-configuration-info');
+  info.hidden = !entry && !configurationFolder;
+  info.textContent = entry ? configurationDate.format(new Date(entry.created)) :
+    (emptyConfigurationFolders.has(configurationFolder) ? 'Папка пуста.' : 'Удалить можно только пустую папку.');
+  if (details) info.textContent += ` · Устройств: ${details.nodes.length} · Соединений: ${details.links.length}`;
+  const devices = $('#configuration-devices');
+  devices.hidden = !details?.nodes.length;
+  const description = $('#configuration-device-list');
+  description.replaceChildren();
+  const preview = $('#configuration-preview');
+  preview.replaceChildren();
+  previewScale = 1;
+  $('#configuration-zoom').hidden = !details?.nodes.length;
+  if (!details?.nodes.length) {
+    const empty = document.createElement('p');
+    empty.textContent = details ? 'В этой конфигурации нет устройств.' :
+      entry ? 'Предпросмотр схемы недоступен.' : 'Здесь появится схема сохранённого стенда.';
+    preview.append(empty);
+    return;
+  }
+  const byId = new Map(details.nodes.map((node) => [node.id, node]));
+  const ns = 'http://www.w3.org/2000/svg';
+  function element(tag, attributes) {
+    const item = document.createElementNS(ns, tag);
+    for (const [key, value] of Object.entries(attributes)) item.setAttribute(key, value);
+    return item;
+  }
+  const minX = Math.min(...details.nodes.map((node) => node.x)) - 28;
+  const minY = Math.min(...details.nodes.map((node) => node.y)) - 28;
+  const maxX = Math.max(...details.nodes.map((node) => node.x + 132)) + 28;
+  const maxY = Math.max(...details.nodes.map((node) => node.y + 52)) + 28;
+  const diagram = element('svg', { viewBox: `${minX} ${minY} ${maxX - minX} ${maxY - minY}`, role: 'img', 'aria-label': 'Схема топологии сохранённого стенда' });
+  function endpoint(from, to) {
+    const node = byId.get(from[0]);
+    const peer = byId.get(to[0]);
+    const direction = peer.x >= node.x ? 1 : -1;
+    const y = node.y + 15 + node.ports.indexOf(from[1]) * 25 / node.ports.length;
+    return { x: node.x + (direction > 0 ? 132 : 0), y, direction };
+  }
+  for (const link of details.links) {
+    diagram.append(element('path', { d: curve(endpoint(link.a, link.b), endpoint(link.b, link.a)), class: 'preview-link' }));
+  }
+  for (const node of details.nodes) {
+    const kind = kindOf(node);
+    const category = subtitleOf(node);
+    const item = document.createElement('li');
+    const name = document.createElement('strong');
+    const parts = document.createElement('span');
+    parts.className = 'device-comment';
+    name.textContent = node.name;
+    parts.textContent = `${category} · Ethernet-портов: ${node.ports.length}`;
+    item.append(name, parts);
+    description.append(item);
+
+    const group = element('g', { transform: `translate(${node.x} ${node.y})`, class: `preview-node ${kind}` });
+    const symbol = element('use', { href: `#i-${kind}`, x: 9, y: 13, width: 23, height: 23 });
+    const title = element('text', { x: 40, y: 22 });
+    const subtitle = element('text', { x: 40, y: 40, class: 'preview-node-type' });
+    title.textContent = node.name.length > 12 ? node.name.slice(0, 11) + '…' : node.name;
+    const firstLine = commentOf(node).split('\n', 1)[0];
+    const type = firstLine || (kind === 'router' ? 'CHR' : kinds[kind].label);
+    subtitle.textContent = type.length > 16 ? type.slice(0, 15) + '…' : type;
+    const tooltip = element('title', {});
+    tooltip.textContent = `${node.name} · ${category}`;
+    group.append(tooltip, element('rect', { width: 132, height: 52, rx: 8 }), symbol, title, subtitle);
+    diagram.append(group);
+  }
+  preview.append(diagram);
+  setPreviewScale(1);
+}
+
+function setPreviewScale(scale) {
+  const preview = $('#configuration-preview');
+  const diagram = preview.querySelector('svg');
+  if (!diagram) return;
+  const ratio = scale / previewScale;
+  const left = (preview.scrollLeft + preview.clientWidth / 2) * ratio - preview.clientWidth / 2;
+  const top = (preview.scrollTop + preview.clientHeight / 2) * ratio - preview.clientHeight / 2;
+  previewScale = scale;
+  diagram.style.width = `${scale * 100}%`;
+  diagram.style.height = `${scale * 100}%`;
+  preview.scrollTo(scale === 1 ? 0 : left, scale === 1 ? 0 : top);
+  $('#preview-zoom-out').disabled = scale === 1;
+  $('#preview-zoom-fit').disabled = scale === 1;
+  $('#preview-zoom-in').disabled = scale === 3;
+}
+
+$('#preview-zoom-out').addEventListener('click', () => setPreviewScale(Math.max(1, previewScale - .5)));
+$('#preview-zoom-fit').addEventListener('click', () => setPreviewScale(1));
+$('#preview-zoom-in').addEventListener('click', () => setPreviewScale(Math.min(3, previewScale + .5)));
+
+function renderConfiguration() {
+  renderConfigurationTree();
+  renderConfigurationPreview();
+  const destinations = configurationSelection ? ['', ...configurationFolders].filter((path) => path !== configurationFolder) : [];
+  configurationDestination.replaceChildren(new Option('Переместить в…', ''),
+    ...destinations.map((path) => new Option(folderBreadcrumb(path), '/' + path)));
+  configurationDestination.hidden = !destinations.length;
+  renderConfigurationControls();
+}
+
+async function selectConfiguration(entry) {
+  configurationSelection = entry;
+  configurationDetails = null;
+  if (entry) {
+    configurationFolder = entry.folder || '';
+    expandConfigurationPath(configurationFolder);
+    try {
+      configurationDetails = await api(configurationPath(entry));
+    } finally {
+      renderConfiguration();
+    }
+  } else {
+    renderConfiguration();
+  }
+}
+
+async function refreshConfigurations(selection = configurationSelection) {
+  const { configurations, folders, emptyFolders } = await api('/api/configurations');
+  configurationItems = configurations;
+  configurationFolders = folders;
+  emptyConfigurationFolders = new Set(emptyFolders);
+  while (configurationFolder && !folders.includes(configurationFolder)) configurationFolder = folderParent(configurationFolder);
+  const entry = selection && configurations.find((item) => item.id === selection.id && item.folder === selection.folder);
+  await selectConfiguration(entry || null);
+}
+
+async function configurationOperation(message, operation) {
+  if (configurationBusy) return;
+  configurationBusy = true;
+  writes += 1;
+  version += 1;
+  configurationStatus(message);
+  renderConfigurationControls();
+  try {
+    configurationStatus(await operation());
+  } catch (error) {
+    configurationStatus(error.message, true);
+  } finally {
+    configurationBusy = false;
+    writes -= 1;
+    renderConfigurationControls();
+  }
+}
+
+function restoreSnapshot(snapshot) {
+  armed = null;
+  selected = null;
+  nodeSelection.clear();
+  shownCredentials = null;
+  apply(snapshot);
+  render();
+  return 'Стенд загружен.';
+}
+
+$('#configurations').addEventListener('click', () => {
+  configurationDialog.showModal();
+  void configurationOperation('Загружаем список…', async () => {
+    await refreshConfigurations();
+    return '';
+  });
+});
+
+$('#new-configuration-folder').addEventListener('click', () => {
+  const form = $('#new-folder-form');
+  form.hidden = !form.hidden;
+  if (!form.hidden) $('#new-folder-name').focus();
+});
+
+$('#new-folder-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const input = $('#new-folder-name');
+  void configurationOperation('Создаём папку…', async () => {
+    const { folder } = await api('/api/configurations/folders', 'POST', { name: input.value, parent: configurationFolder });
+    expandedFolders.add(configurationFolder);
+    configurationFolder = folder;
+    expandedFolders.add(folder);
+    input.value = '';
+    event.target.hidden = true;
+    await refreshConfigurations(null);
+    $('#new-configuration-folder').focus();
+    return 'Папка создана.';
+  });
+});
+
+$('#download-configuration').addEventListener('click', (event) => {
+  if (event.currentTarget.getAttribute('aria-disabled') === 'true') event.preventDefault();
+});
+$('#choose-configuration').addEventListener('click', () => $('#configuration-file').click());
+$('#configuration-file').addEventListener('change', (event) => {
+  const file = event.target.files[0];
+  event.target.value = '';
+  if (!file || !window.confirm(`Загрузить «${file.name}» и заменить текущий стенд?`)) return;
+  void configurationOperation('Проверяем архив и загружаем стенд…', async () => {
+    const response = await fetch('/api/lab/archive', {
+      method: 'POST', headers: { 'Content-Type': 'application/zip' }, body: file,
+    });
+    const snapshot = await response.json();
+    if (!response.ok) throw new Error(snapshot.error || `HTTP ${response.status}`);
+    return restoreSnapshot(snapshot);
+  });
+});
+
+$('#save-configuration-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  if ($('#save-configuration').disabled) return;
+  const name = $('#configuration-name');
+  void configurationOperation('Сохраняем конфигурацию…', async () => {
+    const entry = await api('/api/configurations', 'POST', { name: name.value, folder: configurationFolder }, 0);
+    name.value = '';
+    await refreshConfigurations(entry);
+    return 'Конфигурация сохранена в каталоге.';
+  });
+});
+
+configurationList.addEventListener('click', (event) => {
+  if (ignoreCatalogClick) return;
+  const rename = event.target.closest('.catalog-rename-button');
+  if (rename) {
+    beginCatalogRename(rename.parentElement.querySelector('.catalog-entry'));
+    return;
+  }
+  const button = event.target.closest('.catalog-entry');
+  if (!button) return;
+  if ('folder' in button.dataset) {
+    const path = button.dataset.folder;
+    if (path && path === configurationFolder && !configurationSelection && expandedFolders.has(path)) {
+      expandedFolders.delete(path);
+    } else {
+      expandedFolders.add(path);
+    }
+    configurationFolder = path;
+    configurationStatus('');
+    void selectConfiguration(null);
+    configurationList.querySelector(`[data-folder="${CSS.escape(path)}"]`)?.focus();
+  } else {
+    const entry = catalogEntry(button);
+    if (!entry) return;
+    void configurationOperation('Читаем схему конфигурации…', async () => {
+      await selectConfiguration(entry);
+      return '';
+    }).then(() => configurationList.querySelector('[data-configuration][aria-current=true]')?.focus());
+  }
+});
+
+configurationList.addEventListener('keydown', (event) => {
+  const row = event.target.closest('.catalog-row');
+  if (event.key !== 'F2' || !row) return;
+  event.preventDefault();
+  beginCatalogRename(row.querySelector('.catalog-entry'));
+});
+
+function beginCatalogRename(button) {
+  if (configurationBusy || !button) return;
+  const folder = button.dataset.folder;
+  const entry = catalogEntry(button);
+  if (!folder && !entry) return;
+  const existing = configurationList.querySelector('.catalog-rename input');
+  if (existing) {
+    existing.focus();
+    return;
+  }
+  const form = document.createElement('form');
+  form.className = 'catalog-rename';
+  form.innerHTML = `<input type="text" required autocomplete="off">
+    <button type="submit" class="catalog-rename-button" aria-label="Сохранить имя" title="Сохранить имя">${icon('check')}</button>
+    <button type="button" class="catalog-rename-button" aria-label="Отменить переименование" title="Отмена">${icon('close')}</button>`;
+  const input = form.querySelector('input');
+  input.maxLength = folder ? 60 : 80;
+  input.setAttribute('aria-label', folder ? 'Новое название папки' : 'Новое название конфигурации');
+  input.value = folder ? folderLabel(folder) : entry.name;
+  const row = button.parentElement;
+  const targetAttribute = folder ? 'data-folder' : 'data-configuration';
+  function focusRow(value) {
+    const target = configurationList.querySelector(`[${targetAttribute}="${CSS.escape(value)}"]`);
+    target?.focus({ preventScroll: true });
+  }
+  function cancel() {
+    renderConfigurationTree();
+    focusRow(folder || entry.id);
+  }
+  form.querySelector('[type=button]').addEventListener('click', cancel);
+  form.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !configurationBusy) {
+      event.preventDefault();
+      event.stopPropagation();
+      cancel();
+    }
+  });
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (configurationBusy) return;
+    const name = input.value;
+    let updated = null;
+    void configurationOperation('Переименовываем…', async () => {
+      if (folder) {
+        const renamed = await api('/api/configurations/folders', 'PATCH', { folder, name });
+        for (const expanded of [...expandedFolders]) {
+          if (expanded === folder || expanded.startsWith(folder + '/')) {
+            expandedFolders.delete(expanded);
+            expandedFolders.add(renamed.folder + expanded.slice(folder.length));
+          }
+        }
+        configurationFolder = renamed.folder;
+        await refreshConfigurations(null);
+        updated = renamed.folder;
+      } else {
+        const renamed = await api(configurationPath(entry), 'PATCH', { name });
+        await refreshConfigurations(renamed);
+        updated = renamed.id;
+      }
+      return 'Название изменено.';
+    }).then(() => updated ? focusRow(updated) : input.focus());
+  });
+  row.replaceChildren(form);
+  input.select();
+}
+
+function markConfigurationDrop(target) {
+  if (configurationDropTarget === target) return;
+  configurationDropTarget?.classList.remove('drop-folder');
+  configurationDropTarget = target;
+  target?.classList.add('drop-folder');
+}
+
+function clearConfigurationDrag() {
+  configurationDrag?.button.classList.remove('dragging-archive');
+  configurationList.classList.remove('moving-archive');
+  configurationDrag = null;
+  markConfigurationDrop(null);
+}
+
+function moveCatalogEntry(entry, folder) {
+  if (!entry || entry.folder === folder) return;
+  void configurationOperation('Перемещаем конфигурацию…', async () => {
+    const moved = await api(configurationPath(entry), 'PATCH', { folder });
+    await refreshConfigurations(moved);
+    return 'Конфигурация перемещена.';
+  }).then(() => configurationList.querySelector('[data-configuration][aria-current=true]')?.focus());
+}
+
+configurationList.addEventListener('pointerdown', (event) => {
+  if (event.button !== 0 || event.pointerType === 'touch' || configurationBusy) return;
+  const button = event.target.closest('[data-configuration]');
+  const entry = button && catalogEntry(button);
+  if (!entry) return;
+  configurationDrag = { entry, button, pointerId: event.pointerId, x: event.clientX, y: event.clientY, moved: false };
+});
+
+function configurationFolderAt(x, y, entry) {
+  const target = document.elementFromPoint(x, y)?.closest('.catalog-row')?.querySelector('[data-folder]');
+  return target && configurationList.contains(target) && target.dataset.folder !== entry.folder ? target : null;
+}
+
+document.addEventListener('pointermove', (event) => {
+  const drag = configurationDrag;
+  if (!drag || drag.pointerId !== event.pointerId) return;
+  if (!drag.moved) {
+    if (Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 6) return;
+    drag.moved = true;
+    drag.button.setPointerCapture(event.pointerId);
+    drag.button.classList.add('dragging-archive');
+    configurationList.classList.add('moving-archive');
+  }
+  event.preventDefault();
+  const bounds = configurationList.getBoundingClientRect();
+  if (event.clientX >= bounds.left && event.clientX <= bounds.right) {
+    if (event.clientY >= bounds.top && event.clientY < bounds.top + 24) configurationList.scrollTop -= 12;
+    if (event.clientY <= bounds.bottom && event.clientY > bounds.bottom - 24) configurationList.scrollTop += 12;
+  }
+  markConfigurationDrop(configurationFolderAt(event.clientX, event.clientY, drag.entry));
+});
+
+document.addEventListener('pointerup', (event) => {
+  const drag = configurationDrag;
+  if (!drag || drag.pointerId !== event.pointerId) return;
+  const target = drag.moved && configurationFolderAt(event.clientX, event.clientY, drag.entry);
+  clearConfigurationDrag();
+  if (!drag.moved) return;
+  event.preventDefault();
+  ignoreCatalogClick = true;
+  requestAnimationFrame(() => { ignoreCatalogClick = false; });
+  if (target) moveCatalogEntry(drag.entry, target.dataset.folder);
+});
+
+document.addEventListener('pointercancel', (event) => {
+  if (configurationDrag?.pointerId === event.pointerId) clearConfigurationDrag();
+});
+configurationDialog.addEventListener('close', clearConfigurationDrag);
+
+configurationDestination.addEventListener('change', () => {
+  const destination = configurationDestination.value;
+  configurationDestination.value = '';
+  if (destination) moveCatalogEntry(configurationSelection, destination.slice(1));
+});
+
+$('#delete-catalog-folder').addEventListener('click', () => {
+  const folder = configurationFolder;
+  if (!folder || configurationSelection || !emptyConfigurationFolders.has(folder)) return;
+  void configurationOperation('Удаляем папку…', async () => {
+    await api('/api/configurations/folders', 'DELETE', { folder });
+    expandedFolders.delete(folder);
+    configurationFolder = folderParent(folder);
+    await refreshConfigurations(null);
+    return 'Папка удалена.';
+  }).then(() => configurationList.querySelector('[data-folder][aria-current=true]')?.focus());
+});
+
+$('#load-catalog-entry').addEventListener('click', () => {
+  const entry = configurationSelection;
+  if (!entry || !window.confirm(`Загрузить «${entry.name}» и заменить текущий стенд?`)) return;
+  void configurationOperation('Проверяем архив и загружаем стенд…', async () =>
+    restoreSnapshot(await api(configurationPath(entry, '/load'), 'POST', {}, 0)));
+});
+
+$('#delete-catalog-entry').addEventListener('click', () => {
+  const entry = configurationSelection;
+  if (!entry || !window.confirm(`Удалить «${entry.name}» из каталога?`)) return;
+  void configurationOperation('Удаляем конфигурацию…', async () => {
+    await api(configurationPath(entry), 'DELETE');
+    await refreshConfigurations(null);
+    return 'Конфигурация удалена.';
+  });
+});
+
+function populateImageSelect(select, selectedId) {
+  const options = imageState.images.map((item) => {
+    const label = `${item.version} (${item.id})${item.isDefault ? ' · по умолчанию' : ''}`;
+    return new Option(label, item.id, false, item.id === selectedId);
+  });
+  if (!options.length) {
+    options.push(new Option('Скачать Stable автоматически при запуске', '', true, true));
+  }
+  select.replaceChildren(...options);
+  if (selectedId && imageState.images.some((item) => item.id === selectedId)) {
+    select.value = selectedId;
+  } else if (imageState.default) {
+    select.value = imageState.default;
+  }
+}
+
+function modelById(modelId) {
+  return modelCatalog.find((item) => item.id === modelId);
+}
+
+function parseNewChoice(value) {
+  if (value?.startsWith('model:')) return { kind: 'router', model: value.slice(6) };
+  return { kind: value || 'router', model: value === 'router' ? 'CHR' : null };
+}
+
+function populateKindSelect(selectedValue = 'model:CHR') {
+  const select = $('#new-kind');
+  const routerGroup = document.createElement('optgroup');
+  routerGroup.label = 'Модели MikroTik (CHR)';
+  const models = modelCatalog.length ? modelCatalog : [{ id: 'CHR', label: 'MikroTik CHR', ports: 3, prefix: 'CHR', note: kinds.router.note }];
+  for (const m of models) {
+    routerGroup.append(new Option(m.label, `model:${m.id}`));
+  }
+  const infraGroup = document.createElement('optgroup');
+  infraGroup.label = 'Сеть и тесты';
+  for (const kind of ['switch', 'nat', 'pc']) {
+    infraGroup.append(new Option(kinds[kind].label, kind));
+  }
+  select.replaceChildren(routerGroup, infraGroup);
+  select.value = selectedValue;
+  if (!select.value) select.value = `model:${models[0].id}`;
+}
+
+function bindPaletteItem(palette) {
+  const kind = palette.dataset.kind;
+  const model = palette.dataset.model || (kind === 'router' ? 'CHR' : null);
+  palette.addEventListener('click', () => {
+    equipmentPicker.open = false;
+    addInView(kind, model);
+  });
+  palette.addEventListener('dragstart', (event) => {
+    paletteDrag = { kind, model };
+    event.dataTransfer.setData('text/plain', model || kinds[kind].label);
+    event.dataTransfer.effectAllowed = 'copy';
+  });
+  palette.addEventListener('dragend', () => {
+    paletteDrag = null;
+    viewport.classList.remove('drop-target');
+  });
+}
+
+function renderModelPalette() {
+  const host = $('#model-palette-items');
+  if (!host || !modelCatalog.length) return;
+  host.innerHTML = modelCatalog.map((m) => `
+    <button type="button" class="palette" data-kind="router" data-model="${escapeText(m.id)}" draggable="true" aria-label="Добавить ${escapeText(m.id)}">
+      <span class="palette-icon"><svg><use href="#i-router"></use></svg></span>
+      <span>${escapeText(m.id === 'CHR' ? 'MikroTik CHR' : `${m.id} (${m.ports}п)`)}</span>
+      <svg class="grip"><use href="#i-grip"></use></svg>
+    </button>`).join('');
+  for (const palette of host.querySelectorAll('.palette[data-kind]')) bindPaletteItem(palette);
+}
+
+async function refreshModels() {
+  try {
+    const res = await api('/api/models');
+    modelCatalog = res.models || [];
+    renderModelPalette();
+  } catch {
+    // keep cached
+  }
+}
+
+function setNewKind(choiceValue) {
+  const { kind, model } = parseNewChoice(choiceValue);
+  const type = kinds[kind];
+  const profile = kind === 'router' ? modelById(model || 'CHR') : null;
+  const prefix = profile?.prefix || type.prefix;
+  let next = 1;
+  while (lab.nodes.some((node) => node.name.toLowerCase() === `${prefix}${next}`.toLowerCase())) next += 1;
+  $('#new-name').value = `${prefix}${next}`;
+  const defaultPorts = profile ? profile.ports : type.ports;
+  const fixedModel = !!(profile && profile.id !== 'CHR');
+  $('#new-ports').value = defaultPorts;
+  $('#new-ports').readOnly = fixedModel;
+  $('#new-ports-field').hidden = ['nat', 'pc'].includes(kind);
+  $('#new-ports').disabled = $('#new-ports-field').hidden;
+  $('#new-image-field').hidden = kind !== 'router';
+  $('#new-image').disabled = kind !== 'router';
+  $('#new-config-field').hidden = kind !== 'router';
+  $('#new-config').disabled = kind !== 'router';
+  if (kind === 'router') {
+    populateImageSelect($('#new-image'), imageState.default);
+    populateConfigSelect($('#new-config'));
+  }
+  const specsBox = $('#new-device-specs');
+  if (specsBox) {
+    const specs = profile?.specs;
+    if (specs) {
+      specsBox.hidden = false;
+      specsBox.innerHTML = `<span><strong>Порты:</strong> ${escapeText(specs.realPorts)}</span><span><strong>Чип:</strong> ${escapeText(specs.switchChip)}</span>`;
+    } else {
+      specsBox.hidden = true;
+      specsBox.innerHTML = '';
+    }
+  }
+  $('#new-device-note').textContent = profile?.note || type.note;
+}
+
+function populateConfigSelect(select) {
+  const options = [new Option('Чистый RouterOS (без шаблона)', '', true, true)];
+  for (const cfg of configTemplates) {
+    options.push(new Option(`${cfg.name} (${Math.round(cfg.size / 1024)} КиБ)`, cfg.name));
+  }
+  select.replaceChildren(...options);
+}
+
+async function openAdd(position, kind, model = null) {
+  if (!hasLoaded || $('#new-device').open) return;
+  nodePlacement = position;
+  if (!modelCatalog.length) await refreshModels();
+  const choice = kind === 'router' ? `model:${model || 'CHR'}` : kind;
+  populateKindSelect(choice);
+  setNewKind($('#new-kind').value);
+  $('#new-comment').value = '';
+  $('#form-error').hidden = true;
+  $('#new-device').showModal();
+  $('#new-name').select();
+  try {
+    const [imgs, cfgs] = await Promise.all([api('/api/images'), api('/api/configs')]);
+    imageState = imgs;
+    configTemplates = cfgs.configs || [];
+    if ($('#new-device').open && parseNewChoice($('#new-kind').value).kind === 'router') {
+      populateImageSelect($('#new-image'), imageState.default);
+      populateConfigSelect($('#new-config'));
+    }
+  } catch {
+    // Keep last known lists
+  }
+}
+
+function addInView(kind, model = null) {
+  const rect = viewport.getBoundingClientRect();
+  const point = canvasPoint(rect.left + rect.width * .53, rect.top + rect.height * .44);
+  while (lab.nodes.some((node) => Math.abs(node.x - point.x) < 138 && Math.abs(node.y - point.y) < 100)) {
+    point.y += 52;
+  }
+  openAdd(point, kind, model);
+}
+
+$('#add-node').addEventListener('click', () => addInView('router', 'CHR'));
+$('#new-kind').addEventListener('change', (event) => setNewKind(event.target.value));
+for (const palette of document.querySelectorAll('.palette[data-kind]')) {
+  bindPaletteItem(palette);
+}
+viewport.addEventListener('dragover', (event) => {
+  if (!paletteDrag) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = 'copy';
+  viewport.classList.add('drop-target');
+});
+viewport.addEventListener('dragleave', (event) => {
+  if (!viewport.contains(event.relatedTarget)) viewport.classList.remove('drop-target');
+});
+viewport.addEventListener('drop', (event) => {
+  if (!paletteDrag) return;
+  event.preventDefault();
+  viewport.classList.remove('drop-target');
+  equipmentPicker.open = false;
+  openAdd(canvasPoint(event.clientX, event.clientY), paletteDrag.kind, paletteDrag.model);
+});
+
+$('#cancel-add').addEventListener('click', () => $('#new-device').close());
+$('#new-device-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const name = $('#new-name').value;
+  $('#create-device').disabled = true;
+  $('#form-error').hidden = true;
+  try {
+    const choice = parseNewChoice($('#new-kind').value);
+    const payload = {
+      name, kind: choice.kind, ports: +$('#new-ports').value,
+      comment: $('#new-comment').value,
+      x: coordinate(nodePlacement.x), y: coordinate(nodePlacement.y),
+    };
+    if (choice.kind === 'router' && choice.model) payload.model = choice.model;
+    if (payload.kind === 'router' && $('#new-image').value) payload.image = $('#new-image').value;
+    if (payload.kind === 'router' && $('#new-config').value) payload.config = $('#new-config').value;
+    const snapshot = await change('/api/nodes', 'POST', payload, false);
+    $('#new-device').close();
+    select('node', snapshot.nodes.find((node) => node.name === name).id);
+  } catch (error) {
+    $('#form-error').textContent = error.message;
+    $('#form-error').hidden = false;
+  } finally {
+    $('#create-device').disabled = false;
+  }
+});
+
+function zoom(factor, clientX = null, clientY = null) {
+  const rect = viewport.getBoundingClientRect();
+  const focusX = clientX !== null ? (clientX - rect.left) : viewport.clientWidth / 2;
+  const focusY = clientY !== null ? (clientY - rect.top) : viewport.clientHeight / 2;
+  const worldX = (viewport.scrollLeft + focusX - world.offsetLeft) / scale;
+  const worldY = (viewport.scrollTop + focusY) / scale;
+  autoFit = false;
+  scale = Math.max(.3, Math.min(1.7, scale * factor));
+  sizeWorld();
+  viewport.scrollLeft = worldX * scale + world.offsetLeft - focusX;
+  viewport.scrollTop = worldY * scale - focusY;
+}
+viewport.addEventListener('wheel', (event) => {
+  if (!event.ctrlKey && !event.metaKey) return;
+  event.preventDefault();
+  zoom(event.deltaY < 0 ? 1.12 : 1 / 1.12, event.clientX, event.clientY);
+}, { passive: false });
+$('#zoom-in').addEventListener('click', () => zoom(1.19));
+$('#zoom-out').addEventListener('click', () => zoom(1 / 1.19));
+$('#fit').addEventListener('click', () => {
+  autoFit = true;
+  sizeWorld();
+  viewport.scrollTo(0, 0);
+});
+new ResizeObserver(sizeWorld).observe(viewport);
+void poll();
+
+async function openSettings(id, mode) {
+  const node = nodeById(id);
+  const dialog = $('#node-settings');
+  dialog.dataset.id = id;
+  dialog.dataset.mode = mode;
+  const titles = { name: 'Редактировать устройство', ports: 'Порты', script: 'Скрипт запуска', image: 'Смена прошивки CHR', model: 'Модель MikroTik' };
+  $('#settings-title').textContent = `${node.name} · ${titles[mode]}`;
+  $('#settings-identity').hidden = mode !== 'name';
+  const name = $('#settings-name-input');
+  name.required = mode === 'name';
+  name.value = node.name;
+  $('#settings-comment-input').value = commentOf(node);
+  $('#settings-ports').hidden = mode !== 'ports';
+  $('#settings-script').hidden = mode !== 'script';
+  $('#settings-image').hidden = mode !== 'image';
+  $('#settings-model').hidden = mode !== 'model';
+  $('#settings-error').hidden = true;
+  $('#script-content').value = node.script || '';
+  if (mode === 'ports') {
+    $('#port-choices').innerHTML = Array.from({ length: 27 }, (_, index) => {
+      const port = index + 1;
+      const link = linkAt([id, port]);
+      return `<label class="port-choice"><input type="checkbox" value="${port}"
+              ${node.ports.includes(port) ? 'checked' : ''} ${link ? 'disabled' : ''}>
+              <code>${escapeText(portName(node, port))}</code>${link ? '<small>Подключён</small>' : ''}</label>`;
+    }).join('');
+  }
+  if (mode === 'image') {
+    try {
+      imageState = await api('/api/images');
+    } catch {
+      // ignore
+    }
+    const select = $('#settings-image-select');
+    populateImageSelect(select, node.image || node.effectiveImage);
+    const updateRecreate = () => {
+      const changed = select.value && select.value !== (node.image || '');
+      $('#settings-recreate-wrap').hidden = !(node.hasDisk && changed);
+      if ($('#settings-recreate-wrap').hidden) $('#settings-recreate-disk').checked = false;
+    };
+    select.onchange = updateRecreate;
+    updateRecreate();
+  }
+  if (mode === 'model') {
+    if (!modelCatalog.length) await refreshModels();
+    const select = $('#settings-model-select');
+    const cur = modelOf(node) || 'CHR';
+    select.replaceChildren(...modelCatalog.map((m) => new Option(m.label, m.id, false, m.id === cur)));
+    select.value = cur;
+    const syncNote = () => {
+      const m = modelById(select.value);
+      $('#settings-model-note').textContent = m?.note || '';
+    };
+    select.onchange = syncNote;
+    syncNote();
+  }
+  dialog.showModal();
+  if (mode === 'name') name.select();
+}
+
+$('#cancel-settings').addEventListener('click', () => $('#node-settings').close());
+$('#settings-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const dialog = $('#node-settings');
+  const error = $('#settings-error');
+  const submit = event.currentTarget.querySelector('[type=submit]');
+  submit.disabled = true;
+  error.hidden = true;
+  let settings;
+  switch (dialog.dataset.mode) {
+    case 'name':
+      settings = { name: $('#settings-name-input').value, comment: $('#settings-comment-input').value };
+      break;
+    case 'ports':
+      settings = { ports: [...$('#port-choices').querySelectorAll('input:checked')].map((input) => Number(input.value)) };
+      break;
+    case 'image':
+      settings = { image: $('#settings-image-select').value, recreateDisk: $('#settings-recreate-disk').checked };
+      break;
+    case 'model':
+      settings = { model: $('#settings-model-select').value };
+      break;
+    default:
+      settings = { script: $('#script-content').value };
+  }
+  try {
+    await change(`/api/nodes/${dialog.dataset.id}/settings`, 'PATCH', settings, false);
+    dialog.close();
+  } catch (failure) {
+    error.textContent = failure.message;
+    error.hidden = false;
+  } finally {
+    submit.disabled = false;
+  }
+});
+
+const pcNetworkDialog = $('#pc-network-dialog');
+const pcNetworkMode = $('#pc-network-mode');
+const pcNetworkError = $('#pc-network-error');
+const pcTerminal = $('#pc-terminal-dialog');
+const pcOutput = $('#pc-output');
+const pcCommand = $('#pc-command');
+let pcTerminalNode = null;
+let pcTerminalVersion = 0;
+
+function renderPcNetworkMode() {
+  const staticMode = pcNetworkMode.value === 'static';
+  $('#pc-static-network').hidden = !staticMode;
+  $('#pc-network-address').required = staticMode;
+}
+
+function openPcNetwork(id) {
+  const node = nodeById(id);
+  const network = node.network || { mode: 'dhcp' };
+  pcNetworkDialog.dataset.node = id;
+  $('#pc-network-title').textContent = `${node.name} · Настройки IPv4`;
+  pcNetworkMode.value = network.mode;
+  for (const field of ['address', 'gateway', 'dns']) {
+    $(`#pc-network-${field}`).value = network[field] || '';
+  }
+  pcNetworkError.hidden = true;
+  renderPcNetworkMode();
+  pcNetworkDialog.showModal();
+}
+
+pcNetworkMode.addEventListener('change', renderPcNetworkMode);
+$('#cancel-pc-network').addEventListener('click', () => pcNetworkDialog.close());
+$('#pc-network-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const button = event.submitter;
+  if (button.disabled) return;
+  button.disabled = true;
+  pcNetworkError.hidden = true;
+  const network = { mode: pcNetworkMode.value };
+  if (network.mode === 'static') {
+    for (const field of ['address', 'gateway', 'dns']) network[field] = $(`#pc-network-${field}`).value.trim();
+  }
+  try {
+    await change(`/api/nodes/${pcNetworkDialog.dataset.node}/settings`, 'PATCH', { network }, false);
+    pcNetworkDialog.close();
+  } catch (error) {
+    pcNetworkError.textContent = error.message;
+    pcNetworkError.hidden = false;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+function openPcTerminal(id) {
+  pcTerminalNode = id;
+  pcTerminalVersion += 1;
+  $('#pc-terminal-title').textContent = `${nodeById(id).name} · Терминал`;
+  pcOutput.textContent = 'Команды: ip, dhcp, ping, traceroute, port, curl, help.\n';
+  pcCommand.value = '';
+  pcTerminal.querySelector('button[type=submit]').disabled = false;
+  pcTerminal.showModal();
+  pcCommand.focus();
+}
+
+$('#pc-command-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const command = pcCommand.value.trim();
+  const button = event.submitter;
+  if (!command || button.disabled) return;
+  const terminalVersion = pcTerminalVersion;
+  const path = `/api/nodes/${pcTerminalNode}/terminal`;
+  pcCommand.value = '';
+  button.disabled = true;
+  pcOutput.textContent = pcOutput.textContent.slice(-65536) + `\n> ${command}\n`;
+  pcOutput.scrollTop = pcOutput.scrollHeight;
+  let output;
+  try {
+    ({ output } = await api(path, 'POST', { command }, 22000));
+  } catch (error) {
+    output = error.message;
+  }
+  if (pcTerminal.open && terminalVersion === pcTerminalVersion) {
+    pcOutput.textContent += output.trimEnd() + '\n';
+    pcOutput.scrollTop = pcOutput.scrollHeight;
+    button.disabled = false;
+    pcCommand.focus();
+  }
+});
+
+const consoleDialog = $('#console-dialog');
+
+function exchangeConsole(session) {
+  const chunk = session.input.slice(0, 1000);
+  session.input = session.input.slice(chunk.length);
+  const encoded = String.fromCharCode(...new TextEncoder().encode(chunk));
+  session.exchange = api(session.path, 'POST', { token: session.token, input: btoa(encoded) });
+  return session.exchange;
+}
+
+async function openConsole(id) {
+  const node = nodeById(id);
+  if (!node?.console) {
+    notify('Консоль доступна после начальной настройки роутера.');
+    return;
+  }
+  if (consoleDialog.open) return;
+  const path = `/api/nodes/${id}/console`;
+  const message = $('#console-message');
+  $('#console-title').textContent = `${node.name} · Консоль QEMU`;
+  message.textContent = 'Подключение…';
+  consoleDialog.showModal();
+
+  const terminal = new Terminal({
+    cols: 80, rows: 24, scrollback: 1000, fontSize: 13,
+    theme: { background: '#0f1d2c', foreground: '#e8f3fb', cursor: '#84e1cc' },
+  });
+  const session = { path, terminal, input: '\r', token: null };
+  terminalSession = session;
+  terminal.open($('#terminal'));
+  terminal.focus();
+  terminal.onData((data) => { session.input += data; });
+  try {
+    await closingConsole;
+    if (terminalSession !== session) return;
+    const { token } = await api(path, 'POST');
+    if (terminalSession !== session) {
+      await api(path, 'DELETE', { token });
+      return;
+    }
+    session.token = token;
+    message.textContent = 'Подключено к последовательному порту';
+    while (terminalSession === session) {
+      const data = await exchangeConsole(session);
+      if (terminalSession !== session) break;
+      if (data.output) terminal.write(Uint8Array.from(atob(data.output), (byte) => byte.charCodeAt(0)));
+      if (data.closed) {
+        message.textContent = 'Последовательный порт отключён';
+        break;
+      }
+    }
+  } catch (error) {
+    if (terminalSession === session) message.textContent = error.message;
+  }
+}
+
+consoleDialog.addEventListener('close', () => {
+  const session = terminalSession;
+  terminalSession = null;
+  if (!session) return;
+  session.terminal.dispose();
+  if (!session.token) return;
+  closingConsole = (async () => {
+    try {
+      await session.exchange;
+      while (session.input) {
+        const reply = await exchangeConsole(session);
+        if (reply.closed) break;
+      }
+    } finally {
+      await api(session.path, 'DELETE', { token: session.token });
+    }
+  })().catch(() => {});
+});
+
+const imagesDialog = $('#images-dialog');
+const mcpDialog = $('#mcp-dialog');
+
+function imagesStatus(message = '', failed = false) {
+  const el = $('#images-message');
+  el.textContent = message;
+  el.classList.toggle('form-error', failed);
+  el.hidden = !message;
+}
+
+function renderImagesDialog() {
+  const activeDownloads = imageState.downloads || [];
+  $('#image-downloads-section').hidden = !activeDownloads.length;
+  $('#image-downloads').innerHTML = activeDownloads.map((item) => {
+    const progressText = item.total
+      ? `${item.percent}% · ${formatBytes(item.downloaded)} / ${formatBytes(item.total)}`
+      : formatBytes(item.downloaded);
+    const speedText = item.speed ? ` · ${formatBytes(item.speed)}/с` : '';
+    const errText = item.error ? `<small class="form-error">${escapeText(item.error)}</small>` : '';
+    return `<div class="image-card">
+      <div style="flex:1;min-width:220px">
+        <strong>CHR ${escapeText(item.version)}</strong>
+        <small>${escapeText(item.phase)} (${progressText}${speedText})</small>
+        ${errText}
+        <div class="progress-track" style="margin-top:6px"><div class="progress-fill" style="width:${item.percent}%"></div></div>
+      </div>
+      <div class="image-card-actions">
+        <button type="button" class="button light" data-cancel-download="${escapeText(item.id)}">${item.status === 'error' ? 'Убрать' : 'Отмена'}</button>
+      </div>
+    </div>`;
+  }).join('');
+
+  const installedIds = new Set(imageState.images.map((item) => item.id));
+  const downloadingIds = new Set(activeDownloads.filter((item) => item.status !== 'error').map((item) => item.id));
+  $('#image-feeds').innerHTML = (imageState.feeds || []).map((feed) => {
+    const exists = installedIds.has(feed.imageId);
+    const busy = downloadingIds.has(feed.imageId);
+    return `<div class="feed-card">
+      <div>
+        <strong>${escapeText(feed.version)}</strong>
+        <small>${escapeText(feed.label)}</small>
+      </div>
+      <button type="button" class="button ${exists ? 'light' : 'confirm'}"
+        data-download-version="${escapeText(feed.version)}" data-download-channel="${escapeText(feed.channel)}"
+        ${exists || busy ? 'disabled' : ''}>${exists ? 'Установлена' : busy ? 'Качается…' : 'Скачать'}</button>
+    </div>`;
+  }).join('') || '<p class="form-note">Список официальных версий пока недоступен.</p>';
+
+  $('#image-list').innerHTML = (imageState.images || []).map((img) => {
+    const hashShort = img.sha256 ? img.sha256.slice(0, 12) + '…' : '—';
+    return `<div class="image-card">
+      <div>
+        <strong>${escapeText(img.version)} ${img.isDefault ? '<span class="badge">По умолчанию</span>' : ''}</strong>
+        <small>${escapeText(img.filename)} · ${formatBytes(img.size)} · SHA-256: ${hashShort}</small>
+      </div>
+      <div class="image-card-actions">
+        ${img.isDefault ? '' : `<button type="button" class="button light" data-default-image="${escapeText(img.id)}">Сделать основной</button>`}
+        <button type="button" class="button light" data-delete-image="${escapeText(img.id)}" ${img.inUse ? 'disabled title="Используется роутером"' : ''}>Удалить</button>
+      </div>
+    </div>`;
+  }).join('') || '<p class="form-note">Нет загруженных образов. Скачайте прошивку выше или загрузите файл .img / .zip.</p>';
+}
+
+async function refreshImages(force = false) {
+  imageState = await api(`/api/images${force ? '?refresh=1' : ''}`, 'GET', null, 15000);
+  if (imagesDialog.open) {
+    renderImagesDialog();
+    scheduleImagePoll();
+  }
+}
+
+function scheduleImagePoll() {
+  window.clearTimeout(imagePollTimer);
+  if (!imagesDialog.open) return;
+  const active = (imageState.downloads || []).some((item) => ['downloading', 'extracting'].includes(item.status));
+  if (active) {
+    imagePollTimer = window.setTimeout(() => { void refreshImages(false).catch(() => {});
+void refreshModels().catch(() => {}); }, 900);
+  }
+}
+
+$('#images-button').addEventListener('click', () => {
+  imagesStatus('');
+  imagesDialog.showModal();
+  renderImagesDialog();
+  void refreshImages(false).catch((error) => imagesStatus(error.message, true));
+});
+imagesDialog.addEventListener('close', () => window.clearTimeout(imagePollTimer));
+
+$('#refresh-feeds').addEventListener('click', () => {
+  imagesStatus('Проверяем версии на upgrade.mikrotik.com…');
+  void refreshImages(true)
+    .then(() => imagesStatus(imageState.feedError ? `Часть каналов недоступна: ${imageState.feedError}` : 'Список версий обновлён.'))
+    .catch((error) => imagesStatus(error.message, true));
+});
+
+$('#custom-image-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const input = $('#custom-image-version');
+  const versionText = input.value.trim();
+  if (!versionText) return;
+  try {
+    await api('/api/images/download', 'POST', { version: versionText, channel: 'custom' });
+    input.value = '';
+    imagesStatus(`Запущена загрузка CHR ${versionText}…`);
+    await refreshImages(false);
+  } catch (error) {
+    imagesStatus(error.message, true);
+  }
+});
+
+$('#choose-image-file').addEventListener('click', () => $('#image-file').click());
+$('#image-file').addEventListener('change', async (event) => {
+  const file = event.target.files[0];
+  event.target.value = '';
+  if (!file) return;
+  imagesStatus(`Загружаем файл «${file.name}»…`);
+  try {
+    const response = await fetch('/api/images/upload', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Filename': encodeURIComponent(file.name),
+      },
+      body: file,
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    imagesStatus(`Образ ${data.id} загружен.`);
+    await refreshImages(false);
+  } catch (error) {
+    imagesStatus(error.message, true);
+  }
+});
+
+imagesDialog.addEventListener('click', async (event) => {
+  const dlBtn = event.target.closest('[data-download-version]');
+  if (dlBtn) {
+    dlBtn.disabled = true;
+    try {
+      await api('/api/images/download', 'POST', {
+        version: dlBtn.dataset.downloadVersion,
+        channel: dlBtn.dataset.downloadChannel,
+      });
+      imagesStatus(`Загрузка CHR ${dlBtn.dataset.downloadVersion} запущена…`);
+      await refreshImages(false);
+    } catch (error) {
+      imagesStatus(error.message, true);
+      dlBtn.disabled = false;
+    }
+    return;
+  }
+  const cancelBtn = event.target.closest('[data-cancel-download]');
+  if (cancelBtn) {
+    await api('/api/images/download/cancel', 'POST', { id: cancelBtn.dataset.cancelDownload }).then((state) => {
+      imageState = state;
+      renderImagesDialog();
+    }).catch((error) => imagesStatus(error.message, true));
+    return;
+  }
+  const defBtn = event.target.closest('[data-default-image]');
+  if (defBtn) {
+    await api('/api/images/default', 'POST', { id: defBtn.dataset.defaultImage }).then((state) => {
+      imageState = state;
+      renderImagesDialog();
+      imagesStatus('Основная прошивка обновлена.');
+    }).catch((error) => imagesStatus(error.message, true));
+    return;
+  }
+  const delBtn = event.target.closest('[data-delete-image]');
+  if (delBtn) {
+    const id = delBtn.dataset.deleteImage;
+    if (!window.confirm(`Удалить образ ${id}?`)) return;
+    await api(`/api/images/${encodeURIComponent(id)}`, 'DELETE', {}).then((state) => {
+      imageState = state;
+      renderImagesDialog();
+      imagesStatus(`Образ ${id} удалён.`);
+    }).catch((error) => imagesStatus(error.message, true));
+  }
+});
+
+function renderMcpDialog(cfg) {
+  const origin = `${location.protocol}//${location.host}`;
+  const httpUrl = `${origin}/mcp`;
+  const sseUrl = `${origin}/mcp/sse`;
+  $('#mcp-enabled').checked = !!cfg.enabled;
+  $('#mcp-require-auth').checked = !!cfg.require_auth;
+  $('#mcp-http-url').value = httpUrl;
+  $('#mcp-sse-url').value = sseUrl;
+  $('#mcp-token').value = cfg.token || '';
+  const serverEntry = cfg.require_auth
+    ? { url: httpUrl, headers: { Authorization: `Bearer ${cfg.token}` } }
+    : { url: httpUrl };
+  $('#mcp-client-json').value = JSON.stringify({ mcpServers: { 'mikrotik-lab': serverEntry } }, null, 2);
+
+  const routers = lab.nodes.filter((node) => kindOf(node) === 'router' && node.status === 'running');
+  $('#mcp-routers-list').innerHTML = routers.length ? routers.map((node) => `
+    <div class="image-card">
+      <div style="width:100%">
+        <strong>${escapeText(node.name)} (slot ${node.id}${node.image ? ` · ${escapeText(node.image)}` : ''})</strong>
+        <div class="port-badge-row">
+          <code>HTTP/REST: ${location.hostname}:${node.http}</code>
+          <code>HTTPS/REST: ${location.hostname}:${node.https}</code>
+          <code>WinBox: ${location.hostname}:${node.winbox}</code>
+          <code>SSH: ssh admin@${location.hostname} -p ${node.ssh}</code>
+          <code>API: ${location.hostname}:${node.api}</code>
+          <code>API-SSL: ${location.hostname}:${node.apiSsl}</code>
+        </div>
+      </div>
+    </div>`).join('') : '<p class="form-note">Нет запущенных CHR. Запустите роутер, чтобы увидеть внешние порты.</p>';
+}
+
+$('#mcp-button').addEventListener('click', async () => {
+  mcpDialog.showModal();
+  try {
+    renderMcpDialog(await api('/api/mcp'));
+  } catch (error) {
+    notify(error.message);
+  }
+});
+
+for (const id of ['mcp-enabled', 'mcp-require-auth']) {
+  $(`#${id}`).addEventListener('change', async () => {
+    try {
+      const cfg = await api('/api/mcp', 'PATCH', {
+        enabled: $('#mcp-enabled').checked,
+        require_auth: $('#mcp-require-auth').checked,
+      });
+      renderMcpDialog(cfg);
+    } catch (error) {
+      notify(error.message);
+    }
+  });
+}
+
+$('#mcp-regen-token').addEventListener('click', async () => {
+  if (!window.confirm('Сгенерировать новый Bearer-токен? Старый перестанет работать.')) return;
+  try {
+    renderMcpDialog(await api('/api/mcp/token', 'POST', {}));
+    notify('Токен MCP обновлён');
+  } catch (error) {
+    notify(error.message);
+  }
+});
+
+mcpDialog.addEventListener('click', (event) => {
+  const copyBtn = event.target.closest('[data-copy-target]');
+  if (!copyBtn) return;
+  const target = $(`#${copyBtn.dataset.copyTarget}`);
+  if (target) void copyText(target.value);
+});
+
+void refreshImages(false).catch(() => {});
+void refreshModels().catch(() => {});
