@@ -218,6 +218,23 @@ class RealNetworkTests(unittest.TestCase):
         self.assertEqual(info['wifi']['clients'], 8)
         self.assertEqual(info['wifi']['ssids'], ['Dom25'])
 
+    def test_camera_nas_ups_server_fingerprinting(self):
+        _, mid_cam, _, _, role_cam, _ = match_device_model(open_ports=[554, 80], mac='C0:56:E3:11:22:33')
+        self.assertEqual(mid_cam, 'infra-ipcam-poe')
+        self.assertEqual(role_cam, 'camera')
+
+        _, mid_nas, _, _, role_nas, _ = match_device_model(open_ports=[5000, 445], mac='00:11:32:AA:BB:CC')
+        self.assertEqual(mid_nas, 'infra-nas-2u')
+        self.assertEqual(role_nas, 'storage')
+
+        _, mid_ups, _, _, role_ups, _ = match_device_model(open_ports=[3493], sys_descr='APC Smart-UPS 3000')
+        self.assertEqual(mid_ups, 'infra-ups-3000')
+        self.assertEqual(role_ups, 'ups')
+
+        _, mid_pve, _, _, role_pve, _ = match_device_model(open_ports=[8006, 22])
+        self.assertEqual(mid_pve, 'infra-server-1u')
+        self.assertEqual(role_pve, 'server')
+
 
 if __name__ == '__main__':
     unittest.main()

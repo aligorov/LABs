@@ -5,6 +5,8 @@ import ipaddress
 import re
 import secrets
 import socket
+import ssl
+import urllib.request
 
 from design_catalog import DESIGN_MODELS
 from models_catalog import MIKROTIK_MODELS
@@ -30,7 +32,12 @@ OUI_VENDORS = {
     'F4:92:BF': 'unifi', 'FC:EC:DA': 'unifi',
     'A8:F9:4B': 'eltex', 'E0:D9:E3': 'eltex', 'E8:28:C1': 'eltex',
     '50:C7:BF': 'tplink', '54:AF:97': 'tplink', 'B0:95:75': 'tplink',
-    'BC:24:11': 'proxmox',
+    'BC:24:11': 'proxmox', '52:54:00': 'kvm',
+    'B8:27:EB': 'raspberrypi', 'DC:A6:32': 'raspberrypi', 'E4:5F:01': 'raspberrypi', '2C:CF:67': 'raspberrypi',
+    '00:11:32': 'synology', '00:08:9B': 'qnap', '24:5E:BE': 'qnap',
+    'C0:56:E3': 'hikvision', '4C:BD:8F': 'hikvision', 'BC:AD:28': 'hikvision', '54:C4:15': 'hikvision', '28:57:BE': 'hikvision', '44:19:B6': 'hikvision',
+    '3C:EF:8C': 'dahua', 'E0:50:8B': 'dahua', 'A0:BD:1D': 'dahua',
+    '00:40:8C': 'axis', 'AC:CC:8E': 'axis', 'EC:71:DB': 'reolink',
 }
 
 
@@ -139,6 +146,18 @@ def match_device_model(board='', platform='', sys_descr='', mac='', caps='', rem
         prof = DESIGN_MODELS['infra-server-1u']
         return ('device', 'infra-server-1u', list(range(1, prof['ports'] + 1)), dict(prof['portNames']), 'server', 'proxmox')
 
+    if any(p in open_ports for p in (554, 8000, 37777)) or oui_vendor in ('hikvision', 'dahua', 'axis', 'reolink') or any(k in b_low for k in ('hikvision', 'dahua', 'onvif', 'ipcam', 'camera', 'reolink', 'axis', 'nvr')):
+        prof = DESIGN_MODELS['infra-ipcam-poe']
+        return ('device', 'infra-ipcam-poe', list(range(1, prof['ports'] + 1)), dict(prof['portNames']), 'camera', oui_vendor or 'onvif')
+
+    if 5000 in open_ports or oui_vendor in ('synology', 'qnap') or any(k in b_low for k in ('synology', 'qnap', 'truenas', 'nas')):
+        prof = DESIGN_MODELS['infra-nas-2u']
+        return ('device', 'infra-nas-2u', list(range(1, prof['ports'] + 1)), dict(prof['portNames']), 'storage', oui_vendor or 'nas')
+
+    if 3493 in open_ports or any(k in b_low for k in ('apc', 'eaton', 'cyberpower', 'ups', 'nut ')):
+        prof = DESIGN_MODELS['infra-ups-3000']
+        return ('device', 'infra-ups-3000', list(range(1, prof['ports'] + 1)), dict(prof['portNames']), 'ups', oui_vendor or 'ups')
+
     # 3. Role-based smart fallback (never 8 fake ports for single-port APs/CPEs!)
     rif = extract_phys_port(remote_if) or 'eth0'
     caps_low = (caps or '').lower()
@@ -151,7 +170,7 @@ def match_device_model(board='', platform='', sys_descr='', mac='', caps='', rem
         pnames = {'1': rif or 'ether1'}
         return ('router', 'RBLHGGR' if rif == 'ether1' and 'router' in caps_low and not board else 'hEX-RB750Gr3',
                 [1, 2, 3, 4, 5], {str(i): f'ether{i}' for i in range(1, 6)}, 'router', 'mikrotik')
-    if oui_vendor == 'proxmox' or 22 in open_ports:
+    if oui_vendor in ('proxmox', 'kvm', 'raspberrypi') or 22 in open_ports or 445 in open_ports or 8123 in open_ports or 8080 in open_ports:
         return ('device', 'infra-server-1u', [1, 2], {'1': rif or 'eth0', '2': 'eth1'}, 'server', oui_vendor or 'linux')
     return ('device', None, [1, 2], {'1': rif or 'eth0', '2': 'eth1'}, 'host', oui_vendor or 'infra')
 
@@ -329,7 +348,7 @@ def connect_exact_ports(graph, src_node, dst_node, local_if, remote_if):
         links.append({'id': secrets.token_hex(6), 'a': [src_node['id'], pa], 'b': [dst_node['id'], pb]})
 
 
-def _probe_tcp_ports(ip, ports=(8728, 8729, 8291, 8006, 22, 443, 80), timeout=0.42):
+def _probe_tcp_ports(ip, ports=(8728, 8729, 8291, 8006, 554, 8000, 37777, 5000, 3493, 8123, 445, 22, 443, 80, 8080), timeout=0.38):
     open_p = []
     for p in ports:
         try:
@@ -338,6 +357,27 @@ def _probe_tcp_ports(ip, ports=(8728, 8729, 8291, 8006, 22, 443, 80), timeout=0.
         except OSError:
             pass
     return open_p
+
+
+def _grab_web_hint(ip, open_ports):
+    """Fetch HTTP/HTTPS <title> and Server header quickly to classify Proxmox, NAS, Home Assistant, Hikvision, Dahua, etc."""
+    for p, scheme in ((8006, 'https'), (8123, 'http'), (5000, 'http'), (8080, 'http'), (443, 'https'), (80, 'http')):
+        if p not in open_ports:
+            continue
+        try:
+            ctx = ssl._create_unverified_context() if scheme == 'https' else None
+            req = urllib.request.Request(f'{scheme}://{ip}:{p}/', headers={'User-Agent': 'NetForge-Scanner/1.0'})
+            with urllib.request.urlopen(req, timeout=0.6, context=ctx) as resp:
+                srv = resp.headers.get('Server', '')
+                body = resp.read(4096).decode('utf-8', errors='replace')
+                m = re.search(r'<title[^>]*>(.*?)</title>', body, re.I | re.S)
+                title = re.sub(r'\s+', ' ', m.group(1)).strip()[:80] if m else ''
+                hint = ' '.join(x for x in (title, srv) if x).strip()
+                if hint:
+                    return hint
+        except Exception:
+            pass
+    return ''
 
 
 def scan_real_network(real_mgr, options=None):
@@ -416,6 +456,8 @@ def scan_real_network(real_mgr, options=None):
                 cand['board'] = board
             if platform and not cand['platform']:
                 cand['platform'] = platform
+            if sys_descr and not cand['sysDescr']:
+                cand['sysDescr'] = sys_descr
             if caps and not cand['caps']:
                 cand['caps'] = caps
             for p in open_ports:
@@ -460,6 +502,23 @@ def scan_real_network(real_mgr, options=None):
                 hosts = real_mgr._mikrotik_rest(acc, 'interface/bridge/host?.proplist=mac-address,on-interface,interface,local')
         except Exception:
             hosts = []
+
+        dhcp_names = {}
+        try:
+            if acc['protocol'] == 'mikrotik-api':
+                (leases,) = real_mgr._ros_api_exec(acc, [['/ip/dhcp-server/lease/print', '=.proplist=address,mac-address,host-name,comment']])
+            else:
+                leases = real_mgr._mikrotik_rest(acc, 'ip/dhcp-server/lease?.proplist=address,mac-address,host-name,comment')
+            for ls in (leases if isinstance(leases, list) else []):
+                nm_l = str(ls.get('comment') or ls.get('host-name') or '').strip()
+                if not nm_l:
+                    continue
+                if ls.get('mac-address'):
+                    dhcp_names[ls['mac-address'].upper()] = nm_l
+                if ls.get('address'):
+                    dhcp_names[ls['address'].strip()] = nm_l
+        except Exception:
+            pass
 
         if res_ident and isinstance(res_ident, list) and res_ident[0].get('name'):
             n['sysIdentity'] = res_ident[0]['name']
@@ -515,7 +574,7 @@ def scan_real_network(real_mgr, options=None):
             _upsert_cand(
                 ip=ip_a,
                 mac=mac_a,
-                identity=arp.get('comment') or '',
+                identity=arp.get('comment') or dhcp_names.get(mac_a) or dhcp_names.get(ip_a) or '',
                 src_slot=n['id'],
                 src_name=n['name'],
                 local_if=phys_p,
@@ -558,6 +617,20 @@ def scan_real_network(real_mgr, options=None):
 
     for ip, op in open_map.items():
         _upsert_cand(ip=ip, open_ports=op, via='scan')
+
+    # Step 2a: Fast HTTP/HTTPS <title> & Server grab for hosts with web ports (Proxmox, Hikvision, Dahua, Synology, Home Assistant)
+    web_hosts = [(ip, op) for ip, op in open_map.items() if any(p in op for p in (8006, 8123, 5000, 8080, 443, 80))][:64]
+    if web_hosts:
+        with ThreadPoolExecutor(max_workers=min(24, len(web_hosts))) as pool:
+            futs = {pool.submit(_grab_web_hint, ip, op): ip for ip, op in web_hosts}
+            for fut in as_completed(futs):
+                ip = futs[fut]
+                try:
+                    hint = fut.result()
+                except Exception:
+                    hint = ''
+                if hint:
+                    _upsert_cand(ip=ip, sys_descr=hint, via='scan')
 
     # Step 2b: Fast parallel SNMP v2c probe (UDP 161) on all candidate IPs
     from real_network import snmp_v2_get
@@ -675,12 +748,12 @@ def scan_real_network(real_mgr, options=None):
 
         is_infra = (
             cand['via'] != 'arp+fdb' and cand['via'] != 'scan'
-        ) or role in ('router', 'switch', 'ap', 'server') and (
-            bool(op) or vendor in ('mikrotik', 'unifi', 'eltex', 'tplink', 'proxmox')
+        ) or role in ('router', 'switch', 'ap', 'server', 'camera', 'storage', 'ups') and (
+            bool(op) or vendor in ('mikrotik', 'unifi', 'eltex', 'tplink', 'proxmox', 'hikvision', 'dahua', 'axis', 'reolink', 'synology', 'qnap', 'raspberrypi', 'onvif')
         )
         # Filter out pure client devices (phones/PCs with no mgmt ports and no LLDP)
         if infra_only:
-            has_mgmt = any(p in op for p in (8728, 8729, 8291, 8006, 22, 443)) or (ip in snmp_map)
+            has_mgmt = any(p in op for p in (8728, 8729, 8291, 8006, 554, 8000, 37777, 5000, 3493, 8123, 8080, 445, 22, 443)) or (ip in snmp_map)
             has_lldp = cand['via'] not in ('arp+fdb', 'scan')
             if not has_lldp and not has_mgmt and not cand['existingId']:
                 continue
@@ -707,7 +780,7 @@ def scan_real_network(real_mgr, options=None):
             'model': model_id or '',
             'portsCount': len(ports),
             'portNames': port_names,
-            'board': cand['board'] or cand['platform'],
+            'board': cand['board'] or cand['platform'] or cand['sysDescr'][:55],
             'via': cand['via'],
             'openPorts': op,
             'protocol': matched_proto,

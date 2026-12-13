@@ -705,19 +705,31 @@ $('#real-scan-form')?.addEventListener('submit', async (event) => {
       snmpCommunity: $('#scan-comm').value.trim() || 'public',
       infraOnly: $('#scan-infra-only').checked,
     }, 45000);
-    if (res.detectedCidrs?.length && !$('#scan-cidrs').value.trim()) {
-      $('#scan-cidrs').placeholder = `Подсети роутеров: ${res.detectedCidrs.join(', ')}`;
+    if (res.detectedCidrs?.length) {
+      if (!$('#scan-cidrs').value.trim()) {
+        $('#scan-cidrs').placeholder = `Подсети роутеров: ${res.detectedCidrs.join(', ')}`;
+      }
+      const chips = $('#scan-cidr-chips');
+      if (chips) {
+        const curList = new Set($('#scan-cidrs').value.split(/[,\s]+/).filter(Boolean));
+        chips.innerHTML = `<span style="font-size:11px;color:#556f82;align-self:center">Подсети VLAN:</span>` +
+          res.detectedCidrs.map((c) => `<button type="button" class="cli-chip ${curList.has(c) ? 'is-active' : ''}" data-toggle-cidr="${escapeText(c)}">${curList.has(c) ? '✓ ' : '+ '}${escapeText(c)}</button>`).join('');
+      }
     }
     lastScanCandidates = res.candidates || [];
     if (!lastScanCandidates.length) {
-      box.innerHTML = '<p class="form-note">Новых сетевых устройств не найдено. Убедитесь, что хотя бы один опорный MikroTik онлайн по API/REST или укажите подсеть CIDR выше.</p>';
+      box.innerHTML = '<p class="form-note">Новых сетевых устройств не найдено. Выберите подсети VLAN выше и нажмите «Сканировать».</p>';
       return;
     }
+    const roleMap = {
+      camera: '📷 Камера', server: '🖥 Сервер', storage: '💾 NAS', ups: '🔋 ИБП',
+      ap: '📶 Wi-Fi', router: '🌐 Роутер', switch: '🔀 Свитч', host: '🖥 Хост',
+    };
     applyBtn.hidden = false;
     box.innerHTML = `<table class="bom-table" style="width:100%;font-size:12px">
       <thead><tr>
         <th style="width:28px"><input type="checkbox" id="scan-check-all" checked></th>
-        <th>Имя / Статус</th>
+        <th>Имя / Роль</th>
         <th>IP / MAC</th>
         <th>Модель и порты</th>
         <th>Мониторинг</th>
@@ -726,11 +738,12 @@ $('#real-scan-form')?.addEventListener('submit', async (event) => {
       <tbody>
         ${lastScanCandidates.map((c, idx) => {
           const ulTxt = (c.uplinks || []).map((u) => `${u.srcName}:${u.localIf} ↔ ${u.remoteIf || 'eth0'}`).join(', ') || '—';
-          const stBadge = c.existingId ? '<span class="badge">Уже на карте (обновить порты/связи)</span>' : '<span class="badge live">Новое</span>';
+          const stBadge = c.existingId ? '<span class="badge">Уже на карте</span>' : '<span class="badge live">Новое</span>';
+          const rLabel = roleMap[c.role] || c.role || '';
           const protoTxt = c.liveVerified ? `🟢 ${c.protocol}:${c.port} ✓` : `${c.protocol}:${c.port}${c.openPorts?.length ? ` [${c.openPorts.join(',')}]` : ''}`;
           return `<tr data-scan-idx="${idx}">
             <td><input type="checkbox" class="scan-row-chk" value="${idx}" checked></td>
-            <td><input class="scan-row-name" value="${escapeText(c.name)}" style="width:130px;padding:3px 6px;font-size:12px"><div style="margin-top:2px">${stBadge} <small>${escapeText(c.via)}</small></div></td>
+            <td><input class="scan-row-name" value="${escapeText(c.name)}" style="width:130px;padding:3px 6px;font-size:12px"><div style="margin-top:2px">${stBadge} <small>${escapeText(rLabel)} · ${escapeText(c.via)}</small></div></td>
             <td><code>${escapeText(c.ip || '—')}</code><br><small style="color:#668092">${escapeText(c.mac || '')}</small></td>
             <td><select class="scan-row-model" style="max-width:220px;font-size:12px">${buildScanModelOptions(c.model)}</select><br><small style="color:#668092">${escapeText(c.board || c.vendor || '')} · ${c.portsCount} физ.п.</small></td>
             <td><code>${escapeText(protoTxt)}</code></td>
@@ -747,6 +760,20 @@ $('#real-scan-form')?.addEventListener('submit', async (event) => {
   } finally {
     btn.disabled = false;
   }
+});
+
+$('#scan-cidr-chips')?.addEventListener('click', (event) => {
+  const btn = event.target.closest('[data-toggle-cidr]');
+  if (!btn) return;
+  const cidr = btn.dataset.toggleCidr;
+  const inp = $('#scan-cidrs');
+  const list = inp.value.split(/[,\s]+/).filter(Boolean);
+  const idx = list.indexOf(cidr);
+  if (idx >= 0) list.splice(idx, 1);
+  else list.push(cidr);
+  inp.value = list.join(', ');
+  btn.classList.toggle('is-active', idx < 0);
+  btn.textContent = `${idx < 0 ? '✓ ' : '+ '}${cidr}`;
 });
 
 $('#apply-real-scan-btn')?.addEventListener('click', async () => {

@@ -975,11 +975,12 @@
         </label>
         <button id="run-real-scan-btn" type="submit" class="button primary">Сканировать</button>
       </form>
-      <label class="port-choice" style="margin-bottom:12px;display:inline-flex">
+      <label class="port-choice" style="margin-bottom:8px;display:inline-flex">
         <input id="scan-infra-only" type="checkbox" checked>
-        <span>Скрывать клиентские телефоны/ПК (показывать только роутеры, коммутаторы, точки доступа и серверы)</span>
+        <span>Скрывать клиентские телефоны/ПК (показывать только роутеры, коммутаторы, Wi-Fi, серверы, камеры, NAS, ИБП)</span>
       </label>
-      <div id="real-scan-results"><p class="form-note">Нажмите «Сканировать»: система обойдёт таблицы LLDP/MNDP, Bridge MAC (FDB) и ARP всех онлайн-роутеров, проверит порты управления (MikroTik 8728/8291, Proxmox 8006, SNMP, SSH/HTTPS), определит точные модели и физические порты подключений.</p></div>
+      <div id="scan-cidr-chips" class="cli-presets" style="margin-bottom:10px"></div>
+      <div id="real-scan-results"><p class="form-note">Нажмите «Сканировать»: система обойдёт LLDP/MNDP, Bridge MAC (FDB), ARP и DHCP-лизы роутеров, проверит порты управления, RTSP (камеры), Proxmox, NAS, ИБП и SNMP v2c.</p></div>
     </div>
   </dialog>
 </body>
