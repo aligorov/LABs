@@ -281,6 +281,39 @@
           <select id="new-config" name="config"><option value="">Чистый RouterOS</option></select>
         </label>
       </div>
+      <div id="new-real-fields" hidden>
+        <div class="form-row-2">
+          <label>Протокол мониторинга
+            <select id="new-real-proto">
+              <option value="mikrotik-api">MikroTik API (8728/8729)</option>
+              <option value="mikrotik-rest">MikroTik REST (443/80)</option>
+              <option value="mikrotik-ssh">MikroTik SSH (22)</option>
+              <option value="snmp-v2c">SNMP v2c (161)</option>
+              <option value="tcp-ping">TCP / ICMP Ping</option>
+            </select>
+          </label>
+          <label>Порт
+            <input id="new-real-port" type="number" min="1" max="65535" value="8728">
+          </label>
+        </div>
+        <div class="form-row-2">
+          <label>Host / IP устройства
+            <input id="new-real-host" placeholder="192.168.88.1" autocomplete="off">
+          </label>
+          <label>Логин / Community
+            <input id="new-real-user" value="admin" autocomplete="off">
+          </label>
+        </div>
+        <div class="form-row-2">
+          <label>Пароль
+            <input id="new-real-pass" type="password" placeholder="••••••" autocomplete="new-password">
+          </label>
+          <label class="port-choice" style="align-self:end">
+            <input id="new-real-poll" type="checkbox" checked>
+            <span>Автоопрос</span>
+          </label>
+        </div>
+      </div>
       <div id="new-device-specs" class="specs-box" hidden></div>
       <p id="new-device-note" class="form-note"></p>
       <p id="form-error" class="form-error" role="alert" hidden></p>

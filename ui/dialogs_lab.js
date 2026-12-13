@@ -737,11 +737,15 @@ function setNewKind(choiceValue) {
   $('#new-ports').readOnly = fixedModel;
   $('#new-ports-field').hidden = kind === 'nat';
   $('#new-ports').disabled = $('#new-ports-field').hidden;
-  const hasImage = kind === 'router' || kind === 'qemu';
+  const isReal = workspaceScope === 'real';
+  const hasImage = !isReal && (kind === 'router' || kind === 'qemu');
+  $('#new-chr-fields').hidden = isReal;
   $('#new-image-field').hidden = !hasImage;
   $('#new-image').disabled = !hasImage;
-  $('#new-config-field').hidden = kind !== 'router';
-  $('#new-config').disabled = kind !== 'router';
+  $('#new-config-field').hidden = isReal || kind !== 'router';
+  $('#new-config').disabled = isReal || kind !== 'router';
+  const realBox = $('#new-real-fields');
+  if (realBox) realBox.hidden = !(isReal && (kind === 'router' || kind === 'device'));
   if (kind === 'router') {
     populateImageSelect($('#new-image'), imageState.default);
     populateConfigSelect($('#new-config'));
@@ -790,6 +794,14 @@ async function openAdd(position, kind, model = null) {
   populateKindSelect(choice);
   setNewKind($('#new-kind').value);
   $('#new-comment').value = '';
+  if ($('#new-real-host')) {
+    $('#new-real-proto').value = 'mikrotik-api';
+    $('#new-real-port').value = '8728';
+    $('#new-real-host').value = '';
+    $('#new-real-user').value = 'admin';
+    $('#new-real-pass').value = '';
+    $('#new-real-poll').checked = true;
+  }
   $('#form-error').hidden = true;
   $('#new-device').showModal();
   $('#new-name').select();
@@ -942,6 +954,13 @@ $('#group-form')?.addEventListener('submit', async (event) => {
 
 $('#add-node').addEventListener('click', () => addInView('router', 'CHR'));
 $('#new-kind').addEventListener('change', (event) => setNewKind(event.target.value));
+$('#new-real-proto')?.addEventListener('change', () => {
+  const proto = $('#new-real-proto').value;
+  const defPorts = { 'mikrotik-api': 8728, 'mikrotik-rest': 443, 'mikrotik-ssh': 22, 'snmp-v2c': 161, 'tcp-ping': 80 };
+  $('#new-real-port').value = String(defPorts[proto] || 8728);
+  if (proto === 'snmp-v2c' && $('#new-real-user').value === 'admin') $('#new-real-user').value = 'public';
+  if (proto !== 'snmp-v2c' && $('#new-real-user').value === 'public') $('#new-real-user').value = 'admin';
+});
 for (const palette of document.querySelectorAll('.palette[data-kind]')) {
   bindPaletteItem(palette);
 }
@@ -979,10 +998,29 @@ $('#new-device-form').addEventListener('submit', async (event) => {
     if (['router', 'qemu', 'device'].includes(choice.kind) && choice.model) payload.model = choice.model;
     if ((payload.kind === 'router' || payload.kind === 'qemu') && $('#new-image').value) payload.image = $('#new-image').value;
     if (payload.kind === 'router' && $('#new-config').value) payload.config = $('#new-config').value;
+    if (workspaceScope === 'real' && $('#new-real-host')?.value.trim()) {
+      const proto = $('#new-real-proto').value;
+      const userVal = $('#new-real-user').value.trim();
+      payload.realAccess = {
+        protocol: proto,
+        port: +($('#new-real-port').value || 8728),
+        host: $('#new-real-host').value.trim(),
+        username: proto === 'snmp-v2c' ? '' : userVal,
+        snmpCommunity: proto === 'snmp-v2c' ? (userVal || 'public') : 'public',
+        password: $('#new-real-pass').value,
+        pollEnabled: !!$('#new-real-poll').checked,
+      };
+    }
     if (currentGroupId) payload.groupId = currentGroupId;
     const snapshot = await change('/api/nodes', 'POST', payload, false);
     $('#new-device').close();
-    select('node', snapshot.nodes.find((node) => node.name === name).id);
+    const createdNode = snapshot.nodes.find((node) => node.name === name);
+    if (createdNode) {
+      select('node', createdNode.id);
+      if (workspaceScope === 'real' && payload.realAccess?.host) {
+        api('/api/real/poll', { method: 'POST', body: { id: createdNode.id } }).then((polled) => applySnapshot(polled)).catch(() => {});
+      }
+    }
   } catch (error) {
     $('#form-error').textContent = error.message;
     $('#form-error').hidden = false;
