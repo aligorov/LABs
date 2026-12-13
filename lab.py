@@ -85,6 +85,7 @@ from images import IMAGE_ID_RE, ImageError, ImageManager, detect_disk_format
 from lab_store import LabStore, legacy_json
 from mcp_server import McpServer, run_password_ssh
 from models_catalog import MIKROTIK_MODELS, VENDOR_MODELS
+from real_network import RealNetworkManager
 from routeros import RouterConsole, qmp
 from serial_console import SerialSession
 from workspaces_share import WorkspaceShareManager
@@ -119,6 +120,7 @@ class Lab:
         self.notifier = NotificationManager(self.store)
         self.auth = AuthManager(self.store, notifier=self.notifier)
         self.ws = WorkspaceShareManager(self.store, notifier=self.notifier)
+        self.real = RealNetworkManager(self.store, notifier=self.notifier)
         self.mcp = McpServer(self)
         self.ai = AiAssistant(self.store, self)
         self.runs = {}
@@ -1845,6 +1847,7 @@ class Lab:
         self.monitor.join(timeout=5)
         self.probes.shutdown(wait=True, cancel_futures=True)
         self.gateway.stop()
+        self.real.close()
         self.fabric.close()
         self.instance.close()
 

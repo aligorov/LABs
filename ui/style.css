@@ -987,6 +987,12 @@ body.role-operator .engineer-only { display: none !important; }
   box-shadow: 0 8px 24px rgba(0, 0, 0, .25); max-width: 90%;
 }
 .path-tracer-banner[hidden] { display: none !important; }
+body:not(.is-real-scope) .real-only { display: none !important; }
+body.is-real-scope .lab-only { display: none !important; }
+.port.real-up { border-color: #0d9488; background: #ecfdf5; }
+.port.real-up .port-name::before { content: '● '; color: #0d9488; font-size: 9px; }
+.port.real-down { opacity: .7; }
+.port.real-down .port-name::before { content: '○ '; color: #94a3b8; font-size: 9px; }
 
 
 

@@ -1,0 +1,790 @@
+"""Physical production network topology, encrypted-at-rest device access profiles, and live port/SNMP/REST monitoring."""
+
+import base64
+from datetime import datetime, timezone
+import json
+import re
+import secrets
+import socket
+import ssl
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+
+from auth_notify import AuthError
+from design_catalog import DESIGN_MODELS
+from design_engine import (
+    validate_design_link_fields,
+    validate_design_node_fields,
+)
+from models_catalog import MIKROTIK_MODELS, VENDOR_MODELS
+
+ACCESS_PROTOCOLS = ('mikrotik-api', 'mikrotik-rest', 'mikrotik-ssh', 'snmp-v2c', 'tcp-ping')
+HOST_RE = re.compile(r'^[A-Za-z0-9._:-]{1,128}$')
+
+
+def _now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+
+# ---------- Minimal pure-Python SNMP v2c UDP client (no external dependencies) ----------
+def _ber_len(n):
+    if n < 0x80:
+        return bytes([n])
+    raw = n.to_bytes((n.bit_length() + 7) // 8, 'big')
+    return bytes([0x80 | len(raw)]) + raw
+
+
+def _ber_tlv(tag, val):
+    return bytes([tag]) + _ber_len(len(val)) + val
+
+
+def _ber_int(v):
+    if v == 0:
+        return _ber_tlv(0x02, b'\x00')
+    neg = v < 0
+    raw = v.to_bytes((v.bit_length() + 8) // 8, 'big', signed=True)
+    if not neg and len(raw) > 1 and raw[0] == 0 and (raw[1] & 0x80) == 0:
+        raw = raw[1:]
+    return _ber_tlv(0x02, raw)
+
+
+def _ber_oid(oid_str):
+    parts = [int(x) for x in oid_str.strip('.').split('.') if x]
+    if len(parts) < 2:
+        raise ValueError(f'Invalid OID: {oid_str}')
+    out = bytearray([parts[0] * 40 + parts[1]])
+    for sub in parts[2:]:
+        if sub == 0:
+            out.append(0)
+            continue
+        enc = []
+        while sub > 0:
+            enc.append(sub & 0x7F)
+            sub >>= 7
+        enc.reverse()
+        for i, b in enumerate(enc):
+            out.append(b | (0x80 if i < len(enc) - 1 else 0))
+    return _ber_tlv(0x06, bytes(out))
+
+
+def _read_len(buf, idx):
+    b = buf[idx]
+    if b < 0x80:
+        return b, idx + 1
+    n = b & 0x7F
+    return int.from_bytes(buf[idx + 1:idx + 1 + n], 'big'), idx + 1 + n
+
+
+def _decode_tlv(buf, idx=0):
+    tag = buf[idx]
+    length, pos = _read_len(buf, idx + 1)
+    end = pos + length
+    val = buf[pos:end]
+    return tag, val, end
+
+
+def _decode_oid(val):
+    if not val:
+        return ''
+    first = val[0]
+    parts = [first // 40, first % 40]
+    cur = 0
+    for b in val[1:]:
+        cur = (cur << 7) | (b & 0x7F)
+        if not (b & 0x80):
+            parts.append(cur)
+            cur = 0
+    return '.'.join(str(p) for p in parts)
+
+
+def _decode_snmp_value(tag, val):
+    if tag in (0x02, 0x41, 0x42, 0x43):  # INTEGER, Counter32, Gauge32, TimeTicks
+        return int.from_bytes(val, 'big', signed=(tag == 0x02))
+    if tag == 0x46:  # Counter64
+        return int.from_bytes(val, 'big', signed=False)
+    if tag == 0x04:  # OCTET STRING
+        return val.decode('utf-8', errors='replace')
+    if tag == 0x06:
+        return _decode_oid(val)
+    return None
+
+
+def _snmp_packet(community, pdu_tag, req_id, oid_strs):
+    vbs = b''.join(_ber_tlv(0x30, _ber_oid(o) + b'\x05\x00') for o in oid_strs)
+    pdu = _ber_tlv(pdu_tag, _ber_int(req_id) + _ber_int(0) + _ber_int(0) + _ber_tlv(0x30, vbs))
+    return _ber_tlv(0x30, _ber_int(1) + _ber_tlv(0x04, community.encode('utf-8')) + pdu)
+
+
+def _snmp_parse_response(data):
+    tag, msg, _ = _decode_tlv(data, 0)
+    if tag != 0x30:
+        return []
+    _, _, p = _decode_tlv(msg, 0)  # version
+    _, _, p = _decode_tlv(msg, p)  # community
+    _, pdu, _ = _decode_tlv(msg, p)
+    _, _, p = _decode_tlv(pdu, 0)  # req_id
+    _, err_s, p = _decode_tlv(pdu, p)
+    if int.from_bytes(err_s, 'big', signed=True) != 0:
+        return []
+    _, _, p = _decode_tlv(pdu, p)  # err_idx
+    _, vblist, _ = _decode_tlv(pdu, p)
+    res = []
+    vp = 0
+    while vp < len(vblist):
+        _, vb, vp = _decode_tlv(vblist, vp)
+        _, oid_b, op = _decode_tlv(vb, 0)
+        vtag, vval, _ = _decode_tlv(vb, op)
+        if vtag in (0x80, 0x81, 0x82):  # noSuchObject / endOfMibView
+            continue
+        res.append((_decode_oid(oid_b), _decode_snmp_value(vtag, vval)))
+    return res
+
+
+def snmp_v2_get(host, port, community, oids, timeout=2.0):
+    pkt = _snmp_packet(community, 0xA0, secrets.randbelow(1000000) + 1, oids)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(timeout)
+        sock.sendto(pkt, (host, port))
+        resp, _ = sock.recvfrom(8192)
+    return dict(_snmp_parse_response(resp))
+
+
+def snmp_v2_walk(host, port, community, base_oid, max_rows=64, timeout=2.0):
+    rows = {}
+    cur = base_oid
+    req_id = secrets.randbelow(1000000) + 1
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(timeout)
+        for _ in range(max_rows):
+            req_id += 1
+            sock.sendto(_snmp_packet(community, 0xA1, req_id, [cur]), (host, port))
+            resp, _ = sock.recvfrom(8192)
+            pairs = _snmp_parse_response(resp)
+            if not pairs:
+                break
+            oid, val = pairs[0]
+            if not oid.startswith(base_oid + '.') or oid == cur:
+                break
+            rows[oid[len(base_oid) + 1:]] = val
+            cur = oid
+    return rows
+
+
+# ---------- Real Network Manager ----------
+class RealNetworkManager:
+    """Manages real physical topology graph, device credentials, and live port/health monitoring."""
+
+    def __init__(self, store, notifier=None):
+        self.store = store
+        self.notifier = notifier
+        self.lock = threading.RLock()
+        self.graph = self.store.seed('real_graph', self._default_graph)
+        self.live = {}  # slot -> latest live monitor dict
+        self._stop = threading.Event()
+        self._bg = threading.Thread(target=self._poll_loop, daemon=True)
+        self._bg.start()
+
+    @staticmethod
+    def _default_graph():
+        return {'nodes': [], 'links': [], 'groups': [], 'notes': [], 'uiMode': 'design', 'next_id': 1}
+
+    def close(self):
+        self._stop.set()
+
+    def _save_locked(self):
+        self.store.set('real_graph', self.graph)
+
+    @staticmethod
+    def _sanitize_access(data):
+        if not isinstance(data, dict):
+            return None
+        proto = str(data.get('protocol') or 'tcp-ping').strip()
+        if proto not in ACCESS_PROTOCOLS:
+            raise AuthError(f'Протокол доступа: {", ".join(ACCESS_PROTOCOLS)}')
+        host = str(data.get('host') or '').strip()
+        if host and not HOST_RE.fullmatch(host):
+            raise AuthError('Некорректный IP-адрес или доменное имя устройства')
+        port_raw = data.get('port')
+        default_port = {
+            'mikrotik-api': 8728,
+            'mikrotik-rest': 443,
+            'mikrotik-ssh': 22,
+            'snmp-v2c': 161,
+        }.get(proto, 22)
+        if port_raw in (None, '', 0):
+            port = default_port
+        else:
+            try:
+                port = int(port_raw)
+            except (TypeError, ValueError) as exc:
+                raise AuthError('Некорректный TCP/UDP порт') from exc
+            if not 1 <= port <= 65535:
+                raise AuthError('Порт должен быть от 1 до 65535')
+        return {
+            'protocol': proto,
+            'host': host,
+            'port': port,
+            'useHttps': bool(data.get('useHttps', port == 443)),
+            'username': str(data.get('username') or 'admin').strip()[:64],
+            'password': data.get('password'),
+            'snmpCommunity': str(data.get('snmpCommunity') or 'public').strip()[:64],
+            'pollEnabled': bool(data.get('pollEnabled', bool(host))),
+        }
+
+    @staticmethod
+    def _public_access(acc):
+        if not acc:
+            return None
+        return {
+            'protocol': acc.get('protocol', 'tcp-ping'),
+            'host': acc.get('host', ''),
+            'port': acc.get('port', 22),
+            'useHttps': bool(acc.get('useHttps')),
+            'username': acc.get('username', ''),
+            'hasPassword': bool(acc.get('password')),
+            'password': '********' if acc.get('password') else '',
+            'snmpCommunity': '********' if acc.get('snmpCommunity') else '',
+            'hasCommunity': bool(acc.get('snmpCommunity')),
+            'pollEnabled': bool(acc.get('pollEnabled')),
+        }
+
+    def get_graph(self):
+        with self.lock:
+            return json.loads(json.dumps(self.graph))
+
+    def snapshot(self, strip_access=False):
+        with self.lock:
+            nodes = []
+            for n in self.graph.get('nodes', []):
+                item = {k: v for k, v in n.items() if k != 'realAccess'}
+                if not strip_access and n.get('realAccess'):
+                    item['realAccess'] = self._public_access(n['realAccess'])
+                mon = self.live.get(n['id'])
+                if mon:
+                    item['liveMonitor'] = mon
+                    item['status'] = 'running' if mon.get('online') else 'error'
+                    if not mon.get('online') and mon.get('error'):
+                        item['error'] = mon['error']
+                else:
+                    item['status'] = 'stopped'
+                mid = item.get('model')
+                m = MIKROTIK_MODELS.get(mid) or VENDOR_MODELS.get(mid) or DESIGN_MODELS.get(mid)
+                if m:
+                    item['modelInfo'] = {
+                        'label': m['label'], 'note': m.get('note', ''), 'specs': m.get('specs'),
+                        'category': m.get('category', ''), 'vendor': m.get('vendor', 'mikrotik'),
+                        'hardware': m.get('hardware'),
+                    }
+                nodes.append(item)
+            return {
+                'nodes': nodes,
+                'links': self.graph.get('links', []),
+                'groups': self.graph.get('groups', []),
+                'notes': self.graph.get('notes', []),
+                'uiMode': self.graph.get('uiMode', 'design'),
+                'scope': 'real',
+                'captures': {},
+                'linkStats': {},
+            }
+
+    # ---------- CRUD ----------
+    def add_node(self, data):
+        with self.lock:
+            kind = data.get('kind', 'device')
+            model_id = data.get('model')
+            prof = MIKROTIK_MODELS.get(model_id) or VENDOR_MODELS.get(model_id) or DESIGN_MODELS.get(model_id)
+            ports_cnt = max(1, min(54, int(data.get('ports') or (prof['ports'] if prof else 4))))
+            slot = int(self.graph.get('next_id', 1))
+            while any(n['id'] == slot for n in self.graph['nodes']):
+                slot += 1
+            name = str(data.get('name') or f'REAL-{slot}').strip()[:32]
+            if not name:
+                raise AuthError('Укажите имя устройства')
+            node = {
+                'id': slot,
+                'name': name,
+                'kind': kind,
+                'ports': list(range(1, ports_cnt + 1)),
+                'x': max(0, min(16384, int(data.get('x', 200)))),
+                'y': max(0, min(16384, int(data.get('y', 200)))),
+            }
+            if model_id and prof:
+                node['model'] = model_id
+                if prof.get('portNames') and ports_cnt == prof['ports']:
+                    node['portNames'] = dict(prof['portNames'])
+            if data.get('comment'):
+                node['comment'] = str(data['comment']).strip()[:500]
+            if data.get('groupId'):
+                node['groupId'] = str(data['groupId'])
+            if 'realAccess' in data:
+                acc = self._sanitize_access(data['realAccess'])
+                if acc:
+                    if acc.get('password') == '********':
+                        acc['password'] = ''
+                    node['realAccess'] = acc
+            try:
+                df = validate_design_node_fields(data, node['ports'])
+            except ValueError as exc:
+                raise AuthError(str(exc)) from exc
+            for k, v in df.items():
+                if v is not None:
+                    node[k] = v
+            self.graph['nodes'].append(node)
+            self.graph['next_id'] = slot + 1
+            self._save_locked()
+        return self.snapshot()
+
+    def edit_node(self, slot, data):
+        with self.lock:
+            node = next((n for n in self.graph['nodes'] if n['id'] == slot), None)
+            if not node:
+                raise AuthError('Устройство не найдено', 404)
+            if 'name' in data and str(data['name']).strip():
+                node['name'] = str(data['name']).strip()[:32]
+            if 'comment' in data:
+                node['comment'] = str(data['comment'] or '').strip()[:500]
+            if 'x' in data and 'y' in data:
+                node['x'] = max(0, min(16384, int(data['x'])))
+                node['y'] = max(0, min(16384, int(data['y'])))
+            if 'groupId' in data:
+                if data['groupId']:
+                    node['groupId'] = str(data['groupId'])
+                else:
+                    node.pop('groupId', None)
+            if 'realAccess' in data:
+                if data['realAccess'] is None:
+                    node.pop('realAccess', None)
+                    self.live.pop(slot, None)
+                else:
+                    old = node.get('realAccess') or {}
+                    acc = self._sanitize_access(data['realAccess'])
+                    if acc['password'] in (None, '********'):
+                        acc['password'] = old.get('password', '')
+                    if data['realAccess'].get('snmpCommunity') in (None, '********') and old.get('snmpCommunity'):
+                        acc['snmpCommunity'] = old['snmpCommunity']
+                    node['realAccess'] = acc
+            try:
+                df = validate_design_node_fields(data, node['ports'])
+            except ValueError as exc:
+                raise AuthError(str(exc)) from exc
+            for k, v in df.items():
+                if v is None:
+                    node.pop(k, None)
+                else:
+                    node[k] = v
+            self._save_locked()
+        return self.snapshot()
+
+    def move_nodes(self, positions):
+        with self.lock:
+            by_id = {n['id']: n for n in self.graph['nodes']}
+            for item in (positions or []):
+                nid = item.get('id')
+                if nid in by_id:
+                    by_id[nid]['x'] = max(0, min(16384, int(item.get('x', 0))))
+                    by_id[nid]['y'] = max(0, min(16384, int(item.get('y', 0))))
+            self._save_locked()
+        return self.snapshot()
+
+    def delete_nodes(self, ids):
+        id_set = set(ids or [])
+        with self.lock:
+            self.graph['nodes'] = [n for n in self.graph['nodes'] if n['id'] not in id_set]
+            self.graph['links'] = [l for l in self.graph['links'] if l['a'][0] not in id_set and l['b'][0] not in id_set]
+            for sid in id_set:
+                self.live.pop(sid, None)
+            self._save_locked()
+        return self.snapshot()
+
+    def add_link(self, data):
+        with self.lock:
+            a, b = data.get('a'), data.get('b')
+            if not (isinstance(a, list) and isinstance(b, list) and len(a) == 2 and len(b) == 2) or a[0] == b[0]:
+                raise AuthError('Укажите два разных устройства и порта')
+            for l in self.graph['links']:
+                if l['a'] in (a, b) or l['b'] in (a, b):
+                    raise AuthError('Один из портов уже занят', 409)
+            self.graph['links'].append({'id': secrets.token_hex(6), 'a': a, 'b': b})
+            self._save_locked()
+        return self.snapshot()
+
+    def edit_link(self, link_id, data):
+        with self.lock:
+            link = next((l for l in self.graph['links'] if l['id'] == link_id), None)
+            if not link:
+                raise AuthError('Кабель не найден', 404)
+            try:
+                upd = validate_design_link_fields(data)
+            except ValueError as exc:
+                raise AuthError(str(exc)) from exc
+            for k, v in upd.items():
+                if v is None or v == 'auto':
+                    link.pop(k, None)
+                else:
+                    link[k] = v
+            self._save_locked()
+        return self.snapshot()
+
+    def delete_link(self, link_id):
+        with self.lock:
+            self.graph['links'] = [l for l in self.graph['links'] if l['id'] != link_id]
+            self._save_locked()
+        return self.snapshot()
+
+    def add_note(self, data):
+        with self.lock:
+            text = str(data.get('text') or '').strip()[:400]
+            if not text:
+                raise AuthError('Введите текст заметки')
+            note = {
+                'id': 'n-' + secrets.token_hex(4),
+                'text': text,
+                'color': data.get('color') if data.get('color') in ('yellow', 'blue', 'green', 'pink') else 'yellow',
+                'x': max(0, min(16384, int(data.get('x', 120)))),
+                'y': max(0, min(16384, int(data.get('y', 120)))),
+            }
+            self.graph.setdefault('notes', []).append(note)
+            self._save_locked()
+            return note, self.snapshot()
+
+    def edit_note(self, nid, data):
+        with self.lock:
+            note = next((n for n in self.graph.get('notes', []) if n['id'] == nid), None)
+            if not note:
+                raise AuthError('Заметка не найдена', 404)
+            if 'text' in data and str(data['text']).strip():
+                note['text'] = str(data['text']).strip()[:400]
+            if data.get('color') in ('yellow', 'blue', 'green', 'pink'):
+                note['color'] = data['color']
+            if 'x' in data and 'y' in data:
+                note['x'] = max(0, min(16384, int(data['x'])))
+                note['y'] = max(0, min(16384, int(data['y'])))
+            self._save_locked()
+        return self.snapshot()
+
+    def delete_note(self, nid):
+        with self.lock:
+            self.graph['notes'] = [n for n in self.graph.get('notes', []) if n['id'] != nid]
+            self._save_locked()
+        return self.snapshot()
+
+    def add_group(self, data):
+        with self.lock:
+            name = str(data.get('name') or '').strip()[:48]
+            if not name:
+                raise AuthError('Укажите название шкафа / узла связи')
+            grp = {
+                'id': 'g-' + secrets.token_hex(4),
+                'name': name,
+                'comment': str(data.get('comment') or '').strip()[:500],
+                'x': max(0, min(16384, int(data.get('x', 200)))),
+                'y': max(0, min(16384, int(data.get('y', 200)))),
+                'rackUnits': int(data.get('rackUnits') or 42),
+            }
+            self.graph.setdefault('groups', []).append(grp)
+            for nid in (data.get('nodeIds') or []):
+                for n in self.graph['nodes']:
+                    if n['id'] == nid:
+                        n['groupId'] = grp['id']
+            self._save_locked()
+            return grp, self.snapshot()
+
+    # ---------- Live Hardware Monitoring (MikroTik REST / SNMP v2c / TCP+ICMP) ----------
+    @staticmethod
+    def _ping_rtt(host):
+        t0 = time.monotonic()
+        try:
+            res = subprocess.run(['ping', '-c', '1', '-W', '1', host], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3)
+            if res.returncode == 0:
+                m = re.search(rb'time=([0-9.]+)', res.stdout)
+                return True, round(float(m.group(1)) if m else (time.monotonic() - t0) * 1000, 1)
+        except Exception:
+            pass
+        return False, None
+
+    @staticmethod
+    def _mikrotik_rest(acc, path):
+        scheme = 'https' if acc.get('useHttps') or acc.get('port') == 443 else 'http'
+        url = f"{scheme}://{acc['host']}:{acc['port']}/rest/{path}"
+        token = base64.b64encode(f"{acc.get('username', 'admin')}:{acc.get('password') or ''}".encode()).decode()
+        req = urllib.request.Request(url, headers={'Authorization': f'Basic {token}', 'Accept': 'application/json'})
+        ctx = ssl._create_unverified_context() if scheme == 'https' else None
+        with urllib.request.urlopen(req, timeout=4, context=ctx) as resp:
+            return json.loads(resp.read().decode('utf-8'))
+
+    @staticmethod
+    def _ros_api_exec(acc, commands):
+        """Native MikroTik RouterOS Binary API (port 8728 or 8729 TLS)."""
+        def encode_len(n):
+            if n < 0x80:
+                return bytes([n])
+            if n < 0x4000:
+                n |= 0x8000
+                return bytes([(n >> 8) & 0xFF, n & 0xFF])
+            if n < 0x200000:
+                n |= 0xC00000
+                return bytes([(n >> 16) & 0xFF, (n >> 8) & 0xFF, n & 0xFF])
+            n |= 0xE0000000
+            return bytes([(n >> 24) & 0xFF, (n >> 16) & 0xFF, (n >> 8) & 0xFF, n & 0xFF])
+
+        def write_sentence(sock, words):
+            buf = bytearray()
+            for w in words:
+                b = w.encode('utf-8')
+                buf.extend(encode_len(len(b)))
+                buf.extend(b)
+            buf.append(0)
+            sock.sendall(bytes(buf))
+
+        def read_exact(sock, n):
+            out = bytearray()
+            while len(out) < n:
+                chunk = sock.recv(n - len(out))
+                if not chunk:
+                    raise RuntimeError('RouterOS API закрыл соединение')
+                out.extend(chunk)
+            return bytes(out)
+
+        def read_len(sock):
+            b0 = read_exact(sock, 1)[0]
+            if b0 < 0x80:
+                return b0
+            if (b0 & 0xC0) == 0x80:
+                return ((b0 & 0x3F) << 8) | read_exact(sock, 1)[0]
+            if (b0 & 0xE0) == 0xC0:
+                r = read_exact(sock, 2)
+                return ((b0 & 0x1F) << 16) | (r[0] << 8) | r[1]
+            r = read_exact(sock, 3)
+            return ((b0 & 0x0F) << 24) | (r[0] << 16) | (r[1] << 8) | r[2]
+
+        def read_reply(sock):
+            rows = []
+            while True:
+                words = []
+                while True:
+                    ln = read_len(sock)
+                    if ln == 0:
+                        break
+                    words.append(read_exact(sock, ln).decode('utf-8', errors='replace'))
+                if not words:
+                    continue
+                tag = words[0]
+                attrs = {}
+                for w in words[1:]:
+                    if w.startswith('='):
+                        k, _, v = w[1:].partition('=')
+                        attrs[k] = v
+                if tag == '!re':
+                    rows.append(attrs)
+                elif tag in ('!trap', '!fatal'):
+                    raise RuntimeError(attrs.get('message') or 'RouterOS API error')
+                elif tag == '!done':
+                    return rows
+
+        raw_sock = socket.create_connection((acc['host'], int(acc.get('port') or 8728)), timeout=4)
+        sock = raw_sock
+        if acc.get('useHttps') or int(acc.get('port') or 8728) == 8729:
+            ctx = ssl._create_unverified_context()
+            sock = ctx.wrap_socket(raw_sock, server_hostname=acc['host'])
+        sock.settimeout(4)
+        try:
+            write_sentence(sock, ['/login', f"=name={acc.get('username', 'admin')}", f"=password={acc.get('password') or ''}"])
+            read_reply(sock)
+            results = []
+            for cmd in commands:
+                write_sentence(sock, cmd)
+                results.append(read_reply(sock))
+            return results
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _mikrotik_ssh(acc, cmd):
+        pw = acc.get('password') or ''
+        argv = [
+            'sshpass', '-e', 'ssh',
+            '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
+            '-o', 'ConnectTimeout=4', '-p', str(int(acc.get('port') or 22)),
+            f"{acc.get('username', 'admin')}@{acc['host']}", cmd,
+        ]
+        env = {'PATH': '/usr/bin:/bin:/usr/local/bin', 'SSHPASS': pw}
+        res = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=7)
+        if res.returncode != 0:
+            raise RuntimeError((res.stderr or res.stdout).decode('utf-8', errors='replace').strip() or f'SSH code {res.returncode}')
+        return res.stdout.decode('utf-8', errors='replace')
+
+    def _probe_device(self, node):
+        acc = node.get('realAccess') or {}
+        host = (acc.get('host') or '').strip()
+        if not host:
+            return None
+        proto = acc.get('protocol', 'tcp-ping')
+        port = int(acc.get('port') or 22)
+        ping_ok, rtt = self._ping_rtt(host)
+        out = {
+            'online': False,
+            'rttMs': rtt,
+            'protocol': proto,
+            'ports': {},
+            'checkedAt': _now_iso(),
+        }
+        try:
+            if proto == 'mikrotik-api':
+                t0 = time.monotonic()
+                sys_rows, if_rows = self._ros_api_exec(acc, [['/system/resource/print'], ['/interface/print']])
+                out['rttMs'] = out['rttMs'] or round((time.monotonic() - t0) * 1000, 1)
+                if sys_rows:
+                    r0 = sys_rows[0]
+                    out['cpuLoad'] = int(r0.get('cpu-load', 0))
+                    out['uptime'] = r0.get('uptime', '')
+                    out['version'] = r0.get('version', '')
+                for iface in if_rows:
+                    nm = iface.get('name') or iface.get('default-name')
+                    if nm:
+                        out['ports'][nm] = {
+                            'up': iface.get('running') == 'true',
+                            'disabled': iface.get('disabled') == 'true',
+                            'rxBytes': int(iface.get('rx-byte') or 0),
+                            'txBytes': int(iface.get('tx-byte') or 0),
+                            'comment': iface.get('comment', ''),
+                        }
+                out['online'] = True
+            elif proto == 'mikrotik-ssh':
+                t0 = time.monotonic()
+                raw = self._mikrotik_ssh(acc, ':put "OK"; /interface print terse without-paging')
+                out['rttMs'] = out['rttMs'] or round((time.monotonic() - t0) * 1000, 1)
+                for line in raw.splitlines():
+                    m_name = re.search(r'name=(\S+)', line)
+                    if m_name:
+                        flags = line[:6]
+                        out['ports'][m_name.group(1)] = {'up': 'R' in flags, 'disabled': 'X' in flags}
+                out['online'] = True
+            elif proto == 'mikrotik-rest':
+                t0 = time.monotonic()
+                res_sys = self._mikrotik_rest(acc, 'system/resource')
+                out['rttMs'] = out['rttMs'] or round((time.monotonic() - t0) * 1000, 1)
+                if isinstance(res_sys, dict):
+                    out['cpuLoad'] = int(res_sys.get('cpu-load', 0))
+                    out['uptime'] = res_sys.get('uptime', '')
+                    out['version'] = res_sys.get('version', '')
+                ifaces = self._mikrotik_rest(acc, 'interface')
+                if isinstance(ifaces, list):
+                    for iface in ifaces:
+                        nm = iface.get('name') or iface.get('default-name')
+                        if nm:
+                            out['ports'][nm] = {
+                                'up': str(iface.get('running', '')).lower() == 'true',
+                                'disabled': str(iface.get('disabled', '')).lower() == 'true',
+                                'rxBytes': int(iface.get('rx-byte') or 0),
+                                'txBytes': int(iface.get('tx-byte') or 0),
+                                'comment': iface.get('comment', ''),
+                            }
+                out['online'] = True
+            elif proto == 'snmp-v2c':
+                comm = acc.get('snmpCommunity') or 'public'
+                t0 = time.monotonic()
+                sys_info = snmp_v2_get(host, port, comm, ['1.3.6.1.2.1.1.5.0', '1.3.6.1.2.1.1.3.0'], timeout=2.5)
+                out['rttMs'] = out['rttMs'] or round((time.monotonic() - t0) * 1000, 1)
+                if not sys_info:
+                    raise RuntimeError('Нет ответа SNMP v2c')
+                ticks = sys_info.get('1.3.6.1.2.1.1.3.0')
+                if isinstance(ticks, int):
+                    secs = ticks // 100
+                    out['uptime'] = f'{secs // 86400}d {(secs % 86400) // 3600}h'
+                descrs = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.2', max_rows=60)
+                opers = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.8', max_rows=60)
+                speeds = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.5', max_rows=60)
+                for idx, name in descrs.items():
+                    if not name:
+                        continue
+                    op = opers.get(idx)
+                    sp = speeds.get(idx)
+                    out['ports'][str(name)] = {
+                        'up': op == 1,
+                        'speedMbps': int(sp // 1000000) if isinstance(sp, int) and sp > 0 else None,
+                    }
+                out['online'] = True
+            else:
+                t0 = time.monotonic()
+                tcp_ok = False
+                try:
+                    with socket.create_connection((host, port), timeout=2.5):
+                        tcp_ok = True
+                        out['rttMs'] = out['rttMs'] or round((time.monotonic() - t0) * 1000, 1)
+                except OSError:
+                    tcp_ok = False
+                out['online'] = bool(tcp_ok or ping_ok)
+                if not out['online']:
+                    out['error'] = f'Устройство {host} недоступно (ping и TCP:{port})'
+        except Exception as exc:
+            out['online'] = False
+            out['error'] = str(exc)[:200]
+        return out
+
+    def poll_now(self, slot=None):
+        with self.lock:
+            targets = [
+                json.loads(json.dumps(n))
+                for n in self.graph.get('nodes', [])
+                if (slot is None or n['id'] == slot) and (n.get('realAccess') or {}).get('host')
+            ]
+        for n in targets:
+            res = self._probe_device(n)
+            if not res:
+                continue
+            with self.lock:
+                prev = self.live.get(n['id'])
+                self.live[n['id']] = res
+                if self.notifier and prev and prev.get('online') and not res.get('online'):
+                    self.notifier.emit(
+                        'node_error',
+                        f'Потеряна связь с реальным устройством {n["name"]}',
+                        f'Хост: {(n.get("realAccess") or {}).get("host")}\nОшибка: {res.get("error") or "таймаут"}',
+                        dedup_key=f'real_down:{n["id"]}',
+                        cooldown_sec=180,
+                    )
+        return self.snapshot()
+
+    def discover_neighbors(self, slot):
+        with self.lock:
+            node = next((n for n in self.graph['nodes'] if n['id'] == slot), None)
+            if not node:
+                raise AuthError('Устройство не найдено', 404)
+            acc = node.get('realAccess')
+            if not acc or acc.get('protocol') not in ('mikrotik-rest', 'mikrotik-api') or not acc.get('host'):
+                raise AuthError('Обнаружение соседей (LLDP/MNDP) доступно по протоколу MikroTik API (8728) или REST API')
+            acc_copy = dict(acc)
+        if acc_copy.get('protocol') == 'mikrotik-api':
+            (raw,) = self._ros_api_exec(acc_copy, [['/ip/neighbor/print']])
+        else:
+            raw = self._mikrotik_rest(acc_copy, 'ip/neighbor')
+        if not isinstance(raw, list):
+            return []
+        return [
+            {
+                'identity': item.get('identity', ''),
+                'address': item.get('address', ''),
+                'interface': item.get('interface', ''),
+                'interfaceName': item.get('interface-name', ''),
+                'platform': item.get('platform', ''),
+                'board': item.get('board', ''),
+                'mac': item.get('mac-address', ''),
+            }
+            for item in raw
+        ]
+
+    def _poll_loop(self):
+        while not self._stop.wait(20):
+            try:
+                with self.lock:
+                    has_enabled = any((n.get('realAccess') or {}).get('pollEnabled') and (n.get('realAccess') or {}).get('host') for n in self.graph.get('nodes', []))
+                if has_enabled:
+                    self.poll_now()
+            except Exception:
+                pass

@@ -291,8 +291,8 @@ class WorkspaceShareManager:
     # ---------- Share links & Review comments ----------
     def create_share(self, user, data):
         scope = data.get('scope', 'shared')
-        if scope not in ('shared', 'personal'):
-            raise AuthError('scope должен быть shared или personal')
+        if scope not in ('shared', 'personal', 'real'):
+            raise AuthError('scope должен быть shared, personal или real')
         permission = data.get('permission', 'comment')
         if permission not in ('view', 'comment'):
             raise AuthError('Права ссылки: view или comment')
@@ -356,7 +356,7 @@ class WorkspaceShareManager:
             self.shares.pop(token, None)
             self._save_shares_locked()
 
-    def get_shared_view(self, token, shared_graph):
+    def get_shared_view(self, token, shared_graph, real_mgr=None):
         with self.lock:
             entry = self.shares.get(token)
             if not entry:
@@ -366,6 +366,9 @@ class WorkspaceShareManager:
             if entry['scope'] == 'personal':
                 snap = self.snapshot_user_graph(entry['ownerId'])
                 raw_graph = self.get_user_graph(entry['ownerId'])
+            elif entry['scope'] == 'real' and real_mgr is not None:
+                snap = real_mgr.snapshot(strip_access=True)
+                raw_graph = real_mgr.get_graph()
             else:
                 raw_graph = json.loads(json.dumps(shared_graph))
                 nodes = []

@@ -76,14 +76,16 @@ class Handler(BaseHTTPRequestHandler):
             return 'admin'
         if path == '/gateway' or path.startswith('/gateway/'):
             return 'engineer'
+        if method == 'GET' and re.fullmatch(r'/api/real/neighbors/\d+', path):
+            return 'operator'
         if method == 'GET':
             if path in ('/api/credentials',) or path.endswith('/pcap') or path.endswith('/packets'):
                 return 'operator'
             return 'viewer'
         # Mutating endpoints
-        if path in ('/api/ai/chat', '/api/auth/password', '/api/auth/token', '/api/workspace/clone-from-shared') or path.startswith('/api/shares'):
+        if path in ('/api/ai/chat', '/api/auth/password', '/api/auth/token', '/api/workspace/clone-from-shared', '/api/real/clone-to-personal') or path.startswith('/api/shares'):
             return 'viewer'
-        if path in ('/api/lab/start', '/api/lab/stop', '/api/nodes/power', '/api/lab/audit', '/api/lab/failover-test', '/api/ai/test'):
+        if path in ('/api/lab/start', '/api/lab/stop', '/api/nodes/power', '/api/lab/audit', '/api/lab/failover-test', '/api/ai/test', '/api/real/poll'):
             return 'operator'
         if re.fullmatch(r'/api/nodes/\d+/(start|stop|console|terminal|credentials)', path):
             return 'operator'
@@ -403,7 +405,7 @@ class Handler(BaseHTTPRequestHandler):
             if share_m:
                 stoken = share_m[1]
                 if method == 'GET' and share_m[2] is None:
-                    self.json_reply(lab.ws.get_shared_view(stoken, lab.graph))
+                    self.json_reply(lab.ws.get_shared_view(stoken, lab.graph, real_mgr=lab.real))
                     return
                 if method == 'POST' and share_m[2] == 'comments':
                     data = self.read_json()
@@ -414,7 +416,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/models' and method == 'GET' and parse_qs(urlsplit(self.path).query).get('share'):
                 # Allow guest share view to load hardware specs catalog
                 stoken = parse_qs(urlsplit(self.path).query)['share'][0]
-                lab.ws.get_shared_view(stoken, lab.graph)
+                lab.ws.get_shared_view(stoken, lab.graph, real_mgr=lab.real)
                 self.json_reply({
                     'models': list(MIKROTIK_MODELS.values()),
                     'vendorModels': list(VENDOR_MODELS.values()),
@@ -504,7 +506,7 @@ class Handler(BaseHTTPRequestHandler):
             if sm_c:
                 stoken, cid = sm_c[1], sm_c[2]
                 if method == 'GET' and cid is None:
-                    view = lab.ws.get_shared_view(stoken, lab.graph)
+                    view = lab.ws.get_shared_view(stoken, lab.graph, real_mgr=lab.real)
                     self.json_reply({'comments': view['comments'], 'share': view['share']})
                     return
                 if method == 'PATCH' and cid:
@@ -515,6 +517,87 @@ class Handler(BaseHTTPRequestHandler):
                 if method == 'DELETE' and cid:
                     lab.ws.delete_share_comment(stoken, cid, current_user)
                     self.json_reply({'ok': True})
+                    return
+
+            # Real production network endpoints & workspace
+            if path == '/api/real/poll' and method == 'POST':
+                data = self.read_json(allow_empty=True)
+                slot = data.get('slot') if isinstance(data.get('slot'), int) else None
+                self.json_reply(lab.real.poll_now(slot))
+                return
+            rnb = re.fullmatch(r'/api/real/neighbors/(\d+)', path)
+            if rnb and method == 'GET':
+                self.json_reply({'neighbors': lab.real.discover_neighbors(int(rnb[1]))})
+                return
+            if path == '/api/real/clone-to-personal' and method == 'POST':
+                self.read_json(allow_empty=True)
+                lab.ws.clone_from_shared(current_user['id'], lab.real.snapshot(strip_access=True))
+                self.json_reply(lab.ws.snapshot_user_graph(current_user['id']))
+                return
+
+            if scope == 'real':
+                if method == 'GET' and path == '/api/lab':
+                    strip = not lab.auth.has_min_role(current_user, 'engineer')
+                    self.json_reply(lab.real.snapshot(strip_access=strip))
+                    return
+                if method == 'GET' and path == '/api/design/audit':
+                    self.json_reply(run_design_audit(lab.real.get_graph()))
+                    return
+                if method == 'GET' and path == '/api/design/bom':
+                    bom = build_design_bom(lab.real.get_graph())
+                    if (qs_map.get('format') or ['json'])[0] == 'csv':
+                        raw = bom['cablesCsv'].encode('utf-8-sig')
+                        self.send_headers(len(raw), 'text/csv; charset=utf-8', attachment='real-cable-schedule.csv')
+                        self.wfile.write(raw)
+                        return
+                    self.json_reply(bom)
+                    return
+                rgen = re.fullmatch(r'/api/nodes/(\d+)/generate-config', path)
+                if method == 'GET' and rgen:
+                    self.json_reply(generate_node_cli(lab.real.get_graph(), int(rgen[1])))
+                    return
+                if method == 'POST' and path == '/api/nodes':
+                    self.json_reply(lab.real.add_node(self.read_json()))
+                    return
+                if method == 'DELETE' and path == '/api/nodes':
+                    self.json_reply(lab.real.delete_nodes(self.read_json().get('ids')))
+                    return
+                if method == 'PATCH' and path == '/api/nodes/positions':
+                    self.json_reply(lab.real.move_nodes(self.read_json().get('positions')))
+                    return
+                rnode = re.fullmatch(r'/api/nodes/(\d+)(?:/(settings))?', path)
+                if rnode:
+                    slot = int(rnode[1])
+                    if method == 'PATCH':
+                        self.json_reply(lab.real.edit_node(slot, self.read_json()))
+                        return
+                    if method == 'DELETE' and rnode[2] is None:
+                        self.json_reply(lab.real.delete_nodes([slot]))
+                        return
+                if method == 'POST' and path == '/api/links':
+                    self.json_reply(lab.real.add_link(self.read_json()))
+                    return
+                rlink = re.fullmatch(r'/api/links/([A-Za-z0-9-]+)', path)
+                if rlink and method == 'PATCH':
+                    self.json_reply(lab.real.edit_link(rlink[1], self.read_json()))
+                    return
+                if rlink and method == 'DELETE':
+                    self.json_reply(lab.real.delete_link(rlink[1]))
+                    return
+                if method == 'POST' and path == '/api/notes':
+                    nt, snap = lab.real.add_note(self.read_json())
+                    self.json_reply({'note': nt, **snap})
+                    return
+                rnote = re.fullmatch(r'/api/notes/([A-Za-z0-9_-]+)', path)
+                if rnote and method == 'PATCH':
+                    self.json_reply(lab.real.edit_note(rnote[1], self.read_json()))
+                    return
+                if rnote and method == 'DELETE':
+                    self.json_reply(lab.real.delete_note(rnote[1]))
+                    return
+                if method == 'POST' and path == '/api/groups':
+                    grp, snap = lab.real.add_group(self.read_json())
+                    self.json_reply({'group': grp, **snap})
                     return
 
             if path == '/api/workspace/clone-from-shared' and method == 'POST':

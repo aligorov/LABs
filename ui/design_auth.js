@@ -458,18 +458,24 @@ async function startAuthenticatedSession() {
   }
 }
 
-// Workspace switch: shared vs personal graph
+// Workspace switch: shared vs personal vs real production network
 $('#workspace-switch')?.addEventListener('click', async (event) => {
   const btn = event.target.closest('[data-ws-scope]');
   if (!btn) return;
   const nextScope = btn.dataset.wsScope;
   if (nextScope === workspaceScope) return;
   workspaceScope = nextScope;
+  document.body.classList.toggle('is-real-scope', workspaceScope === 'real');
+  if (workspaceScope === 'real' && uiMode !== 'design') {
+    uiMode = 'design';
+    uiModeLockUntil = Date.now() + 4000;
+    syncUiModeClasses();
+  }
   for (const b of $('#workspace-switch').querySelectorAll('.mode-btn')) {
     b.classList.toggle('is-active', b === btn);
   }
   const csvLink = $('#bom-csv-download');
-  if (csvLink) csvLink.href = workspaceScope === 'personal' ? '/api/design/bom?format=csv&scope=personal' : '/api/design/bom?format=csv';
+  if (csvLink) csvLink.href = `/api/design/bom?format=csv&scope=${encodeURIComponent(workspaceScope)}`;
   currentGroupId = null;
   selected = null;
   nodeSelection.clear();
@@ -478,9 +484,89 @@ $('#workspace-switch')?.addEventListener('click', async (event) => {
   try {
     const snap = await api('/api/lab');
     apply(snap);
-    notify(workspaceScope === 'personal' ? 'Открыт ваш личный граф' : 'Открыт общий командный стенд');
+    const msg = workspaceScope === 'real' ? 'Открыта реальная сеть (мониторинг портов и доступы)'
+      : (workspaceScope === 'personal' ? 'Открыт ваш личный граф' : 'Открыт общий командный стенд');
+    notify(msg);
   } catch (err) {
     notify(err.message);
+  }
+});
+
+$('#real-poll-btn')?.addEventListener('click', async () => {
+  const btn = $('#real-poll-btn');
+  btn.disabled = true;
+  try {
+    const snap = await api('/api/real/poll', 'POST', {}, 25000);
+    apply(snap);
+    const on = (snap.nodes || []).filter((n) => n.liveMonitor?.online).length;
+    notify(`Опрос завершён: онлайн ${on} из ${snap.nodes.length}`);
+  } catch (err) {
+    notify(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('#inspector')?.addEventListener('change', (event) => {
+  if (event.target.id === 'real-acc-proto') {
+    const defaults = { 'mikrotik-api': 8728, 'mikrotik-rest': 443, 'mikrotik-ssh': 22, 'snmp-v2c': 161, 'tcp-ping': 22 };
+    const p = $('#real-acc-port');
+    if (p && defaults[event.target.value]) p.value = String(defaults[event.target.value]);
+  }
+});
+
+$('#inspector')?.addEventListener('click', async (event) => {
+  const saveReal = event.target.closest('[data-save-real-access]');
+  if (saveReal) {
+    const slot = Number(saveReal.dataset.saveRealAccess);
+    const proto = $('#real-acc-proto').value;
+    const userOrComm = $('#real-acc-user').value.trim();
+    const payload = {
+      realAccess: {
+        protocol: proto,
+        host: $('#real-acc-host').value.trim(),
+        port: Number($('#real-acc-port').value || 8728),
+        username: proto === 'snmp-v2c' ? 'admin' : userOrComm,
+        snmpCommunity: proto === 'snmp-v2c' ? userOrComm : 'public',
+        password: $('#real-acc-pass').value,
+        pollEnabled: $('#real-acc-poll').checked,
+      },
+    };
+    saveReal.disabled = true;
+    try {
+      await change(`/api/nodes/${slot}/settings`, 'PATCH', payload, false);
+      const snap = await api('/api/real/poll', 'POST', { slot }, 15000);
+      apply(snap);
+      notify('Доступ сохранён, опрос выполнен');
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      saveReal.disabled = false;
+    }
+    return;
+  }
+  const nbBtn = event.target.closest('[data-real-neighbors]');
+  if (nbBtn) {
+    const slot = Number(nbBtn.dataset.realNeighbors);
+    const box = $('#real-neighbors-box');
+    box.innerHTML = '<p class="form-note">Опрос LLDP / MNDP…</p>';
+    try {
+      const res = await api(`/api/real/neighbors/${slot}`, 'GET', null, 10000);
+      const list = res.neighbors || [];
+      box.innerHTML = list.length
+        ? `<ul class="port-list">${list.map((n) => `<li><code>${escapeText(n.interface || n.interfaceName)}</code><span>${escapeText(n.identity || n.mac)} <small>${escapeText(n.address || '')}</small></span></li>`).join('')}</ul>`
+        : '<p class="form-note">Соседей по LLDP/MNDP не обнаружено.</p>';
+    } catch (err) {
+      box.innerHTML = `<p class="failure">${escapeText(err.message)}</p>`;
+    }
+    return;
+  }
+  const clBtn = event.target.closest('[data-clone-real-personal]');
+  if (clBtn && window.confirm('Скопировать реальную топологию (без паролей) в ваш личный граф?')) {
+    try {
+      await api('/api/real/clone-to-personal', 'POST', {});
+      notify('Топология скопирована в «Мой граф»');
+    } catch (err) { notify(err.message); }
   }
 });
 
@@ -804,8 +890,9 @@ async function renderShareDialog() {
         <label>Название ссылки<input id="sh-title" required maxlength="80" placeholder="Схема сети на согласование"></label>
         <label>Какой граф открыть
           <select id="sh-scope">
-            <option value="${workspaceScope}" selected>${workspaceScope === 'personal' ? 'Мой личный граф' : 'Общий стенд'}</option>
-            <option value="${workspaceScope === 'personal' ? 'shared' : 'personal'}">${workspaceScope === 'personal' ? 'Общий стенд' : 'Мой личный граф'}</option>
+            <option value="shared" ${workspaceScope === 'shared' ? 'selected' : ''}>🌐 Общий стенд</option>
+            <option value="personal" ${workspaceScope === 'personal' ? 'selected' : ''}>👤 Мой личный граф</option>
+            <option value="real" ${workspaceScope === 'real' ? 'selected' : ''}>🏭 Реальная сеть</option>
           </select>
         </label>
         <label>Права по ссылке

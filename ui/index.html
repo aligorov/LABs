@@ -60,10 +60,12 @@
       <div id="workspace-switch" class="mode-switch" role="group" aria-label="Рабочее пространство" hidden>
         <button type="button" id="ws-shared-btn" class="mode-btn is-active" data-ws-scope="shared" title="Общий командный стенд">🌐 Общий</button>
         <button type="button" id="ws-personal-btn" class="mode-btn" data-ws-scope="personal" title="Ваш личный изолированный граф">👤 Мой граф</button>
+        <button type="button" id="ws-real-btn" class="mode-btn" data-ws-scope="real" title="Реальная сеть: топология физических устройств, доступы и мониторинг портов">🏭 Реальная сеть</button>
       </div>
       <span id="lab-health-pill" class="health-pill" title="Состояние стенда"></span>
     </div>
     <div class="top-actions">
+      <button id="real-poll-btn" class="button primary real-only" title="Опросить реальные устройства (RouterOS API / REST / SSH / SNMP / Ping)"><svg><use href="#i-play"></use></svg>Опросить сеть</button>
       <button id="drc-button" class="button secondary design-only" title="Статический инженерный аудит проекта: порты, PoE, юниты 42U, VLAN и SPOF"><svg><use href="#i-check"></use></svg>DRC-аудит</button>
       <button id="bom-button" class="button secondary design-only" title="Спецификация оборудования (BOM), трансиверы/DAC, кабельный журнал (CSV) и IP-план"><svg><use href="#i-archive"></use></svg>Спецификация</button>
       <button id="rack-button" class="button secondary design-only" title="Визуальный фасад стоек 42U, юниты, питание и PoE по шкафам"><svg><use href="#i-layout"></use></svg>Шкафы 42U</button>

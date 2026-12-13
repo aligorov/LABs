@@ -253,6 +253,7 @@ async function api(path, method = 'GET', body = null, timeout = 8000) {
   const options = { method, cache: 'no-store', headers: {} };
   if (timeout) options.signal = AbortSignal.timeout(timeout);
   if (workspaceScope === 'personal') options.headers['X-Workspace'] = 'personal';
+  else if (workspaceScope === 'real') options.headers['X-Workspace'] = 'real';
   if (method !== 'GET') {
     options.headers['Content-Type'] = 'application/json';
     if (authState.csrfToken) options.headers['X-CSRF-Token'] = authState.csrfToken;
@@ -876,7 +877,9 @@ function renderCardHtml(node, opts = {}) {
     const peerGroup = peerNode && topCollapsedGroupOnCurrentView(peerNode);
     const peerText = peerGroup ? peerGroup.name : peerNode?.name;
     const label = portName(node, port);
-    return `<button class="port ${link ? 'wired' : ''} ${link && linkUp(link) ? 'live' : ''} ${samePort(armed, endpoint) ? 'armed' : ''}"
+    const livePort = workspaceScope === 'real' ? node.liveMonitor?.ports?.[label] : null;
+    const realPortCls = livePort ? (livePort.up ? 'real-up' : 'real-down') : '';
+    return `<button class="port ${link ? 'wired' : ''} ${link && linkUp(link) ? 'live' : ''} ${realPortCls} ${samePort(armed, endpoint) ? 'armed' : ''}"
                    data-id="${node.id}" data-port="${port}" data-side="${portSide(endpoint, peer)}"
                    aria-label="${portLabel(endpoint)}" title="${peer ? portLabel(peer) : 'Свободный порт'}">
               <span class="port-name">${escapeText(label)}</span>
@@ -899,9 +902,14 @@ function renderCardHtml(node, opts = {}) {
       : (isGhost ? `Все порты (${node.ports.length}п)` : `+${hiddenCount} свободных (${node.ports.length}п)`)}</button>`
     : '';
   const pos = displayPosition(node);
-  const l3Badge = (uiMode === 'design' && activeLayer === 'l3')
-    ? (node.mgmtIp || node.gateway || node.network?.address || (tier === 'core' ? 'L3 Core / VRRP' : ''))
+  const realBadge = (workspaceScope === 'real' && node.liveMonitor)
+    ? (node.liveMonitor.online
+      ? `🟢 ${node.liveMonitor.rttMs ?? 0}ms${node.liveMonitor.cpuLoad !== undefined ? ` · CPU ${node.liveMonitor.cpuLoad}%` : ''}`
+      : '🔴 Offline')
     : '';
+  const l3Badge = realBadge || ((uiMode === 'design' && activeLayer === 'l3')
+    ? (node.mgmtIp || node.gateway || node.network?.address || (tier === 'core' ? 'L3 Core / VRRP' : ''))
+    : '');
   const l3Dim = (uiMode === 'design' && activeLayer === 'l3' && kind === 'switch') ? 'is-dimmed' : '';
   return `<article class="card ${isGhost ? 'ghost' : ''} ${client} tier-${tier} kind-${kind} ${issue ? 'has-issue' : ''} ${l3Dim} ${nodeSelection.has(node.id) ? 'selected' : ''} ${pathTrace?.nodeIds?.has(node.id) ? 'path-hit' : ''}" data-card="${node.id}"
                   style="top:${pos.y}px;left:${pos.x}px">
@@ -1170,6 +1178,43 @@ function renderNodeGroupSection(node) {
   </div>`;
 }
 
+function renderRealAccessSection(node) {
+  if (workspaceScope !== 'real') return '';
+  const acc = node.realAccess || {};
+  const mon = node.liveMonitor;
+  const proto = acc.protocol || 'mikrotik-api';
+  const liveInfo = mon
+    ? (mon.online
+      ? `<p class="form-note" style="color:#065f46;font-weight:600">🟢 Онлайн · RTT ${mon.rttMs ?? '—'} мс${mon.cpuLoad !== undefined ? ` · CPU ${mon.cpuLoad}%` : ''}${mon.uptime ? ` · Up ${escapeText(mon.uptime)}` : ''}${mon.version ? ` · v${escapeText(mon.version)}` : ''}</p>`
+      : `<p class="failure">🔴 Недоступен: ${escapeText(mon.error || 'таймаут')}</p>`)
+    : '<p class="form-note">Задайте IP и протокол, затем нажмите «Сохранить и опросить».</p>';
+  const livePortsCount = mon?.ports ? Object.keys(mon.ports).length : 0;
+  return `<div class="detail-section"><h4>🔌 Доступ и мониторинг</h4>
+    ${liveInfo}
+    ${livePortsCount ? `<p class="form-note">Опрошено портов: ${livePortsCount} (UP: ${Object.values(mon.ports).filter((p) => p.up).length})</p>` : ''}
+    <div class="form-row-2" style="gap:6px;margin-top:6px">
+      <label style="font-size:11px">Протокол<select id="real-acc-proto">
+        <option value="mikrotik-api" ${proto === 'mikrotik-api' ? 'selected' : ''}>MikroTik API (8728/8729)</option>
+        <option value="mikrotik-rest" ${proto === 'mikrotik-rest' ? 'selected' : ''}>MikroTik REST (443/80)</option>
+        <option value="mikrotik-ssh" ${proto === 'mikrotik-ssh' ? 'selected' : ''}>MikroTik SSH (22)</option>
+        <option value="snmp-v2c" ${proto === 'snmp-v2c' ? 'selected' : ''}>SNMP v2c (161)</option>
+        <option value="tcp-ping" ${proto === 'tcp-ping' ? 'selected' : ''}>TCP / ICMP Ping</option>
+      </select></label>
+      <label style="font-size:11px">Порт<input id="real-acc-port" type="number" min="1" max="65535" value="${acc.port || 8728}"></label>
+      <label style="font-size:11px">Host / IP<input id="real-acc-host" value="${escapeText(acc.host || '')}" placeholder="192.168.88.1"></label>
+      <label style="font-size:11px">Логин / Community<input id="real-acc-user" value="${escapeText(proto === 'snmp-v2c' ? (acc.snmpCommunity || 'public') : (acc.username || 'admin'))}"></label>
+      <label style="font-size:11px">Пароль<input id="real-acc-pass" type="password" value="${escapeText(acc.password || '')}" placeholder="••••••"></label>
+      <label class="port-choice" style="align-self:end"><input id="real-acc-poll" type="checkbox" ${acc.pollEnabled !== false ? 'checked' : ''}><span>Автоопрос</span></label>
+    </div>
+    <div class="action-pair" style="margin-top:8px">
+      <button type="button" class="button confirm" data-save-real-access="${node.id}">Сохранить и опросить</button>
+      ${['mikrotik-api', 'mikrotik-rest'].includes(proto) ? `<button type="button" class="button light" data-real-neighbors="${node.id}">📡 Соседи</button>` : ''}
+    </div>
+    <div id="real-neighbors-box" style="margin-top:6px"></div>
+    <button type="button" class="button light details-action" data-clone-real-personal="${node.id}" style="margin-top:6px">Клонировать всю сеть в Мой граф</button>
+  </div>`;
+}
+
 function renderGroupDetails(root, grp) {
   const members = nodesInGroupTree(grp.id);
   const pwr = members.filter(hasPowerControls);
@@ -1432,6 +1477,7 @@ function renderDetails() {
           <button type="button" class="button light" data-open-cligen="${node.id}">CLI-конфиг</button>
         </div>
       </div>
+      ${renderRealAccessSection(node)}
       ${renderNodeGroupSection(node)}
       <div class="detail-section"><button class="button delete-action" data-action="delete">${icon('trash')}Удалить устройство</button></div>`;
     return;
@@ -1447,6 +1493,7 @@ function renderDetails() {
         <ul class="port-list"><li>Подсеть DHCP <code>${escapeText(node.subnet)}</code></li><li>Шлюз <code>${escapeText(node.gateway)}</code></li></ul></div>` : ''}
       <div class="detail-section"><h4>Интерфейсы (${node.ports.length})</h4><ul class="port-list">${ports.join('')}</ul>
       ${kind === 'switch' ? '<button class="button light details-action" data-action="ports">Настроить порты</button>' : ''}</div>
+      ${renderRealAccessSection(node)}
       ${renderNodeGroupSection(node)}
       <div class="detail-section"><button class="button delete-action" data-action="delete">${icon('trash')}Удалить устройство</button></div>`;
     if (node.error) {
@@ -1568,6 +1615,7 @@ function renderDetails() {
         </span></li>`).join('')}</ul>` : `<p class="form-note">${canStart ? (snapInfo ? 'Снимков нет.' : 'Нажмите ↻ или введите имя снимка.') : 'Остановите роутер для создания или отката снимка.'}</p>`}`;
       })()}
     </div>
+    ${renderRealAccessSection(node)}
     ${renderNodeGroupSection(node)}
     <div class="detail-section">
       <button class="button delete-action" data-action="delete" ${canStart ? '' : 'disabled'}>${icon('trash')}Удалить устройство</button>
