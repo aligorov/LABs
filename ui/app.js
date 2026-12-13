@@ -125,6 +125,10 @@ let uiMode = 'lab';
 let uiModeLockUntil = 0;
 let activeLayer = 'l1';
 let paletteVendor = 'all';
+let edgeStyle = localStorage.getItem('nf_edge_style') || 'bezier';
+let snapToGrid = localStorage.getItem('nf_snap_grid') !== 'false';
+let pathTrace = null;
+let pathTraceStartId = null;
 let imagePollTimer = null;
 
 function syncUiModeClasses() {
@@ -648,6 +652,15 @@ function anchor(endpoint, peer) {
 }
 
 function curve(a, b) {
+  if (edgeStyle === 'straight') return `M ${a.x} ${a.y} L ${b.x} ${b.y}`;
+  if (edgeStyle === 'ortho') {
+    const mx = Math.round((a.x + b.x) / 2);
+    const r = Math.min(12, Math.abs(b.x - a.x) / 2, Math.abs(b.y - a.y) / 2);
+    if (r < 2) return `M ${a.x} ${a.y} L ${mx} ${a.y} L ${mx} ${b.y} L ${b.x} ${b.y}`;
+    const sx = b.x >= a.x ? 1 : -1;
+    const sy = b.y >= a.y ? 1 : -1;
+    return `M ${a.x} ${a.y} L ${mx - sx * r} ${a.y} Q ${mx} ${a.y} ${mx} ${a.y + sy * r} L ${mx} ${b.y - sy * r} Q ${mx} ${b.y} ${mx + sx * r} ${b.y} L ${b.x} ${b.y}`;
+  }
   const offset = Math.min(120, Math.max(14, Math.abs(b.x - a.x) * .45, Math.abs(b.y - a.y) * .18));
   return `M ${a.x} ${a.y} C ${a.x + a.direction * offset} ${a.y}, ${b.x + b.direction * offset} ${b.y}, ${b.x} ${b.y}`;
 }
@@ -738,23 +751,34 @@ function renderCables() {
     const aud = auditMismatchLinkIds.has(link.id) ? 'audit-error' : '';
     const xcls = xrayClass(link.id);
     const mediaCls = (uiMode === 'design' && link.media && link.media !== 'auto') ? `media-${link.media}` : '';
+    const pathCls = pathTrace?.linkIds?.has(link.id) ? 'path-hit' : '';
     const stateCls = link.disabled ? 'disabled' : (linkUp(link) ? 'running' : '');
     let cadLabel = '';
+    const mx = Math.round((aPt.x + bPt.x) / 2);
+    const my = Math.round((aPt.y + bPt.y) / 2);
     if (uiMode === 'design') {
-      const mx = Math.round((aPt.x + bPt.x) / 2);
-      const my = Math.round((aPt.y + bPt.y) / 2) - 6;
+      let txt = '';
       if (activeLayer === 'l1') {
         const sp = link.speedMbps ? (link.speedMbps >= 1000 ? `${link.speedMbps / 1000}G` : `${link.speedMbps}M`) : '';
-        const txt = [link.label, sp, link.lengthM ? `${link.lengthM}м` : ''].filter(Boolean).join(' · ');
-        if (txt) cadLabel = `<text class="cable-badge-text" x="${mx}" y="${my}" text-anchor="middle">${escapeText(txt)}</text>`;
+        txt = [link.label, sp, link.lengthM ? `${link.lengthM}м` : ''].filter(Boolean).join('·');
       } else if (activeLayer === 'l2') {
-        const txt = [link.lag, link.vlans ? `V:${link.vlans}` : ''].filter(Boolean).join(' · ');
-        if (txt) cadLabel = `<text class="cable-badge-text" x="${mx}" y="${my}" text-anchor="middle">${escapeText(txt)}</text>`;
+        txt = [link.lag, link.vlans ? `V:${link.vlans}` : ''].filter(Boolean).join('·');
+      }
+      if (txt) {
+        const w = Math.max(28, txt.length * 6.5 + 10);
+        cadLabel = `<g class="cable-badge-pill" transform="translate(${mx},${my - 8})"><rect x="${-w / 2}" y="-8" width="${w}" height="16"></rect><text>${escapeText(txt)}</text></g>`;
+      }
+    } else if (linkUp(link)) {
+      const bps = lab.linkStats?.[link.id]?.bps || 0;
+      if (bps >= 1000) {
+        const txt = bps >= 1e6 ? `${(bps / 1e6).toFixed(1)}M` : `${Math.round(bps / 1000)}K`;
+        const w = txt.length * 6.5 + 10;
+        cadLabel = `<g class="cable-badge-pill is-live" transform="translate(${mx},${my - 8})"><rect x="${-w / 2}" y="-8" width="${w}" height="16"></rect><text>${txt}</text></g>`;
       }
     }
     return `<path class="cable" data-link="${link.id}" d="${path}" tabindex="0" role="button"
              aria-label="${portLabel(link.a)} — ${portLabel(link.b)}"></path>
-      <path class="cable-visible ${selectionIs('link', link.id) ? 'selected' : ''} ${stateCls} ${mediaCls} ${imp} ${aud} ${xcls} ${cap}"
+      <path class="cable-visible ${selectionIs('link', link.id) ? 'selected' : ''} ${stateCls} ${mediaCls} ${pathCls} ${imp} ${aud} ${xcls} ${cap}"
             data-link-visible="${link.id}" d="${path}" aria-hidden="true"></path>${cadLabel}`;
   }).join('');
 
@@ -825,7 +849,7 @@ function renderCardHtml(node, opts = {}) {
       : (isGhost ? `Все порты (${node.ports.length}п)` : `+${hiddenCount} свободных (${node.ports.length}п)`)}</button>`
     : '';
   const pos = displayPosition(node);
-  return `<article class="card ${isGhost ? 'ghost' : ''} ${client} tier-${tier} kind-${kind} ${issue ? 'has-issue' : ''} ${nodeSelection.has(node.id) ? 'selected' : ''}" data-card="${node.id}"
+  return `<article class="card ${isGhost ? 'ghost' : ''} ${client} tier-${tier} kind-${kind} ${issue ? 'has-issue' : ''} ${nodeSelection.has(node.id) ? 'selected' : ''} ${pathTrace?.nodeIds?.has(node.id) ? 'path-hit' : ''}" data-card="${node.id}"
                   style="top:${pos.y}px;left:${pos.x}px">
     ${quickBar}
     <button class="card-head" data-id="${node.id}" aria-label="${escapeText(node.name)}, ${labels[node.status]}" aria-haspopup="menu" aria-pressed="${nodeSelection.has(node.id)}">
@@ -908,7 +932,84 @@ function renderCanvas() {
     ...directNodes.map((n) => renderCardHtml(n)),
   ].join('');
   renderCables();
+  renderMinimap();
   hint();
+}
+
+function renderMinimap() {
+  const mm = $('#minimap');
+  const cv = $('#minimap-canvas');
+  const vpBox = $('#minimap-vp');
+  if (!mm || !cv || !vpBox) return;
+  const { directNodes } = viewItems();
+  if (!directNodes.length) { mm.hidden = true; return; }
+  mm.hidden = false;
+  const ctx = cv.getContext('2d');
+  const W = cv.width;
+  const H = cv.height;
+  ctx.clearRect(0, 0, W, H);
+  const wW = Math.max(1, world.offsetWidth || 1200);
+  const wH = Math.max(1, world.offsetHeight || 800);
+  const sx = W / wW;
+  const sy = H / wH;
+  const visSet = new Set(directNodes.map((n) => n.id));
+  ctx.strokeStyle = 'rgba(100,116,139,.45)';
+  ctx.lineWidth = 1;
+  for (const l of lab.links) {
+    if (!visSet.has(l.a[0]) || !visSet.has(l.b[0])) continue;
+    const pa = displayPosition(nodeById(l.a[0]));
+    const pb = displayPosition(nodeById(l.b[0]));
+    ctx.beginPath();
+    ctx.moveTo((pa.x + 86) * sx, (pa.y + 40) * sy);
+    ctx.lineTo((pb.x + 86) * sx, (pb.y + 40) * sy);
+    ctx.stroke();
+  }
+  for (const n of directNodes) {
+    const p = displayPosition(n);
+    ctx.fillStyle = nodeSelection.has(n.id) ? '#0284c7' : (n.status === 'running' ? '#0d9488' : '#64748b');
+    ctx.fillRect(p.x * sx, p.y * sy, Math.max(4, 172 * sx), Math.max(3, 80 * sy));
+  }
+  vpBox.style.left = `${Math.max(0, (viewport.scrollLeft / scale) * sx)}px`;
+  vpBox.style.top = `${Math.max(0, (viewport.scrollTop / scale) * sy)}px`;
+  vpBox.style.width = `${Math.min(W, (viewport.clientWidth / scale) * sx)}px`;
+  vpBox.style.height = `${Math.min(H, (viewport.clientHeight / scale) * sy)}px`;
+}
+
+function computeShortestPath(fromId, toId) {
+  if (fromId === toId) return null;
+  const adj = new Map();
+  for (const l of lab.links) {
+    if (l.disabled) continue;
+    if (!adj.has(l.a[0])) adj.set(l.a[0], []);
+    if (!adj.has(l.b[0])) adj.set(l.b[0], []);
+    adj.get(l.a[0]).push({ next: l.b[0], linkId: l.id });
+    adj.get(l.b[0]).push({ next: l.a[0], linkId: l.id });
+  }
+  const q = [fromId];
+  const prev = new Map([[fromId, null]]);
+  while (q.length) {
+    const cur = q.shift();
+    if (cur === toId) break;
+    for (const edge of (adj.get(cur) || [])) {
+      if (!prev.has(edge.next)) {
+        prev.set(edge.next, { parent: cur, linkId: edge.linkId });
+        q.push(edge.next);
+      }
+    }
+  }
+  if (!prev.has(toId)) return null;
+  const nodeIds = new Set([toId]);
+  const linkIds = new Set();
+  const chain = [nodeById(toId)?.name || String(toId)];
+  let cur = toId;
+  while (prev.get(cur)) {
+    const step = prev.get(cur);
+    linkIds.add(step.linkId);
+    nodeIds.add(step.parent);
+    chain.unshift(nodeById(step.parent)?.name || String(step.parent));
+    cur = step.parent;
+  }
+  return { fromId, toId, nodeIds, linkIds, chain };
 }
 
 function hint() {

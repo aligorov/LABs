@@ -1004,9 +1004,14 @@ function zoom(factor, clientX = null, clientY = null) {
   viewport.scrollTop = worldY * scale - focusY;
 }
 viewport.addEventListener('wheel', (event) => {
-  if (!event.ctrlKey && !event.metaKey) return;
-  event.preventDefault();
-  zoom(event.deltaY < 0 ? 1.12 : 1 / 1.12, event.clientX, event.clientY);
+  if (event.shiftKey) return;
+  if (event.ctrlKey || event.metaKey || (event.deltaX === 0 && event.deltaY !== 0)) {
+    event.preventDefault();
+    const factor = event.deltaMode === 1
+      ? (event.deltaY < 0 ? 1.12 : 1 / 1.12)
+      : Math.pow(1.0018, -Math.max(-180, Math.min(180, event.deltaY)));
+    zoom(factor, event.clientX, event.clientY);
+  }
 }, { passive: false });
 $('#zoom-in').addEventListener('click', () => zoom(1.19));
 $('#zoom-out').addEventListener('click', () => zoom(1 / 1.19));

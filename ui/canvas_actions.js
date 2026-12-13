@@ -64,6 +64,12 @@ function focusNodeOnCanvas(id) {
     top: Math.max(0, pos.y * scale - viewport.clientHeight * .32),
     behavior: 'smooth',
   });
+  const card = devices.querySelector(`[data-card="${id}"]`);
+  if (card) {
+    card.classList.remove('node-pulse');
+    void card.offsetWidth;
+    card.classList.add('node-pulse');
+  }
 }
 
 viewport.addEventListener('pointerdown', (event) => {
@@ -84,7 +90,7 @@ viewport.addEventListener('pointerdown', (event) => {
     return;
   }
   if (event.button !== 0) return;
-  if (event.target.closest('.card-quick, .card-more-ports, [data-open-group], [data-toggle-expand-group], .canvas-note-actions')) return;
+  if (event.target.closest('.card-quick, .card-more-ports, [data-open-group], [data-toggle-expand-group], .canvas-note-actions, .path-tracer-banner, .minimap')) return;
   const port = endpointOf(event.target);
   const noteEl = !port && event.target.closest('.canvas-note');
   const card = !port && !noteEl && event.target.closest('.card');
@@ -156,9 +162,21 @@ viewport.addEventListener('pointerdown', (event) => {
         start: canvasPoint(event.clientX, event.clientY) };
     }
   } else if (!event.target.closest('[data-link]') && event.pointerType !== 'touch') {
-    const initial = (event.ctrlKey || event.metaKey) ? new Set(nodeSelection) : new Set();
-    gesture = { ...pointer, kind: 'marquee', initial, selection: initial,
-      start: canvasPoint(event.clientX, event.clientY) };
+    if (event.shiftKey || event.ctrlKey || event.metaKey) {
+      const initial = (event.ctrlKey || event.metaKey) ? new Set(nodeSelection) : new Set();
+      gesture = { ...pointer, kind: 'marquee', initial, selection: initial,
+        start: canvasPoint(event.clientX, event.clientY) };
+    } else {
+      gesture = {
+        ...pointer,
+        kind: 'pan',
+        scrollLeft: viewport.scrollLeft,
+        scrollTop: viewport.scrollTop,
+        moved: false,
+      };
+      viewport.classList.add('is-panning');
+      viewport.setPointerCapture(event.pointerId);
+    }
   } else {
     return;
   }
@@ -172,8 +190,15 @@ function previewNodeMove(drag, point) {
   const maxRawY = Math.max(...drag.origins.map((o) => o.rawY));
   const minDispX = Math.min(...drag.origins.map((o) => o.dispX));
   const minDispY = Math.min(...drag.origins.map((o) => o.dispY));
-  const dx = clamp(Math.round(point.x - drag.start.x), -Math.min(minRawX, minDispX), maxCoordinate - maxRawX);
-  const dy = clamp(Math.round(point.y - drag.start.y), -Math.min(minRawY, minDispY), maxCoordinate - maxRawY);
+  let dx = clamp(Math.round(point.x - drag.start.x), -Math.min(minRawX, minDispX), maxCoordinate - maxRawX);
+  let dy = clamp(Math.round(point.y - drag.start.y), -Math.min(minRawY, minDispY), maxCoordinate - maxRawY);
+  if (snapToGrid && drag.origins.length) {
+    const first = drag.origins[0];
+    const sx = Math.round((first.dispX + dx) / 24) * 24 - first.dispX;
+    const sy = Math.round((first.dispY + dy) / 24) * 24 - first.dispY;
+    dx = clamp(sx, -Math.min(minRawX, minDispX), maxCoordinate - maxRawX);
+    dy = clamp(sy, -Math.min(minRawY, minDispY), maxCoordinate - maxRawY);
+  }
   drag.dx = dx;
   drag.dy = dy;
   for (const o of drag.origins) {
@@ -307,7 +332,10 @@ viewport.addEventListener('pointerup', (event) => {
   viewport.classList.remove('is-panning');
   selectionBox.hidden = true;
   draft.setAttribute('hidden', '');
-  if (complete.kind === 'pan') return;
+  if (complete.kind === 'pan') {
+    if (!complete.moved) clearSelection();
+    return;
+  }
   if (complete.kind === 'marquee') {
     lastCardClick = null;
     armed = null;
@@ -596,6 +624,8 @@ function singleNodeActions(node) {
       ['pc-terminal', 'Терминал', 'terminal', running],
       ['pc-network', 'Настроить IPv4', 'network', canStart],
     ] : []),
+    ['trace-from', 'Трассировать путь отсюда', 'link', true],
+    ...(pathTraceStartId && pathTraceStartId !== node.id ? [['trace-to', 'Построить путь сюда', 'check', true]] : []),
     ['delete', 'Удалить', 'trash', canDeleteNode(node)],
   ];
 }
@@ -762,6 +792,32 @@ $('#batch-bar')?.addEventListener('click', (event) => {
     void change('/api/nodes/power', 'POST', { ids: [...nodeSelection], action: act }).catch(() => {});
   } else if (act === 'group') {
     openGroupDialog({ mode: 'create', nodeIds: [...nodeSelection] });
+  } else if (act === 'align-x' || act === 'align-y' || act === 'distribute') {
+    const picked = lab.nodes.filter((n) => nodeSelection.has(n.id));
+    if (picked.length < 2) return;
+    let positions = [];
+    if (act === 'align-x') {
+      const avgY = Math.round(picked.reduce((s, n) => s + n.y, 0) / picked.length / 24) * 24;
+      positions = picked.map((n) => ({ id: n.id, x: n.x, y: avgY }));
+    } else if (act === 'align-y') {
+      const avgX = Math.round(picked.reduce((s, n) => s + n.x, 0) / picked.length / 24) * 24;
+      positions = picked.map((n) => ({ id: n.id, x: avgX, y: n.y }));
+    } else {
+      const sorted = [...picked].sort((a, b) => a.x - b.x);
+      const minX = sorted[0].x;
+      const maxX = sorted[sorted.length - 1].x;
+      const spanX = maxX - minX;
+      if (spanX >= 80) {
+        const step = Math.round(spanX / (sorted.length - 1));
+        positions = sorted.map((n, i) => ({ id: n.id, x: minX + i * step, y: n.y }));
+      } else {
+        const sy = [...picked].sort((a, b) => a.y - b.y);
+        const minY = sy[0].y;
+        const step = Math.max(120, Math.round((sy[sy.length - 1].y - minY) / (sy.length - 1)));
+        positions = sy.map((n, i) => ({ id: n.id, x: n.x, y: minY + i * step }));
+      }
+    }
+    void change('/api/nodes/positions', 'PATCH', { positions }).then(() => notify('Узлы выровнены')).catch(() => {});
   } else if (act === 'delete') {
     openRemoveDevices(lab.nodes.filter((n) => nodeSelection.has(n.id)));
   }
@@ -1105,6 +1161,23 @@ async function performDeviceAction(id, action, trigger) {
     await copyText(`${location.hostname}:${node.api}`, 'Адрес RouterOS API скопирован');
     return;
   }
+  if (action === 'trace-from') {
+    pathTraceStartId = id;
+    notify(`Выбран старт трассировки: ${node.name}. Нажмите ПКМ на конечном узле → «Построить путь сюда».`);
+    return;
+  }
+  if (action === 'trace-to' && pathTraceStartId) {
+    const res = computeShortestPath(pathTraceStartId, id);
+    if (!res) {
+      notify('Нет связного пути по активным кабелям между выбранными узлами');
+      return;
+    }
+    pathTrace = res;
+    $('#path-tracer-text').textContent = `Путь (${res.linkIds.size} хоп.): ${res.chain.join(' → ')}`;
+    $('#path-tracer-banner').hidden = false;
+    render();
+    return;
+  }
   if (action === 'delete') {
     openRemoveDevices([node]);
     return;
@@ -1126,4 +1199,92 @@ async function performDeviceAction(id, action, trigger) {
     renderDetails();
   }
 }
+
+// Graph toolbar controls: edge style, snap grid, minimap, double-click link, SVG export
+const edgeSel = $('#edge-style-select');
+if (edgeSel) {
+  edgeSel.value = edgeStyle;
+  edgeSel.addEventListener('change', () => {
+    edgeStyle = edgeSel.value;
+    localStorage.setItem('nf_edge_style', edgeStyle);
+    renderCables();
+  });
+}
+
+const snapBtn = $('#toggle-snap-grid');
+if (snapBtn) {
+  snapBtn.classList.toggle('is-toggled', snapToGrid);
+  snapBtn.addEventListener('click', () => {
+    snapToGrid = !snapToGrid;
+    localStorage.setItem('nf_snap_grid', String(snapToGrid));
+    snapBtn.classList.toggle('is-toggled', snapToGrid);
+    notify(snapToGrid ? 'Магнитная сетка (24px) включена' : 'Свободное перемещение без сетки');
+  });
+}
+
+$('#path-tracer-clear')?.addEventListener('click', (event) => {
+  event.stopPropagation();
+  pathTrace = null;
+  pathTraceStartId = null;
+  $('#path-tracer-banner').hidden = true;
+  render();
+});
+
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && (pathTrace || pathTraceStartId)) {
+    pathTrace = null;
+    pathTraceStartId = null;
+    const b = $('#path-tracer-banner');
+    if (b) b.hidden = true;
+    render();
+  }
+});
+
+viewport.addEventListener('scroll', () => {
+  window.requestAnimationFrame(renderMinimap);
+});
+
+$('#minimap')?.addEventListener('pointerdown', (event) => {
+  const mm = $('#minimap');
+  const rect = mm.getBoundingClientRect();
+  const jumpTo = (clientX, clientY) => {
+    const rx = clamp((clientX - rect.left) / rect.width, 0, 1);
+    const ry = clamp((clientY - rect.top) / rect.height, 0, 1);
+    const wW = world.offsetWidth || 1200;
+    const wH = world.offsetHeight || 800;
+    viewport.scrollLeft = Math.max(0, rx * wW * scale - viewport.clientWidth / 2);
+    viewport.scrollTop = Math.max(0, ry * wH * scale - viewport.clientHeight / 2);
+  };
+  jumpTo(event.clientX, event.clientY);
+  const onMove = (ev) => jumpTo(ev.clientX, ev.clientY);
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+  };
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+});
+
+cables.addEventListener('dblclick', (event) => {
+  const hit = event.target.closest('[data-link]');
+  if (!hit || typeof openLinkEditDialog !== 'function') return;
+  openLinkEditDialog(hit.dataset.link);
+});
+
+$('#export-svg-btn')?.addEventListener('click', () => {
+  const { directNodes, collapsedGroupsInView } = viewItems();
+  if (!directNodes.length && !collapsedGroupsInView.length) {
+    notify('На текущем виде нет узлов для экспорта');
+    return;
+  }
+  const svgMarkup = renderAtlasDiagramSvg(atlasScopeSpec(currentGroupId, false));
+  const svgDoc = `<?xml version="1.0" encoding="UTF-8"?>\n${svgMarkup}`;
+  const blob = new Blob([svgDoc], { type: 'image/svg+xml;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `netforge-topology-${new Date().toISOString().slice(0, 10)}.svg`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+  notify('Схема экспортирована в SVG');
+});
 

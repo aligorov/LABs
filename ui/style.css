@@ -907,4 +907,84 @@ body.role-operator .engineer-only { display: none !important; }
 #guest-comment-form label { display: flex; flex-direction: column; gap: 4px; width: 100%; }
 #guest-comment-form textarea { width: 100%; box-sizing: border-box; }
 
+/* --- Graph Visual Upgrade: CAD Grid, Minimap, Animated Cables, Path Tracer --- */
+#viewport {
+  cursor: grab;
+  background-color: #f4f7fa !important;
+  background-image:
+    linear-gradient(to right, rgba(15, 41, 56, .045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(15, 41, 56, .045) 1px, transparent 1px),
+    linear-gradient(to right, rgba(15, 41, 56, .09) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(15, 41, 56, .09) 1px, transparent 1px) !important;
+  background-size: 24px 24px, 24px 24px, 120px 120px, 120px 120px !important;
+}
+.card {
+  box-shadow: 0 4px 14px rgba(15, 41, 56, .08), 0 1px 3px rgba(15, 41, 56, .06);
+  transition: box-shadow .16s ease, transform .14s ease, opacity .16s ease, border-color .16s ease;
+}
+.card:hover {
+  box-shadow: 0 10px 24px rgba(15, 41, 56, .14), 0 2px 6px rgba(15, 41, 56, .08);
+}
+.card.is-dimmed { opacity: .28; }
+.card.path-hit {
+  box-shadow: 0 0 0 3px #0284c7, 0 10px 26px rgba(2, 132, 199, .32) !important;
+}
+.card.node-pulse { animation: nfPulse 1.1s ease-out; }
+@keyframes nfPulse {
+  0% { box-shadow: 0 0 0 0 rgba(13, 148, 136, .75); }
+  70% { box-shadow: 0 0 0 16px rgba(13, 148, 136, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(13, 148, 136, 0); }
+}
+
+.cable-visible.running {
+  stroke-dasharray: 9 4;
+  animation: nfFlow 1.6s linear infinite;
+}
+.cable-visible.path-hit {
+  stroke: #0284c7 !important;
+  stroke-width: 4px !important;
+  filter: drop-shadow(0 0 5px rgba(2, 132, 199, .55));
+}
+@keyframes nfFlow {
+  to { stroke-dashoffset: -26; }
+}
+
+.cable-badge-pill rect {
+  fill: rgba(255, 255, 255, .94);
+  stroke: #cbd7e3;
+  stroke-width: 1;
+  rx: 6;
+}
+.cable-badge-pill text {
+  font: 600 10px/1 ui-monospace, Consolas, monospace;
+  fill: #1b364a;
+  text-anchor: middle;
+  dominant-baseline: central;
+  pointer-events: none;
+}
+.cable-badge-pill.is-live rect { stroke: #0d9488; fill: #ecfdf5; }
+.cable-badge-pill.is-live text { fill: #065f46; }
+
+.minimap {
+  position: absolute; right: 14px; bottom: 14px; z-index: 12;
+  width: 176px; height: 112px; border-radius: 10px;
+  background: rgba(255, 255, 255, .92); backdrop-filter: blur(6px);
+  border: 1px solid #cbd6e2; box-shadow: 0 8px 22px rgba(15, 41, 56, .16);
+  overflow: hidden; cursor: crosshair;
+}
+.minimap[hidden] { display: none !important; }
+.minimap-vp {
+  position: absolute; border: 2px solid #0284c7; background: rgba(2, 132, 199, .14);
+  border-radius: 3px; pointer-events: none;
+}
+
+.path-tracer-banner {
+  position: absolute; top: 12px; left: 50%; transform: translateX(-50%); z-index: 14;
+  display: flex; align-items: center; gap: 10px; padding: 7px 12px; border-radius: 10px;
+  background: rgba(15, 41, 56, .93); color: #fff; font-size: 12.5px; font-weight: 600;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .25); max-width: 90%;
+}
+.path-tracer-banner[hidden] { display: none !important; }
+
+
 

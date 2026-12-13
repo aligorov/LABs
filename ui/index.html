@@ -176,9 +176,16 @@
           </button>
           <button id="add-group" type="button" class="button light" title="Создать подкарту (контейнер для группы устройств)"><svg><use href="#i-folder"></use></svg><span>Подкарта</span></button>
           <button id="add-note" type="button" class="button light" title="Добавить заметку на схему"><svg><use href="#i-edit"></use></svg><span>Заметка</span></button>
+          <select id="edge-style-select" class="vlan-xray-select" aria-label="Стиль линий" title="Стиль трассировки кабелей">
+            <option value="bezier">Линии: Безье</option>
+            <option value="ortho">Линии: 90° CAD</option>
+            <option value="straight">Линии: Прямые</option>
+          </select>
+          <button id="toggle-snap-grid" type="button" class="button light is-toggled" title="Магнитная привязка к сетке 24px при перетаскивании"><span>🧲 Сетка</span></button>
           <select id="vlan-xray-select" class="vlan-xray-select" aria-label="Рентген VLAN" title="Подсветка выбранного VLAN на кабелях">
             <option value="">VLAN: все</option>
           </select>
+          <button id="export-svg-btn" type="button" class="button light" title="Скачать текущую схему как векторный SVG-файл"><span>📷 SVG</span></button>
           <button id="print-atlas" type="button" class="button light" title="Показать все схемы (главная + подкарты) с описанием для печати или PDF"><svg><use href="#i-printer"></use></svg><span>Печать</span></button>
           <button id="add-node" class="button confirm"><svg><use href="#i-plus"></use></svg>Устройство</button>
           <button id="toggle-right-pane" type="button" class="mini-icon-btn panel-toggle" title="Скрыть/показать инспектор"><svg><use href="#i-panel-right"></use></svg></button>
@@ -193,11 +200,22 @@
           <div id="devices"></div>
           <div id="selection-box" aria-hidden="true" hidden></div>
         </div>
+        <div id="path-tracer-banner" class="path-tracer-banner" hidden>
+          <span id="path-tracer-text"></span>
+          <button id="path-tracer-clear" type="button" class="button light">Сбросить путь</button>
+        </div>
+        <div id="minimap" class="minimap" aria-label="Мини-карта схемы">
+          <canvas id="minimap-canvas" width="176" height="112"></canvas>
+          <div id="minimap-vp" class="minimap-vp"></div>
+        </div>
       </div>
       <div id="batch-bar" class="batch-bar" hidden>
         <span id="batch-count">Выбрано: 0</span>
         <button type="button" class="button confirm" data-batch="start"><svg><use href="#i-play"></use></svg>Запустить</button>
         <button type="button" class="button light" data-batch="stop"><svg><use href="#i-stop"></use></svg>Остановить</button>
+        <button type="button" class="button light" data-batch="align-x" title="Выровнять выделенные узлы по горизонтали">⫿ Выровнять X</button>
+        <button type="button" class="button light" data-batch="align-y" title="Выровнять выделенные узлы по вертикали">⊟ Выровнять Y</button>
+        <button type="button" class="button light" data-batch="distribute" title="Распределить выделенные узлы с равным шагом">⊞ Распред.</button>
         <button type="button" class="button light" data-batch="group"><svg><use href="#i-folder"></use></svg>В подкарту</button>
         <button type="button" class="button destructive" data-batch="delete"><svg><use href="#i-trash"></use></svg>Удалить</button>
         <button type="button" class="button light" data-batch="clear" title="Снять выделение"><svg><use href="#i-close"></use></svg></button>
@@ -227,7 +245,7 @@
   <footer class="statusbar">
     <span><i class="status-dot running"></i><span id="running-count">0 из 0</span> запущено</span>
     <span id="link-count">Соединений: 0</span>
-    <span class="shortcut-hint">Наведите на узел для подсветки связей · Space+перетаскивание = сдвиг схемы</span>
+    <span class="shortcut-hint">Тяните фон мышкой = сдвиг · Колёсико = масштаб · Shift+рамка = выделение · 2×клик по кабелю = параметры</span>
     <span id="server-status" role="status">Соединение с сервером…</span>
   </footer>
 
