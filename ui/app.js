@@ -1254,7 +1254,7 @@ function renderRealAccessSection(node) {
   const userVal = proto === 'snmp-v2c'
     ? (acc.snmpCommunity && acc.snmpCommunity !== '********' ? acc.snmpCommunity : (acc.hasCommunity ? '' : 'public'))
     : (acc.username || 'admin');
-  return `<div class="detail-section"><h4>🔌 Доступ и мониторинг</h4>
+  return `<div class="detail-section" data-real-access-form="${node.id}"><h4>🔌 Доступ и мониторинг</h4>
     ${liveInfo}
     ${livePortsCount ? `<p class="form-note">Опрошено портов: ${livePortsCount} (UP: ${Object.values(mon.ports).filter((p) => p.up).length})</p>` : ''}
     <div class="form-row-2" style="gap:6px;margin-top:6px">
@@ -1417,6 +1417,9 @@ function renderDetails() {
   const node = selected?.type === 'node' && nodeById(selected.id);
   const link = selected?.type === 'link' && lab.links.find((entry) => entry.id === selected.id);
   if (link && document.activeElement?.closest(`[data-link-impairment-form="${link.id}"]`)) {
+    return;
+  }
+  if (node && document.activeElement?.closest(`[data-real-access-form="${node.id}"]`)) {
     return;
   }
   if (!node && !link) {

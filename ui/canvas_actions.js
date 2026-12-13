@@ -606,6 +606,7 @@ function singleNodeActions(node) {
     const hasHost = !!(node.realAccess?.host);
     return [
       ['real-poll', 'Опросить сейчас', 'network', hasHost],
+      ['real-access', 'Настройки подключения', 'edit', true],
       ['real-copy-winbox', 'Копировать IP (WinBox)', 'copy', hasHost],
       ['name', 'Редактировать', 'edit', true],
       ['ports', 'Настроить порты', 'network', true],
@@ -1148,6 +1149,15 @@ async function performDeviceAction(id, action, trigger) {
   }
   if (action === 'real-copy-winbox') {
     await copyText(node.realAccess?.host || '', 'IP-адрес скопирован для WinBox');
+    return;
+  }
+  if (action === 'real-access') {
+    select('node', id);
+    const hostEl = $('#real-acc-host');
+    if (hostEl) {
+      hostEl.focus();
+      hostEl.select();
+    }
     return;
   }
   if (action === 'console') {
