@@ -1,4 +1,6 @@
-"""Official MikroTik hardware profile catalog for virtual lab nodes (up to 54 ports)."""
+"""Official MikroTik & multi-vendor hardware profile catalog (up to 54 ports)."""
+
+from design_catalog import DESIGN_MODELS, enrich_mikrotik_hardware, infer_port_spec
 
 
 def _model(
@@ -477,6 +479,19 @@ VENDOR_MODELS = {
         'defaultCpus': 2,
         'nicDriver': 'e1000',
     },
+    'eltex-vesr': {
+        'id': 'eltex-vesr',
+        'vendor': 'eltex',
+        'label': 'Eltex vESR Virtual Router (4п)',
+        'prefix': 'vESR',
+        'category': 'Сторонние ОС (QEMU / KVM)',
+        'ports': 4,
+        'portNames': {str(i): f'gi1/0/{i}' for i in range(1, 5)},
+        'note': 'Виртуальный маршрутизатор Eltex vESR (.qcow2). В образе включите: syslog console -> virtual-serial.',
+        'defaultRam': 2048,
+        'defaultCpus': 2,
+        'nicDriver': 'e1000',
+    },
     'generic-qcow2': {
         'id': 'generic-qcow2',
         'vendor': 'custom',
@@ -491,3 +506,21 @@ VENDOR_MODELS = {
         'nicDriver': 'virtio-net-pci',
     },
 }
+
+for _mid, _mdata in MIKROTIK_MODELS.items():
+    enrich_mikrotik_hardware(_mid, _mdata)
+
+for _vmid, _vdata in VENDOR_MODELS.items():
+    _pnames = _vdata.get('portNames') or {}
+    _vdata.setdefault('hardware', {
+        'vendor': _vdata.get('vendor', 'custom'),
+        'role': 'router',
+        'layer': 'QEMU VM',
+        'rackUnits': 0,
+        'psuCount': 1,
+        'powerWatts': 0,
+        'poeBudgetWatts': 0,
+        'poeDrawWatts': 0,
+        'switchingGbps': 10,
+        'portSpecs': {k: infer_port_spec(v, _vmid) for k, v in _pnames.items()},
+    })

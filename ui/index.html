@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <title>MikroTik Lab</title>
+  <title>NetForge Studio — Проектирование и эмуляция сетей</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/vendor/xterm.css">
@@ -48,18 +48,25 @@
   <header class="topbar">
     <div class="brand">
       <span class="brand-mark"><svg><use href="#i-network"></use></svg></span>
-      <span>MikroTik<span class="brand-divider"></span><strong>Lab</strong></span>
-      <span id="lab-health-pill" class="health-pill" title="Состояние виртуального стенда"></span>
+      <span>NetForge<span class="brand-divider"></span><strong>Studio</strong></span>
+      <div class="mode-switch" role="group" aria-label="Режим работы">
+        <button type="button" id="mode-lab-btn" class="mode-btn is-active" data-ui-mode="lab" title="Режим запуска ВМ (QEMU/KVM, консоли, трафик)">⚡ Эмуляция</button>
+        <button type="button" id="mode-design-btn" class="mode-btn" data-ui-mode="design" title="Режим проектирования сетей: L1/L2/L3 слои, Eltex/UniFi/TP-Link, стойки 42U, BOM и DRC">📐 Проектирование</button>
+      </div>
+      <span id="lab-health-pill" class="health-pill" title="Состояние стенда"></span>
     </div>
     <div class="top-actions">
-      <button id="audit-button" class="button secondary" title="Кросс-девайсная проверка L2 VLAN, VRRP, Bonding, BGP/OSPF и Failover-тест"><svg><use href="#i-check"></use></svg>Аудит сети</button>
-      <button id="diff-button" class="button secondary" title="Сравнить конфигурации двух роутеров (.rsc Diff)"><svg><use href="#i-edit"></use></svg>Diff конфигов</button>
-      <button id="capsman-button" class="button secondary"><svg><use href="#i-wifi"></use></svg>Wi-Fi / CAPsMAN</button>
-      <button id="images-button" class="button secondary"><svg><use href="#i-archive"></use></svg>Прошивки</button>
+      <button id="drc-button" class="button secondary design-only" title="Статический инженерный аудит проекта: порты, PoE, юниты 42U, VLAN и SPOF"><svg><use href="#i-check"></use></svg>DRC-аудит</button>
+      <button id="bom-button" class="button secondary design-only" title="Спецификация оборудования (BOM), трансиверы/DAC, кабельный журнал (CSV) и IP-план"><svg><use href="#i-archive"></use></svg>Спецификация</button>
+      <button id="rack-button" class="button secondary design-only" title="Визуальный фасад стоек 42U, юниты, питание и PoE по шкафам"><svg><use href="#i-layout"></use></svg>Шкафы 42U</button>
+      <button id="audit-button" class="button secondary lab-only" title="Кросс-девайсная проверка L2 VLAN, VRRP, Bonding, BGP/OSPF и Failover-тест"><svg><use href="#i-check"></use></svg>Аудит сети</button>
+      <button id="diff-button" class="button secondary lab-only" title="Сравнить конфигурации двух роутеров (.rsc Diff)"><svg><use href="#i-edit"></use></svg>Diff конфигов</button>
+      <button id="capsman-button" class="button secondary lab-only"><svg><use href="#i-wifi"></use></svg>Wi-Fi / CAPsMAN</button>
+      <button id="images-button" class="button secondary lab-only"><svg><use href="#i-archive"></use></svg>Прошивки</button>
       <button id="mcp-button" class="button secondary"><svg><use href="#i-terminal"></use></svg>MCP / ИИ</button>
-      <button id="configurations" class="button secondary" disabled><svg><use href="#i-archive"></use></svg>Конфигурации</button>
-      <button id="stop-all" class="button secondary" disabled><svg><use href="#i-stop"></use></svg>Остановить все</button>
-      <button id="start-all" class="button primary" disabled><svg><use href="#i-play"></use></svg>Запустить все</button>
+      <button id="configurations" class="button secondary" disabled><svg><use href="#i-archive"></use></svg>Проекты</button>
+      <button id="stop-all" class="button secondary lab-only" disabled><svg><use href="#i-stop"></use></svg>Остановить все</button>
+      <button id="start-all" class="button primary lab-only" disabled><svg><use href="#i-play"></use></svg>Запустить все</button>
     </div>
   </header>
 
@@ -73,6 +80,15 @@
             <svg class="disclosure-arrow" aria-hidden="true"><use href="#i-chevron"></use></svg>
           </summary>
           <div class="equipment-options" id="equipment-options">
+            <div id="palette-vendor-tabs" class="vendor-tabs" role="tablist" aria-label="Фильтр вендоров">
+              <button type="button" class="vendor-tab is-active" data-vendor="all">Все</button>
+              <button type="button" class="vendor-tab" data-vendor="mikrotik">MikroTik</button>
+              <button type="button" class="vendor-tab" data-vendor="eltex">ELTEX</button>
+              <button type="button" class="vendor-tab" data-vendor="unifi">UniFi</button>
+              <button type="button" class="vendor-tab" data-vendor="tplink">TP-Link</button>
+              <button type="button" class="vendor-tab" data-vendor="qemu">QEMU</button>
+              <button type="button" class="vendor-tab" data-vendor="infra">СКС</button>
+            </div>
             <div id="model-palette-items">
               <button type="button" class="palette" data-kind="router" data-model="CHR" draggable="true" aria-label="Добавить MikroTik CHR">
                 <span class="palette-icon"><svg><use href="#i-router"></use></svg></span>
@@ -123,10 +139,15 @@
           <div>
             <nav id="canvas-breadcrumbs" class="breadcrumbs" aria-label="Навигация по подкартам" hidden></nav>
             <h1 id="canvas-title">Топология</h1>
-            <p id="canvas-subtitle">Лабораторный стенд RouterOS</p>
+            <p id="canvas-subtitle">Мультивендорный стенд и схема сети</p>
           </div>
         </div>
         <div class="canvas-toolbar">
+          <div id="layer-switch" class="layer-switch design-only" role="group" aria-label="Слой схемы">
+            <button type="button" class="layer-btn is-active" data-layer="l1" title="Физические кабели, среда, скорости, маркировка и PoE">L1 Кабели</button>
+            <button type="button" class="layer-btn" data-layer="l2" title="VLAN-транки, Access/PVID и LACP-агрегация">L2 VLAN</button>
+            <button type="button" class="layer-btn" data-layer="l3" title="IP-управления, подсети, маршрутизаторы и шлюзы">L3 IP</button>
+          </div>
           <button id="toggle-compact-ports" type="button" class="button light is-toggled" title="Показывать только подключённые порты или все интерфейсы моделей">
             <svg><use href="#i-ports"></use></svg><span>Только занятые порты</span>
           </button>
@@ -600,7 +621,7 @@
       <div class="atlas-bar-left">
         <button id="atlas-close" type="button" class="button secondary">← Вернуться в редактор</button>
         <div class="atlas-title-inputs">
-          <input id="atlas-doc-title" type="text" value="MikroTik Lab — Топология и схемы стенда" aria-label="Заголовок документа" placeholder="Заголовок документа">
+          <input id="atlas-doc-title" type="text" value="NetForge Studio — Топология и проектная документация" aria-label="Заголовок документа" placeholder="Заголовок документа">
           <input id="atlas-doc-desc" type="text" aria-label="Описание документа" placeholder="Примечание / описание к печати (необязательно)">
         </div>
       </div>
@@ -610,6 +631,7 @@
         <label class="atlas-opt"><input id="atlas-opt-expand-main" type="checkbox">Раскрыть на главной</label>
         <label class="atlas-opt"><input id="atlas-opt-devices" type="checkbox" checked>Устройства</label>
         <label class="atlas-opt"><input id="atlas-opt-links" type="checkbox" checked>Соединения</label>
+        <label class="atlas-opt"><input id="atlas-opt-racks" type="checkbox" checked>Стойки и BOM</label>
         <label class="atlas-opt"><input id="atlas-opt-pagebreak" type="checkbox" checked>С новой стр.</label>
         <select id="atlas-orientation" aria-label="Ориентация страницы">
           <option value="landscape" selected>Альбомная (A4)</option>
@@ -621,5 +643,120 @@
     </header>
     <div id="atlas-content" class="atlas-content"></div>
   </section>
+
+  <dialog id="bom-dialog" class="wide-dialog" aria-labelledby="bom-title">
+    <header class="configuration-header">
+      <h2 id="bom-title">Спецификация (BOM), трансиверы и кабельный журнал</h2>
+      <div class="configuration-actions">
+        <a id="bom-csv-download" class="button confirm" href="/api/design/bom?format=csv" download="cable-schedule.csv">Скачать CSV</a>
+        <form method="dialog"><button class="button light">Закрыть</button></form>
+      </div>
+    </header>
+    <div id="bom-tabs" class="subtabs">
+      <button type="button" class="subtab is-active" data-bom-tab="equipment">Оборудование (BOM)</button>
+      <button type="button" class="subtab" data-bom-tab="transceivers">Трансиверы и кабели</button>
+      <button type="button" class="subtab" data-bom-tab="cables">Кабельный журнал</button>
+      <button type="button" class="subtab" data-bom-tab="ipplan">IP / VLAN план</button>
+    </div>
+    <div class="modal-scroll" id="bom-body"></div>
+  </dialog>
+
+  <dialog id="drc-dialog" class="wide-dialog" aria-labelledby="drc-title">
+    <header class="configuration-header">
+      <h2 id="drc-title">Инженерный аудит проекта (DRC)</h2>
+      <div class="configuration-actions">
+        <button id="drc-refresh" type="button" class="button confirm">Перепроверить</button>
+        <form method="dialog"><button class="button light">Закрыть</button></form>
+      </div>
+    </header>
+    <div class="modal-scroll" id="drc-body"></div>
+  </dialog>
+
+  <dialog id="rack-dialog" class="wide-dialog" aria-labelledby="rack-title">
+    <header class="configuration-header">
+      <h2 id="rack-title">Фасад стоек и шкафов (42U)</h2>
+      <div class="configuration-actions">
+        <select id="rack-group-select" aria-label="Выбор шкафа"></select>
+        <form method="dialog"><button class="button light">Закрыть</button></form>
+      </div>
+    </header>
+    <div class="modal-scroll" id="rack-body"></div>
+  </dialog>
+
+  <dialog id="portplan-dialog" class="wide-dialog" aria-labelledby="portplan-title">
+    <header class="configuration-header">
+      <h2 id="portplan-title">Матрица портов и VLAN</h2>
+      <div class="configuration-actions">
+        <button id="portplan-save" type="button" class="button confirm">Сохранить матрицу</button>
+        <form method="dialog"><button class="button light">Закрыть</button></form>
+      </div>
+    </header>
+    <div class="modal-scroll" id="portplan-body"></div>
+  </dialog>
+
+  <dialog id="cli-gen-dialog" class="wide-dialog" aria-labelledby="cli-gen-title">
+    <header class="configuration-header">
+      <h2 id="cli-gen-title">Генератор CLI-конфига</h2>
+      <div class="configuration-actions">
+        <button id="cli-gen-apply-chr" type="button" class="button secondary" hidden>Записать в скрипт CHR</button>
+        <button id="cli-gen-copy" type="button" class="button confirm">Копировать</button>
+        <form method="dialog"><button class="button light">Закрыть</button></form>
+      </div>
+    </header>
+    <div class="modal-scroll" id="cli-gen-body"></div>
+  </dialog>
+
+  <dialog id="link-edit-dialog" aria-labelledby="link-edit-title">
+    <form id="link-edit-form">
+      <h2 id="link-edit-title">Параметры кабеля</h2>
+      <p id="link-edit-endpoints" class="form-note"></p>
+      <div class="form-row-2">
+        <label>Среда передачи
+          <select id="link-media-input">
+            <option value="auto">Авто (по портам)</option>
+            <option value="copper">Витая пара (Cat6A)</option>
+            <option value="dac">DAC кабель</option>
+            <option value="fiber-sm">Оптика OS2 (Одномод)</option>
+            <option value="fiber-mm">Оптика OM4 (Многомод)</option>
+            <option value="wireless">Радиолинк / Wi-Fi</option>
+          </select>
+        </label>
+        <label>Скорость линка
+          <select id="link-speed-input">
+            <option value="">Авто (по портам)</option>
+            <option value="100">100 Мбит/с</option>
+            <option value="1000">1 Гбит/с</option>
+            <option value="2500">2.5 Гбит/с</option>
+            <option value="10000">10 Гбит/с</option>
+            <option value="25000">25 Гбит/с</option>
+            <option value="40000">40 Гбит/с</option>
+            <option value="100000">100 Гбит/с</option>
+            <option value="400000">400 Гбит/с</option>
+          </select>
+        </label>
+      </div>
+      <div class="form-row-2">
+        <label>Маркировка кабеля
+          <input id="link-label-input" maxlength="32" placeholder="CAB-R1-01">
+        </label>
+        <label>Длина (метры)
+          <input id="link-length-input" type="number" step="0.5" min="0.5" max="50000" placeholder="3">
+        </label>
+      </div>
+      <div class="form-row-2">
+        <label>LAG / Port-Channel
+          <input id="link-lag-input" maxlength="16" placeholder="Po1 / bond-core">
+        </label>
+        <label>VLANs на линке
+          <input id="link-vlans-input" maxlength="128" placeholder="10,20,99,101-108">
+        </label>
+      </div>
+      <p id="link-edit-error" class="form-error" hidden></p>
+      <div class="dialog-actions">
+        <button id="cancel-link-edit" type="button" class="button light">Отмена</button>
+        <button id="save-link-edit" type="submit" class="button confirm">Сохранить</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>

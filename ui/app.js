@@ -12,17 +12,18 @@ const labels = {
 };
 const kinds = {
   router: { label: 'MikroTik CHR', group: 'MikroTik CHR', prefix: 'CHR', ports: 3, note: 'Порт управления выделяется отдельно.' },
-  qemu: { label: 'Сторонняя ОС (QEMU)', group: 'Сторонние ОС (QEMU)', prefix: 'VM', ports: 4, note: 'OpenWrt, Alpine/FRR, Debian, VyOS, Cisco, Arista (.qcow2/.img). Консоль + SSH.' },
+  qemu: { label: 'Сторонняя ОС (QEMU)', group: 'Сторонние ОС (QEMU)', prefix: 'VM', ports: 4, note: 'OpenWrt, Alpine/FRR, Debian, VyOS, Cisco, Arista, Eltex vESR (.qcow2/.img).' },
+  device: { label: 'Оборудование / СКС', group: 'Проектное оборудование', prefix: 'DEV', ports: 24, note: 'Инженерная модель с ТТХ портов, PoE и стойки (ELTEX, UniFi, TP-Link, СКС, ИБП).' },
   switch: { label: 'Коммутатор', group: 'Коммутаторы', prefix: 'SW', ports: 8, note: 'Соединяет подключённые порты в один сегмент Ethernet.' },
   nat: { label: 'Облако NAT', group: 'Облака NAT', prefix: 'NAT', ports: 1, note: 'Подключите один интерфейс или коммутатор. Адрес выдаётся по DHCP.' },
   pc: { label: 'Тестовый ПК', group: 'Тестовые ПК', prefix: 'PC', ports: 1, note: 'Один Ethernet-порт. Поддерживаются DHCP и статический IPv4.' },
 };
 const kindOf = (node) => node.kind || 'router';
-const modelOf = (node) => (['router', 'qemu'].includes(kindOf(node)) ? (node.model || (kindOf(node) === 'qemu' ? 'generic-qcow2' : 'CHR')) : '');
+const modelOf = (node) => (['router', 'qemu', 'device'].includes(kindOf(node)) ? (node.model || (kindOf(node) === 'qemu' ? 'generic-qcow2' : (kindOf(node) === 'device' ? '' : 'CHR'))) : '');
 const commentOf = (node) => node.comment ?? node.role ?? '';
 const subtitleOf = (node) => {
   const kind = kindOf(node);
-  const typeLabel = (kind === 'router' || kind === 'qemu') && node.model && node.model !== 'CHR' ? node.model : kinds[kind].label;
+  const typeLabel = (['router', 'qemu', 'device'].includes(kind) && node.model && node.model !== 'CHR') ? node.model : kinds[kind].label;
   return [typeLabel, commentOf(node)].filter(Boolean).join(' · ');
 };
 const escapeText = (text) => String(text ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
@@ -80,6 +81,7 @@ const inventoryGroups = [
   { id: 'isp', label: 'Провайдеры (ISP)', symbol: 'router', match: (n) => tierOf(n) === 'isp' },
   { id: 'router', label: 'Другие CHR', symbol: 'router', match: (n) => kindOf(n) === 'router' && tierOf(n) === 'router' },
   { id: 'qemu', label: 'Сторонние ОС (QEMU)', symbol: 'router', match: (n) => kindOf(n) === 'qemu' },
+  { id: 'device', label: 'ELTEX / UniFi / TP-Link / СКС', symbol: 'switch', match: (n) => kindOf(n) === 'device' },
   { id: 'switch', label: 'Коммутаторы', symbol: 'switch', match: (n) => kindOf(n) === 'switch' },
   { id: 'nat', label: 'Облака NAT', symbol: 'nat', match: (n) => kindOf(n) === 'nat' },
   { id: 'pc', label: 'Тестовые ПК', symbol: 'pc', match: (n) => kindOf(n) === 'pc' },
@@ -118,7 +120,18 @@ let imageState = { images: [], default: null, downloads: [], feeds: [], feedErro
 let configTemplates = [];
 let modelCatalog = [];
 let vendorModelCatalog = [];
+let designModelCatalog = [];
+let uiMode = 'lab';
+let uiModeLockUntil = 0;
+let activeLayer = 'l1';
+let paletteVendor = 'all';
 let imagePollTimer = null;
+
+function syncUiModeClasses() {
+  document.body.classList.toggle('is-design-mode', uiMode === 'design');
+  $('#mode-lab-btn')?.classList.toggle('is-active', uiMode === 'lab');
+  $('#mode-design-btn')?.classList.toggle('is-active', uiMode === 'design');
+}
 
 async function copyText(text, successMessage = 'Скопировано') {
   try {
@@ -242,6 +255,10 @@ async function api(path, method = 'GET', body = null, timeout = 8000) {
 function apply(snapshot) {
   const changed = !hasLoaded || JSON.stringify(snapshot) !== JSON.stringify(lab);
   lab = snapshot;
+  if (snapshot.uiMode && snapshot.uiMode !== uiMode && Date.now() > uiModeLockUntil) {
+    uiMode = snapshot.uiMode;
+  }
+  syncUiModeClasses();
   if (!hasLoaded) {
     hasLoaded = true;
     if (lab.nodes.length) {
@@ -699,16 +716,32 @@ function renderCables() {
   };
 
   const singleSvg = singleLinks.map((link) => {
-    const path = curve(anchor(link.a, link.b), anchor(link.b, link.a));
+    const aPt = anchor(link.a, link.b);
+    const bPt = anchor(link.b, link.a);
+    const path = curve(aPt, bPt);
     const cap = lab.captures?.[link.id]?.active ? 'capturing' : '';
     const imp = (link.delayMs || link.jitterMs || link.lossPct) ? 'impaired' : '';
     const aud = auditMismatchLinkIds.has(link.id) ? 'audit-error' : '';
     const xcls = xrayClass(link.id);
+    const mediaCls = (uiMode === 'design' && link.media && link.media !== 'auto') ? `media-${link.media}` : '';
     const stateCls = link.disabled ? 'disabled' : (linkUp(link) ? 'running' : '');
+    let cadLabel = '';
+    if (uiMode === 'design') {
+      const mx = Math.round((aPt.x + bPt.x) / 2);
+      const my = Math.round((aPt.y + bPt.y) / 2) - 6;
+      if (activeLayer === 'l1') {
+        const sp = link.speedMbps ? (link.speedMbps >= 1000 ? `${link.speedMbps / 1000}G` : `${link.speedMbps}M`) : '';
+        const txt = [link.label, sp, link.lengthM ? `${link.lengthM}м` : ''].filter(Boolean).join(' · ');
+        if (txt) cadLabel = `<text class="cable-badge-text" x="${mx}" y="${my}" text-anchor="middle">${escapeText(txt)}</text>`;
+      } else if (activeLayer === 'l2') {
+        const txt = [link.lag, link.vlans ? `V:${link.vlans}` : ''].filter(Boolean).join(' · ');
+        if (txt) cadLabel = `<text class="cable-badge-text" x="${mx}" y="${my}" text-anchor="middle">${escapeText(txt)}</text>`;
+      }
+    }
     return `<path class="cable" data-link="${link.id}" d="${path}" tabindex="0" role="button"
              aria-label="${portLabel(link.a)} — ${portLabel(link.b)}"></path>
-      <path class="cable-visible ${selectionIs('link', link.id) ? 'selected' : ''} ${stateCls} ${imp} ${aud} ${xcls} ${cap}"
-            data-link-visible="${link.id}" d="${path}" aria-hidden="true"></path>`;
+      <path class="cable-visible ${selectionIs('link', link.id) ? 'selected' : ''} ${stateCls} ${mediaCls} ${imp} ${aud} ${xcls} ${cap}"
+            data-link-visible="${link.id}" d="${path}" aria-hidden="true"></path>${cadLabel}`;
   }).join('');
 
   const bundleSvg = [...bundles.values()].map((list) => {
@@ -762,7 +795,9 @@ function renderCardHtml(node, opts = {}) {
               ${peerText ? `<span class="port-peer">${escapeText(peerText)}</span>` : ''}
             </button>`;
   }).join('');
-  const modelLabel = isGhost ? '↗ Внешний (портал)' : (kind === 'router' ? (modelOf(node) || 'CHR') : kinds[kind].label);
+  const modelLabel = isGhost ? '↗ Внешний (портал)' : (kind === 'router' ? (modelOf(node) || 'CHR') : (kind === 'device' ? (node.model || 'Оборудование') : kinds[kind].label));
+  const devRole = node.modelInfo?.hardware?.role;
+  const cardIconName = kind === 'device' ? (devRole === 'ap' ? 'wifi' : (devRole === 'router' ? 'router' : (devRole === 'server' ? 'pc' : 'switch'))) : kind;
   const httpUrl = node.status === 'running' && node.ready?.includes('http') ? `${location.protocol}//${location.hostname}:${node.http}/` : null;
   const quickBar = `<div class="card-quick">
     ${node.console ? `<button type="button" data-quick="console" data-id="${node.id}" title="Консоль QEMU">${icon('terminal')}</button>` : ''}
@@ -780,7 +815,7 @@ function renderCardHtml(node, opts = {}) {
                   style="top:${pos.y}px;left:${pos.x}px">
     ${quickBar}
     <button class="card-head" data-id="${node.id}" aria-label="${escapeText(node.name)}, ${labels[node.status]}" aria-haspopup="menu" aria-pressed="${nodeSelection.has(node.id)}">
-      <span class="node-icon ${kind} tier-${tier} ${client}">${icon(kind)}</span>
+      <span class="node-icon ${kind} tier-${tier} ${client}">${icon(cardIconName)}</span>
       <span class="card-title-wrap">
         <span class="title">${escapeText(node.name)}</span>
         <span class="model-badge">${escapeText(modelLabel)}</span>
@@ -1059,9 +1094,15 @@ function renderDetails() {
       </ul>
       <p class="form-note" style="margin-top:6px">Всего: ${st.pkts} пак. (${formatBytes(st.bytes)})${st.dropped ? ` · сброшено (loss): ${st.dropped}` : ''}</p>
       <div class="link-actions-box">
-        <button type="button" class="button ${link.disabled ? 'confirm' : 'light'}" data-link-toggle="${escapeText(link.id)}" data-disabled="${!link.disabled}">
-          ${link.disabled ? 'Восстановить линк (Link Up)' : 'Разорвать линк (Link Down)'}
-        </button>
+        <div class="action-pair">
+          <button type="button" class="button ${link.disabled ? 'confirm' : 'light'}" data-link-toggle="${escapeText(link.id)}" data-disabled="${!link.disabled}">
+            ${link.disabled ? 'Восстановить (Up)' : 'Разорвать (Down)'}
+          </button>
+          <button type="button" class="button confirm" data-edit-link-meta="${escapeText(link.id)}">Параметры кабеля</button>
+        </div>
+        ${(link.media || link.speedMbps || link.label || link.vlans || link.lag) ? `<p class="form-note">
+          ${[link.label, link.media && link.media !== 'auto' ? link.media : '', link.speedMbps ? `${link.speedMbps >= 1000 ? `${link.speedMbps / 1000}G` : `${link.speedMbps}M`}` : '', link.lengthM ? `${link.lengthM} м` : '', link.lag ? `LAG: ${link.lag}` : '', link.vlans ? `VLAN: ${link.vlans}` : ''].filter(Boolean).map(escapeText).join(' · ')}
+        </p>` : ''}
         <form data-link-impairment-form="${escapeText(link.id)}">
           <strong style="font-size:12px;color:#274256">Эмуляция WAN / потерь на канале</strong>
           <div class="impairment-grid">
@@ -1182,6 +1223,39 @@ function renderDetails() {
     }
     return;
   }
+  if (kind === 'device') {
+    const prof = modelById(node.model) || node.modelInfo || {};
+    const hw = prof.hardware || node.modelInfo?.hardware || {};
+    const vendor = hw.vendor || 'infra';
+    const poeTotal = hw.poeBudgetWatts || 0;
+    const poeBadge = poeTotal > 0 ? `PoE-бюджет: ${poeTotal} Вт` : (hw.poeDrawWatts ? `PoE-потребление: ${hw.poeDrawWatts} Вт` : 'Без PoE');
+    root.innerHTML = `<div class="details-banner"><span class="detail-icon device">${icon(hw.role === 'ap' ? 'wifi' : (hw.role === 'router' ? 'router' : 'switch'))}</span>
+      <div><h3>${escapeText(node.name)}</h3><p class="device-comment">${escapeText(prof.label || subtitleOf(node))}</p></div></div>
+      <div class="details-status"><span class="details-status-left"><span class="vendor-badge v-${escapeText(vendor)}">${escapeText(vendor)}</span> ${escapeText(hw.layer || 'L2')} · ${hw.rackUnits ? `${hw.rackUnits}U` : 'Настольный/Настенный'}</span>
+        <button type="button" class="button-link" data-action="name">Изменить</button></div>
+      ${renderGhostJumpBanner(node)}
+      <div class="detail-section"><h4>Паспорт и характеристики</h4>
+        <p class="form-note">${escapeText(prof.note || '')}</p>
+        <p class="form-note" style="margin-top:4px">БП: ${hw.psuCount ?? 1} · Мощность: ${hw.powerWatts ?? 0} Вт · ${poeBadge}${hw.switchingGbps ? ` · Матрица: ${hw.switchingGbps} Гбит/с` : ''}</p>
+        ${hw.emulateHint ? `<p class="form-note" style="color:#0369a1;margin-top:4px">💡 ${escapeText(hw.emulateHint)}</p>` : ''}
+      </div>
+      <div class="detail-section"><h4>Стойка и управление</h4>
+        <div class="form-row-2" style="gap:6px">
+          <label style="font-size:11px">IP/CIDR<input id="cad-mgmt-ip" value="${escapeText(node.mgmtIp || '')}" placeholder="10.99.0.10/24"></label>
+          <label style="font-size:11px">Юнит в шкафу (U)<input id="cad-rack-unit" type="number" min="1" max="52" value="${node.rackUnit || ''}" placeholder="авто"></label>
+        </div>
+        <button type="button" class="button light details-action" data-save-cad="${node.id}" style="margin-top:6px">Сохранить паспорт</button>
+      </div>
+      <div class="detail-section"><h4>Интерфейсы (${node.ports.length})</h4><ul class="port-list">${ports.join('')}</ul>
+        <div class="action-pair" style="margin-top:6px">
+          <button type="button" class="button confirm" data-open-portplan="${node.id}">Матрица портов</button>
+          <button type="button" class="button light" data-open-cligen="${node.id}">CLI-конфиг</button>
+        </div>
+      </div>
+      ${renderNodeGroupSection(node)}
+      <div class="detail-section"><button class="button delete-action" data-action="delete">${icon('trash')}Удалить устройство</button></div>`;
+    return;
+  }
   if (kind !== 'router') {
     root.innerHTML = `<div class="details-banner"><span class="detail-icon ${kind}">${icon(kind)}</span>
       <div><h3>${escapeText(node.name)}</h3><p class="device-comment">${escapeText(subtitleOf(node))}</p></div></div>
@@ -1285,7 +1359,11 @@ function renderDetails() {
       <div class="node-packages-box" style="margin-top:8px"></div>
     </div>
     <div class="detail-section"><h4>Интерфейсы (${node.ports.length})</h4><ul class="port-list">${ports.join('')}</ul>
-      <button class="button light details-action" data-action="ports" ${canStart ? '' : 'disabled'}>Настроить порты</button>
+      <div class="action-pair" style="margin-top:6px">
+        <button class="button light details-action" data-action="ports" ${canStart ? '' : 'disabled'}>Порты</button>
+        <button type="button" class="button light" data-open-portplan="${node.id}">Матрица VLAN</button>
+        <button type="button" class="button light" data-open-cligen="${node.id}">CLI-шаблон</button>
+      </div>
     </div>
     <div class="detail-section">
       <div class="action-pair">
@@ -3113,10 +3191,13 @@ function populateImageSelect(select, selectedId, vendorOnly = false) {
 }
 
 function modelById(modelId) {
-  return modelCatalog.find((item) => item.id === modelId) || vendorModelCatalog.find((item) => item.id === modelId);
+  return modelCatalog.find((item) => item.id === modelId)
+    || vendorModelCatalog.find((item) => item.id === modelId)
+    || designModelCatalog.find((item) => item.id === modelId);
 }
 
 function parseNewChoice(value) {
+  if (value?.startsWith('device:')) return { kind: 'device', model: value.slice(7) };
   if (value?.startsWith('qemu:')) return { kind: 'qemu', model: value.slice(5) };
   if (value?.startsWith('model:')) return { kind: 'router', model: value.slice(6) };
   return { kind: value || 'router', model: value === 'router' ? 'CHR' : null };
@@ -3129,20 +3210,22 @@ function populateKindSelect(selectedValue = 'model:CHR') {
   for (const m of models) {
     const cat = m.category || 'Модели MikroTik (CHR)';
     if (!byCategory.has(cat)) byCategory.set(cat, []);
-    byCategory.get(cat).push(m);
+    byCategory.get(cat).push({ label: m.label, value: `model:${m.id}` });
+  }
+  if (vendorModelCatalog.length) {
+    byCategory.set('Сторонние ОС (QEMU / KVM)', vendorModelCatalog.map((vm) => ({ label: vm.label, value: `qemu:${vm.id}` })));
+  }
+  for (const dm of designModelCatalog) {
+    const cat = dm.category || 'Проектное оборудование';
+    if (!byCategory.has(cat)) byCategory.set(cat, []);
+    byCategory.get(cat).push({ label: dm.label, value: `device:${dm.id}` });
   }
   const groups = [];
   for (const [cat, items] of byCategory.entries()) {
     const grp = document.createElement('optgroup');
     grp.label = cat;
-    for (const m of items) grp.append(new Option(m.label, `model:${m.id}`));
+    for (const item of items) grp.append(new Option(item.label, item.value));
     groups.push(grp);
-  }
-  if (vendorModelCatalog.length) {
-    const vGrp = document.createElement('optgroup');
-    vGrp.label = 'Сторонние ОС (QEMU / KVM)';
-    for (const vm of vendorModelCatalog) vGrp.append(new Option(vm.label, `qemu:${vm.id}`));
-    groups.push(vGrp);
   }
   const infraGroup = document.createElement('optgroup');
   infraGroup.label = 'Сеть и тесты';
@@ -3176,7 +3259,11 @@ function bindPaletteItem(palette) {
 function renderModelPalette() {
   const host = $('#model-palette-items');
   if (!host || !modelCatalog.length) return;
-  const mtHtml = modelCatalog.map((m) => {
+  const v = paletteVendor || 'all';
+  const showMt = v === 'all' || v === 'mikrotik';
+  const showQemu = v === 'all' || v === 'qemu';
+  const mtList = showMt ? (v === 'all' ? modelCatalog.slice(0, 6) : modelCatalog) : [];
+  const mtHtml = mtList.map((m) => {
     const sym = m.wifiRadios?.length ? 'wifi' : ((m.category || '').includes('CRS') ? 'switch' : 'router');
     const cls = m.wifiRadios?.length ? 'wifi' : '';
     return `
@@ -3186,13 +3273,24 @@ function renderModelPalette() {
       <svg class="grip"><use href="#i-grip"></use></svg>
     </button>`;
   }).join('');
-  const vHtml = vendorModelCatalog.map((vm) => `
+  const vHtml = showQemu ? vendorModelCatalog.map((vm) => `
     <button type="button" class="palette" data-kind="qemu" data-model="${escapeText(vm.id)}" draggable="true" aria-label="Добавить ${escapeText(vm.label)}">
       <span class="palette-icon qemu"><svg><use href="#i-router"></use></svg></span>
       <span>${escapeText(vm.label)}</span>
       <svg class="grip"><use href="#i-grip"></use></svg>
-    </button>`).join('');
-  host.innerHTML = mtHtml + vHtml;
+    </button>`).join('') : '';
+  const dmFiltered = designModelCatalog.filter((dm) => v === 'all' ? ['eltex-mes2324p', 'unifi-usw-pro-24-poe', 'tplink-sg3428xmp', 'infra-patch-24', 'infra-server-1u'].includes(dm.id) : dm.vendor === v);
+  const dmHtml = dmFiltered.map((dm) => {
+    const role = dm.hardware?.role || 'switch';
+    const sym = role === 'ap' ? 'wifi' : (role === 'router' ? 'router' : (role === 'server' ? 'pc' : 'switch'));
+    return `
+    <button type="button" class="palette" data-kind="device" data-model="${escapeText(dm.id)}" draggable="true" aria-label="Добавить ${escapeText(dm.label)}">
+      <span class="palette-icon device"><svg><use href="#i-${sym}"></use></svg></span>
+      <span>${escapeText(dm.label)}</span>
+      <svg class="grip"><use href="#i-grip"></use></svg>
+    </button>`;
+  }).join('');
+  host.innerHTML = mtHtml + vHtml + dmHtml;
   for (const palette of host.querySelectorAll('.palette[data-kind]')) bindPaletteItem(palette);
 }
 
@@ -3201,6 +3299,7 @@ async function refreshModels() {
     const res = await api('/api/models');
     modelCatalog = res.models || [];
     vendorModelCatalog = res.vendorModels || [];
+    designModelCatalog = res.designModels || [];
     renderModelPalette();
   } catch {
     // keep cached
@@ -3210,13 +3309,15 @@ async function refreshModels() {
 function setNewKind(choiceValue) {
   const { kind, model } = parseNewChoice(choiceValue);
   const type = kinds[kind];
-  const profile = (kind === 'router' || kind === 'qemu') ? modelById(model || (kind === 'qemu' ? 'generic-qcow2' : 'CHR')) : null;
+  const profile = ['router', 'qemu', 'device'].includes(kind)
+    ? modelById(model || (kind === 'qemu' ? 'generic-qcow2' : 'CHR'))
+    : null;
   const prefix = profile?.prefix || type.prefix;
   let next = 1;
   while (lab.nodes.some((node) => node.name.toLowerCase() === `${prefix}${next}`.toLowerCase())) next += 1;
   $('#new-name').value = `${prefix}${next}`;
   const defaultPorts = profile ? profile.ports : type.ports;
-  const fixedModel = !!(profile && kind === 'router' && profile.id !== 'CHR');
+  const fixedModel = !!(profile && (kind === 'device' || (kind === 'router' && profile.id !== 'CHR')));
   $('#new-ports').value = defaultPorts;
   $('#new-ports').readOnly = fixedModel;
   $('#new-ports-field').hidden = kind === 'nat';
@@ -3239,9 +3340,15 @@ function setNewKind(choiceValue) {
   const specsBox = $('#new-device-specs');
   if (specsBox) {
     const specs = profile?.specs;
+    const hw = profile?.hardware;
     if (specs) {
       specsBox.hidden = false;
-      specsBox.innerHTML = `<span><strong>Порты:</strong> ${escapeText(specs.realPorts)}</span><span><strong>Чип:</strong> ${escapeText(specs.switchChip)}</span><span><strong>Ресурсы:</strong> ${profile.defaultRam || 256} МиБ / ${profile.defaultCpus || 1} vCPU</span>${profile.wifiRadios?.length ? `<span><strong>Wi-Fi:</strong> ${escapeText(profile.wifiRadios.join(', '))}</span>` : ''}`;
+      const poeTxt = hw?.poeBudgetWatts ? `PoE ${hw.poeBudgetWatts} Вт` : (hw?.poeDrawWatts ? `PoE-in ${hw.poeDrawWatts} Вт` : '');
+      const uTxt = hw?.rackUnits ? `${hw.rackUnits}U` : '';
+      const extra = kind === 'device'
+        ? [uTxt, poeTxt, hw?.powerWatts ? `${hw.powerWatts} Вт` : ''].filter(Boolean).join(' · ')
+        : `${profile.defaultRam || 256} МиБ / ${profile.defaultCpus || 1} vCPU`;
+      specsBox.innerHTML = `<span><strong>Порты:</strong> ${escapeText(specs.realPorts)}</span><span><strong>Платформа:</strong> ${escapeText(specs.switchChip)}</span>${extra ? `<span><strong>ТТХ:</strong> ${escapeText(extra)}</span>` : ''}${profile.wifiRadios?.length ? `<span><strong>Wi-Fi:</strong> ${escapeText(profile.wifiRadios.join(', '))}</span>` : ''}`;
     } else {
       specsBox.hidden = true;
       specsBox.innerHTML = '';
@@ -3262,7 +3369,9 @@ async function openAdd(position, kind, model = null) {
   if (!hasLoaded || $('#new-device').open) return;
   nodePlacement = position;
   if (!modelCatalog.length) await refreshModels();
-  const choice = kind === 'router' ? `model:${model || 'CHR'}` : kind;
+  const choice = kind === 'router'
+    ? `model:${model || 'CHR'}`
+    : (kind === 'qemu' ? `qemu:${model || 'generic-qcow2'}` : (kind === 'device' ? `device:${model}` : kind));
   populateKindSelect(choice);
   setNewKind($('#new-kind').value);
   $('#new-comment').value = '';
@@ -3452,7 +3561,7 @@ $('#new-device-form').addEventListener('submit', async (event) => {
       comment: $('#new-comment').value,
       x: coordinate(nodePlacement.x), y: coordinate(nodePlacement.y),
     };
-    if ((choice.kind === 'router' || choice.kind === 'qemu') && choice.model) payload.model = choice.model;
+    if (['router', 'qemu', 'device'].includes(choice.kind) && choice.model) payload.model = choice.model;
     if ((payload.kind === 'router' || payload.kind === 'qemu') && $('#new-image').value) payload.image = $('#new-image').value;
     if (payload.kind === 'router' && $('#new-config').value) payload.config = $('#new-config').value;
     if (currentGroupId) payload.groupId = currentGroupId;
@@ -5374,4 +5483,387 @@ document.addEventListener('keydown', (event) => {
         .then(() => notify('Кабель восстановлен')).catch(() => {});
     }
   }
+});
+
+// ======================== NetForge Design Mode & CAD Tools ========================
+$('#mode-lab-btn')?.addEventListener('click', () => {
+  uiMode = 'lab';
+  uiModeLockUntil = Date.now() + 4000;
+  syncUiModeClasses();
+  render();
+  void change('/api/lab/mode', 'PATCH', { uiMode: 'lab' }, false).catch(() => {});
+});
+$('#mode-design-btn')?.addEventListener('click', () => {
+  uiMode = 'design';
+  uiModeLockUntil = Date.now() + 4000;
+  syncUiModeClasses();
+  render();
+  void change('/api/lab/mode', 'PATCH', { uiMode: 'design' }, false).catch(() => {});
+});
+
+$('#layer-switch')?.addEventListener('click', (event) => {
+  const btn = event.target.closest('[data-layer]');
+  if (!btn) return;
+  activeLayer = btn.dataset.layer;
+  for (const b of $('#layer-switch').querySelectorAll('.layer-btn')) {
+    b.classList.toggle('is-active', b === btn);
+  }
+  render();
+});
+
+$('#palette-vendor-tabs')?.addEventListener('click', (event) => {
+  const btn = event.target.closest('[data-vendor]');
+  if (!btn) return;
+  paletteVendor = btn.dataset.vendor || 'all';
+  for (const b of $('#palette-vendor-tabs').querySelectorAll('.vendor-tab')) {
+    b.classList.toggle('is-active', b === btn);
+  }
+  renderModelPalette();
+});
+
+// Inspector design handlers (Save CAD passport, PortPlan, CLI Generator, Link Meta)
+$('#inspector')?.addEventListener('click', (event) => {
+  const saveCad = event.target.closest('[data-save-cad]');
+  if (saveCad) {
+    const nid = Number(saveCad.dataset.saveCad);
+    const mgmtIp = $('#cad-mgmt-ip')?.value.trim() || '';
+    const ruRaw = $('#cad-rack-unit')?.value.trim() || '';
+    const payload = { mgmtIp };
+    payload.rackUnit = ruRaw ? Number(ruRaw) : null;
+    void change(`/api/nodes/${nid}/settings`, 'PATCH', payload).then(() => notify('Паспорт сохранён')).catch(() => {});
+    return;
+  }
+  const ppBtn = event.target.closest('[data-open-portplan]');
+  if (ppBtn) {
+    void openPortPlanDialog(Number(ppBtn.dataset.openPortplan));
+    return;
+  }
+  const cliBtn = event.target.closest('[data-open-cligen]');
+  if (cliBtn) {
+    void openCliGenDialog(Number(cliBtn.dataset.openCligen));
+    return;
+  }
+  const linkMetaBtn = event.target.closest('[data-edit-link-meta]');
+  if (linkMetaBtn) {
+    openLinkEditDialog(linkMetaBtn.dataset.editLinkMeta);
+  }
+});
+
+let editingLinkMetaId = null;
+function openLinkEditDialog(linkId) {
+  const link = lab.links.find((l) => l.id === linkId);
+  if (!link) return;
+  editingLinkMetaId = linkId;
+  $('#link-edit-endpoints').textContent = `${portLabel(link.a)} ↔ ${portLabel(link.b)}`;
+  $('#link-media-input').value = link.media || 'auto';
+  $('#link-speed-input').value = link.speedMbps ? String(link.speedMbps) : '';
+  $('#link-label-input').value = link.label || '';
+  $('#link-length-input').value = link.lengthM ?? '';
+  $('#link-lag-input').value = link.lag || '';
+  $('#link-vlans-input').value = link.vlans || '';
+  $('#link-edit-error').hidden = true;
+  $('#link-edit-dialog').showModal();
+}
+
+$('#cancel-link-edit')?.addEventListener('click', () => $('#link-edit-dialog').close());
+$('#link-edit-form')?.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (!editingLinkMetaId) return;
+  const errEl = $('#link-edit-error');
+  errEl.hidden = true;
+  const payload = {
+    media: $('#link-media-input').value,
+    speedMbps: $('#link-speed-input').value ? Number($('#link-speed-input').value) : null,
+    label: $('#link-label-input').value.trim() || null,
+    lengthM: $('#link-length-input').value ? Number($('#link-length-input').value) : null,
+    lag: $('#link-lag-input').value.trim() || null,
+    vlans: $('#link-vlans-input').value.trim() || null,
+  };
+  try {
+    await change(`/api/links/${encodeURIComponent(editingLinkMetaId)}`, 'PATCH', payload, false);
+    $('#link-edit-dialog').close();
+    notify('Параметры кабеля обновлены');
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.hidden = false;
+  }
+});
+
+// BOM Dialog
+let bomData = null;
+let bomActiveTab = 'equipment';
+async function openBomDialog() {
+  const dialog = $('#bom-dialog');
+  $('#bom-body').innerHTML = '<p class="form-note">Расчёт спецификации…</p>';
+  dialog.showModal();
+  try {
+    bomData = await api('/api/design/bom');
+    renderBomTab();
+  } catch (err) {
+    $('#bom-body').innerHTML = `<p class="failure">${escapeText(err.message)}</p>`;
+  }
+}
+
+function renderBomTab() {
+  if (!bomData) return;
+  const body = $('#bom-body');
+  const tot = bomData.totals || {};
+  const headerBar = `<div class="drc-summary">
+    <span class="drc-pill">Устройств: ${tot.devices || 0}</span>
+    <span class="drc-pill">Кабелей: ${tot.links || 0}</span>
+    <span class="drc-pill">Высота: ${tot.rackUnits || 0}U</span>
+    <span class="drc-pill">Мощность: ${tot.powerWatts || 0} Вт</span>
+    <span class="drc-pill ok">PoE-бюджет: ${tot.poeBudgetWatts || 0} Вт</span>
+  </div>`;
+  if (bomActiveTab === 'equipment') {
+    body.innerHTML = headerBar + `<table class="design-table">
+      <thead><tr><th>Вендор</th><th>Модель</th><th>Кол-во</th><th>Порты (зан./всего)</th><th>Высота</th><th>Мощность</th><th>Устройства</th></tr></thead>
+      <tbody>${(bomData.equipment || []).map((e) => `<tr>
+        <td><span class="vendor-badge v-${escapeText(e.vendor)}">${escapeText(e.vendor)}</span></td>
+        <td><strong>${escapeText(e.label)}</strong></td>
+        <td>${e.qty}</td>
+        <td>${e.usedPorts} / ${e.totalPorts}</td>
+        <td>${e.totalRackUnits ? `${e.totalRackUnits}U` : '—'}</td>
+        <td>${e.powerWattsTotal} Вт</td>
+        <td><small>${escapeText(e.nodes.join(', '))}</small></td>
+      </tr>`).join('')}</tbody></table>`;
+  } else if (bomActiveTab === 'transceivers') {
+    const rows = bomData.transceiversAndCables || [];
+    body.innerHTML = headerBar + (rows.length
+      ? `<table class="design-table"><thead><tr><th>Позиция (трансивер / патч-корд / DAC)</th><th>Кол-во</th></tr></thead>
+         <tbody>${rows.map((r) => `<tr><td>${escapeText(r.item)}</td><td><strong>${r.qty}</strong></td></tr>`).join('')}</tbody></table>`
+      : '<p class="form-note">Нет активных кабельных соединений для подбора трансиверов.</p>');
+  } else if (bomActiveTab === 'cables') {
+    const rows = bomData.cableSchedule || [];
+    body.innerHTML = headerBar + `<table class="design-table">
+      <thead><tr><th>Маркировка</th><th>Шкаф А</th><th>Порт А</th><th>Шкаф Б</th><th>Порт Б</th><th>Среда</th><th>Скорость</th><th>Длина</th><th>LAG / VLAN</th></tr></thead>
+      <tbody>${rows.map((r) => `<tr>
+        <td><code>${escapeText(r.label)}</code></td>
+        <td>${escapeText(r.groupA)}</td>
+        <td><strong>${escapeText(r.nodeA)}</strong>:${escapeText(r.portA)}</td>
+        <td>${escapeText(r.groupB)}</td>
+        <td><strong>${escapeText(r.nodeB)}</strong>:${escapeText(r.portB)}</td>
+        <td>${escapeText(r.media)}</td>
+        <td>${r.speedMbps >= 1000 ? `${r.speedMbps / 1000}G` : `${r.speedMbps}M`}</td>
+        <td>${r.lengthM} м</td>
+        <td>${escapeText([r.lag, r.vlans].filter(Boolean).join(' · ') || '—')}</td>
+      </tr>`).join('')}</tbody></table>`;
+  } else {
+    const rows = bomData.ipVlanPlan || [];
+    body.innerHTML = headerBar + (rows.length
+      ? `<table class="design-table"><thead><tr><th>Устройство</th><th>Шкаф / Подкарта</th><th>Mgmt IP</th><th>Mgmt VLAN</th><th>VLANs</th></tr></thead>
+         <tbody>${rows.map((r) => `<tr>
+           <td><strong>${escapeText(r.name)}</strong></td>
+           <td>${escapeText(r.group)}</td>
+           <td><code>${escapeText(r.mgmtIp || '—')}</code></td>
+           <td>${r.mgmtVlan || '—'}</td>
+           <td>${escapeText((r.vlans || []).map((v) => `${v.id}${v.name ? ` (${v.name})` : ''}`).join(', ') || '—')}</td>
+         </tr>`).join('')}</tbody></table>`
+      : '<p class="form-note">Заполните Mgmt IP или VLAN в паспорте устройств, чтобы сформировать IP/VLAN план.</p>');
+  }
+}
+
+$('#bom-button')?.addEventListener('click', () => { void openBomDialog(); });
+$('#bom-tabs')?.addEventListener('click', (event) => {
+  const btn = event.target.closest('[data-bom-tab]');
+  if (!btn) return;
+  bomActiveTab = btn.dataset.bomTab;
+  for (const b of $('#bom-tabs').querySelectorAll('.subtab')) b.classList.toggle('is-active', b === btn);
+  renderBomTab();
+});
+
+// DRC Dialog
+async function openDrcDialog() {
+  const dialog = $('#drc-dialog');
+  $('#drc-body').innerHTML = '<p class="form-note">Проверка проекта…</p>';
+  if (!dialog.open) dialog.showModal();
+  try {
+    const rep = await api('/api/design/audit');
+    const s = rep.summary || {};
+    const pills = `<div class="drc-summary">
+      <span class="drc-pill err">Ошибок: ${s.errors || 0}</span>
+      <span class="drc-pill warn">Предупреждений: ${s.warnings || 0}</span>
+      <span class="drc-pill">Замечаний: ${s.infos || 0}</span>
+      ${!s.total ? '<span class="drc-pill ok">Проект чист: замечаний не найдено</span>' : ''}
+    </div>`;
+    const list = (rep.findings || []).map((f) => `<div class="drc-card sev-${escapeText(f.severity)}">
+      <strong>${escapeText(f.title)}</strong>
+      <p class="form-note" style="margin:3px 0 0">${escapeText(f.detail)}</p>
+    </div>`).join('');
+    $('#drc-body').innerHTML = pills + (list || '<p class="form-note">Все физические интерфейсы, PoE-бюджеты и стойки согласованы.</p>');
+  } catch (err) {
+    $('#drc-body').innerHTML = `<p class="failure">${escapeText(err.message)}</p>`;
+  }
+}
+$('#drc-button')?.addEventListener('click', () => { void openDrcDialog(); });
+$('#drc-refresh')?.addEventListener('click', () => { void openDrcDialog(); });
+
+// Rack 42U Elevation Dialog
+function openRackDialog() {
+  const dialog = $('#rack-dialog');
+  const select = $('#rack-group-select');
+  const groups = lab.groups || [];
+  if (!groups.length) {
+    select.replaceChildren(new Option('Корень (все стоечные устройства)', '__root__'));
+  } else {
+    const opts = groups.map((g) => new Option(`${g.name} (${g.rackUnits || 42}U)`, g.id));
+    opts.push(new Option('Вне шкафов (Корень)', '__root__'));
+    select.replaceChildren(...opts);
+  }
+  renderRackCabinet();
+  if (!dialog.open) dialog.showModal();
+}
+
+function renderRackCabinet() {
+  const gid = $('#rack-group-select').value;
+  const grp = (lab.groups || []).find((g) => g.id === gid);
+  const capU = grp?.rackUnits || 42;
+  const members = lab.nodes.filter((n) => (gid === '__root__' ? !n.groupId : n.groupId === gid));
+  const slotMap = new Map();
+  const unplaced = [];
+  let nextAutoTop = capU;
+  for (const m of members) {
+    const prof = modelById(m.model) || m.modelInfo || {};
+    const hw = prof.hardware || {};
+    const u = hw.rackUnits ?? (['router', 'switch', 'device'].includes(kindOf(m)) ? 1 : 0);
+    if (u <= 0) continue;
+    let startU = m.rackUnit;
+    if (!startU) {
+      while (nextAutoTop - u + 1 >= 1 && [...Array(u)].some((_, i) => slotMap.has(nextAutoTop - i))) nextAutoTop -= 1;
+      startU = Math.max(1, nextAutoTop - u + 1);
+    }
+    if (startU < 1 || startU + u - 1 > capU) {
+      unplaced.push(m);
+      continue;
+    }
+    for (let i = 0; i < u; i += 1) {
+      slotMap.set(startU + i, { node: m, hw, isHead: i === u - 1 });
+    }
+  }
+  let usedU = 0;
+  let totalW = 0;
+  let upsW = 0;
+  for (const m of members) {
+    const hw = (modelById(m.model) || m.modelInfo || {}).hardware || {};
+    usedU += hw.rackUnits || 0;
+    const pw = hw.powerWatts || 0;
+    if (pw < 0) upsW += Math.abs(pw);
+    else totalW += pw;
+  }
+  let rowsHtml = '';
+  for (let u = capU; u >= 1; u -= 1) {
+    const item = slotMap.get(u);
+    if (item) {
+      const roleCls = item.hw.role === 'ups' ? 'is-ups' : (item.hw.role === 'patch-panel' ? 'is-patch' : 'is-filled');
+      const label = item.isHead ? `${escapeText(item.node.name)} <small style="opacity:.8">(${escapeText(item.node.model || kindOf(item.node))})</small>` : `↳ ${escapeText(item.node.name)}`;
+      const right = item.isHead ? `<small>${escapeText(item.node.mgmtIp || `${item.node.ports.length}п`)}</small>` : '';
+      rowsHtml += `<div class="rack-u-num">${u}U</div><div class="rack-u-slot ${roleCls}"><span>${label}</span>${right}</div>`;
+    } else {
+      rowsHtml += `<div class="rack-u-num">${u}U</div><div class="rack-u-slot is-empty">Свободно</div>`;
+    }
+  }
+  $('#rack-body').innerHTML = `<div class="drc-summary">
+    <span class="drc-pill">Занято: ${usedU} / ${capU}U</span>
+    <span class="drc-pill">Потребление: ${totalW} Вт</span>
+    ${upsW ? `<span class="drc-pill ok">ИБП: ${upsW} Вт</span>` : ''}
+  </div>
+  ${unplaced.length ? `<p class="form-error">Не поместились: ${escapeText(unplaced.map((n) => n.name).join(', '))}</p>` : ''}
+  <div class="rack-cabinet">${rowsHtml}</div>`;
+}
+$('#rack-button')?.addEventListener('click', () => openRackDialog());
+$('#rack-group-select')?.addEventListener('change', () => renderRackCabinet());
+
+// Port Plan Matrix Dialog
+let portPlanNodeId = null;
+async function openPortPlanDialog(nodeId) {
+  const node = nodeById(nodeId);
+  if (!node) return;
+  portPlanNodeId = nodeId;
+  $('#portplan-title').textContent = `${node.name} · Матрица портов и VLAN`;
+  const plan = node.portPlan || {};
+  const rows = node.ports.map((p) => {
+    const pe = plan[String(p)] || {};
+    const link = linkAt([node.id, p]);
+    const peer = link && farPort(link, [node.id, p]);
+    const peerTxt = peer ? portLabel(peer) : 'Свободен';
+    const mode = pe.mode || 'access';
+    return `<tr data-pp-port="${p}">
+      <td><code>${escapeText(portName(node, p))}</code></td>
+      <td><small>${escapeText(peerTxt)}</small></td>
+      <td><select class="pp-mode">
+        <option value="access" ${mode === 'access' ? 'selected' : ''}>Access</option>
+        <option value="trunk" ${mode === 'trunk' ? 'selected' : ''}>Trunk</option>
+        <option value="lacp" ${mode === 'lacp' ? 'selected' : ''}>LACP</option>
+        <option value="routed" ${mode === 'routed' ? 'selected' : ''}>Routed</option>
+      </select></td>
+      <td><input class="pp-pvid" type="number" min="1" max="4094" value="${pe.pvid || ''}" placeholder="1"></td>
+      <td><input class="pp-vlans" value="${escapeText((pe.vlans || []).join(','))}" placeholder="10,20,99"></td>
+      <td><input class="pp-lag" value="${escapeText(pe.lag || '')}" placeholder="Po1"></td>
+      <td><input class="pp-desc" value="${escapeText(pe.desc || '')}" placeholder="Комментарий"></td>
+    </tr>`;
+  }).join('');
+  $('#portplan-body').innerHTML = `<table class="design-table">
+    <thead><tr><th>Порт</th><th>Сосед</th><th>Режим</th><th>PVID</th><th>Tagged VLANs</th><th>LAG</th><th>Описание</th></tr></thead>
+    <tbody>${rows}</tbody></table>`;
+  $('#portplan-dialog').showModal();
+}
+
+$('#portplan-save')?.addEventListener('click', async () => {
+  if (!portPlanNodeId) return;
+  const plan = {};
+  for (const row of $('#portplan-body').querySelectorAll('tr[data-pp-port]')) {
+    const p = row.dataset.ppPort;
+    const mode = row.querySelector('.pp-mode').value;
+    const pvidVal = row.querySelector('.pp-pvid').value.trim();
+    const vlansVal = row.querySelector('.pp-vlans').value.trim();
+    const lagVal = row.querySelector('.pp-lag').value.trim();
+    const descVal = row.querySelector('.pp-desc').value.trim();
+    if (pvidVal || vlansVal || lagVal || descVal || mode !== 'access') {
+      plan[p] = {
+        mode,
+        pvid: pvidVal ? Number(pvidVal) : null,
+        vlans: vlansVal,
+        lag: lagVal,
+        desc: descVal,
+      };
+    }
+  }
+  try {
+    await change(`/api/nodes/${portPlanNodeId}/settings`, 'PATCH', { portPlan: plan });
+    $('#portplan-dialog').close();
+    notify('Матрица портов сохранена');
+  } catch {
+    // notified by change()
+  }
+});
+
+// CLI Config Generator Dialog
+let lastGeneratedCli = null;
+async function openCliGenDialog(nodeId) {
+  const node = nodeById(nodeId);
+  if (!node) return;
+  $('#cli-gen-title').textContent = `${node.name} · Стартовый CLI-конфиг`;
+  $('#cli-gen-body').innerHTML = '<p class="form-note">Генерация конфигурации…</p>';
+  $('#cli-gen-apply-chr').hidden = true;
+  $('#cli-gen-dialog').showModal();
+  try {
+    lastGeneratedCli = await api(`/api/nodes/${nodeId}/generate-config`);
+    $('#cli-gen-apply-chr').hidden = !(kindOf(node) === 'router' && lastGeneratedCli.format === 'mikrotik-rsc');
+    $('#cli-gen-apply-chr').dataset.nodeId = String(nodeId);
+    $('#cli-gen-body').innerHTML = `<p class="form-note">Формат: <code>${escapeText(lastGeneratedCli.format)}</code> · Вендор: <strong>${escapeText(lastGeneratedCli.vendor)}</strong></p>
+      <pre class="diff-view" style="margin-top:8px">${escapeText(lastGeneratedCli.config)}</pre>`;
+  } catch (err) {
+    $('#cli-gen-body').innerHTML = `<p class="failure">${escapeText(err.message)}</p>`;
+  }
+}
+
+$('#cli-gen-copy')?.addEventListener('click', () => {
+  if (lastGeneratedCli?.config) void copyText(lastGeneratedCli.config, 'Конфигурация скопирована');
+});
+
+$('#cli-gen-apply-chr')?.addEventListener('click', async () => {
+  const nid = Number($('#cli-gen-apply-chr').dataset.nodeId);
+  if (!nid || !lastGeneratedCli?.config) return;
+  await change(`/api/nodes/${nid}/settings`, 'PATCH', { script: lastGeneratedCli.config });
+  notify('Конфигурация записана в скрипт запуска CHR');
 });

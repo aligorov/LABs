@@ -34,6 +34,15 @@ from archive_store import (MAX_ARCHIVE, MAX_GRAPH, RESTORE, ArchiveError, config
                            read_json as archive_json, recover_restore, stage_archive, sync_directory)
 from auditor import apply_vlan_fix, run_failover_test, run_network_audit
 from capsman import apply_wifi_action, get_wifi_state
+from design_catalog import DESIGN_MODELS
+from design_engine import (
+    build_design_bom,
+    generate_node_cli,
+    resolve_model_profile,
+    run_design_audit,
+    validate_design_link_fields,
+    validate_design_node_fields,
+)
 from fabric import PC_NETWORK, Fabric, TestPc
 from gateway_bridge import GatewayBridge
 from images import IMAGE_ID_RE, ImageError, ImageManager, detect_disk_format
@@ -53,7 +62,7 @@ MAX_DEVICES = 64
 MAX_SLOTS = 254
 MAX_COORD = 16384
 MAX_PORTS = 54
-PORT_NAME_RE = re.compile(r'^[A-Za-z0-9._-]{1,32}$')
+PORT_NAME_RE = re.compile(r'^[A-Za-z0-9._/+ -]{1,32}$')
 VALID_RAM = (128, 256, 512, 1024, 2048, 4096)
 VALID_CPUS = (1, 2, 4)
 MAX_SCRIPT = 65536
@@ -61,7 +70,7 @@ MAX_JSON = 32768
 # A single byte can take six JSON bytes (for example, an escaped newline).
 MAX_SETTINGS_JSON = MAX_JSON + 6 * MAX_SCRIPT
 MAX_COMMENT = 500
-KINDS = ('router', 'switch', 'nat', 'pc', 'qemu')
+KINDS = ('router', 'switch', 'nat', 'pc', 'qemu', 'device')
 SINGLE_PORT = ('nat',)
 STARTABLE = ('router', 'pc', 'qemu')
 FOLDER_NAME = re.compile(r'[\w][\w .-]{0,59}')
@@ -206,8 +215,15 @@ def archive_graph(data):
         node = {'id': slot, 'name': name, 'kind': kind, 'ports': sorted(ports), 'x': x, 'y': y}
         if 'comment' in source:
             node['comment'] = validate_comment(source['comment'])
-        if 'model' in source and (source['model'] in MIKROTIK_MODELS or source['model'] in VENDOR_MODELS):
+        if 'model' in source and (source['model'] in MIKROTIK_MODELS or source['model'] in VENDOR_MODELS or source['model'] in DESIGN_MODELS):
             node['model'] = source['model']
+        try:
+            design_fields = validate_design_node_fields(source, node['ports'])
+        except ValueError as exc:
+            raise ArchiveError(str(exc)) from exc
+        for dk, dv in design_fields.items():
+            if dv is not None:
+                node[dk] = dv
         if kind == 'qemu':
             if 'image' in source and source['image'] is not None:
                 image = source['image']
@@ -284,6 +300,13 @@ def archive_graph(data):
             item['jitterMs'] = link['jitterMs']
         if isinstance(link.get('lossPct'), (int, float)) and 0 < link['lossPct'] <= 100:
             item['lossPct'] = float(link['lossPct'])
+        try:
+            link_design = validate_design_link_fields(link)
+        except ValueError as exc:
+            raise ArchiveError(str(exc)) from exc
+        for lk, lv in link_design.items():
+            if lv is not None and lv != 'auto':
+                item[lk] = lv
         links.append(item)
     groups, group_ids = [], set()
     raw_groups = data.get('groups', [])
@@ -310,6 +333,10 @@ def archive_graph(data):
             item['parentGroupId'] = pg
         if grp.get('expanded') is True:
             item['expanded'] = True
+        if type(grp.get('rackUnits')) is int and 12 <= grp['rackUnits'] <= 52:
+            item['rackUnits'] = grp['rackUnits']
+        if grp.get('kind') in ('submap', 'rack', 'building'):
+            item['kind'] = grp['kind']
         group_ids.add(gid)
         groups.append(item)
     for node in nodes.values():
@@ -332,7 +359,10 @@ def archive_graph(data):
                     nitem['color'] = note['color']
                 note_ids.add(nid)
                 notes.append(nitem)
-    return {'nodes': list(nodes.values()), 'links': links, 'groups': groups, 'notes': notes, 'next_id': next_id}
+    out = {'nodes': list(nodes.values()), 'links': links, 'groups': groups, 'notes': notes, 'next_id': next_id}
+    if data.get('uiMode') in ('lab', 'design'):
+        out['uiMode'] = data['uiMode']
+    return out
 
 
 class Lab:
@@ -413,9 +443,52 @@ class Lab:
             }
             for link in self.graph['links'] if not link.get('disabled')
         }
-        switches = {node['id']: node['ports'] for node in self.graph['nodes'] if node.get('kind') == 'switch'}
+        switches = {}
+        switch_port_plans = {}
+        for node in self.graph['nodes']:
+            kind = node.get('kind')
+            if kind == 'switch':
+                switches[node['id']] = node['ports']
+            elif kind == 'device':
+                role = (resolve_model_profile(node).get('hardware') or {}).get('role')
+                if role in ('switch', 'patch-panel'):
+                    switches[node['id']] = node['ports']
+                    for p_str, p_entry in (node.get('portPlan') or {}).items():
+                        if str(p_str).isdigit():
+                            switch_port_plans[(node['id'], int(p_str))] = p_entry
         clouds = {node['id']: self.path(node['id'], 'qmp') for node in self.graph['nodes'] if node.get('kind') == 'nat'}
-        self.fabric.call(self.fabric.patch(links, switches, clouds, link_meta=link_meta))
+        self.fabric.call(self.fabric.patch(links, switches, clouds, link_meta=link_meta, switch_port_plans=switch_port_plans))
+
+    def set_ui_mode(self, mode):
+        if mode not in ('lab', 'design'):
+            raise RequestError('Режим должен быть lab или design')
+        with self.lock:
+            self.commit({**self.graph, 'uiMode': mode})
+
+    def update_link_meta(self, link_id, data):
+        with self.lock:
+            links = self.graph['links']
+            found = False
+            new_links = []
+            try:
+                updates = validate_design_link_fields(data)
+            except ValueError as exc:
+                raise RequestError(str(exc)) from exc
+            for link in links:
+                if link['id'] == link_id:
+                    found = True
+                    updated = dict(link)
+                    for k, v in updates.items():
+                        if v is None or v == 'auto':
+                            updated.pop(k, None)
+                        else:
+                            updated[k] = v
+                    new_links.append(updated)
+                else:
+                    new_links.append(link)
+            if not found:
+                raise RequestError('Соединение не найдено', 404)
+            self.commit({**self.graph, 'links': new_links})
 
     def update_link_state(self, link_id, data):
         with self.lock:
@@ -482,7 +555,7 @@ class Lab:
                     if run.process and run.process.poll() is None and not run.cancelled.is_set()
                 }
                 nat = self.fabric.call(self.fabric.nat_status())
-                attached = slots | {node['id'] for node in self.graph['nodes'] if node.get('kind') == 'switch'}
+                attached = slots | {node['id'] for node in self.graph['nodes'] if node.get('kind') in ('switch', 'device')}
                 attached.update(slot for slot, status in nat.items() if status == 'running')
                 wired = {
                     tuple(endpoint) for link in self.graph['links']
@@ -818,6 +891,12 @@ class Lab:
                 profile = VENDOR_MODELS[model_id]
                 if 'ports' not in data:
                     ports = profile['ports']
+            if kind == 'device':
+                if not isinstance(model_id, str) or model_id not in DESIGN_MODELS:
+                    raise RequestError('Неизвестная модель оборудования в каталоге')
+                profile = DESIGN_MODELS[model_id]
+                if 'ports' not in data:
+                    ports = profile['ports']
             if type(ports) is not int or not 1 <= ports <= MAX_PORTS:
                 raise RequestError(f'Выберите от 1 до {MAX_PORTS} портов')
             if kind == 'pc' and not 1 <= ports <= 4:
@@ -876,6 +955,17 @@ class Lab:
                     node['nicDriver'] = profile['nicDriver']
                 if not data.get('portNames') and ports == profile['ports']:
                     node['portNames'] = dict(profile['portNames'])
+            if kind == 'device':
+                node['model'] = model_id
+                if not data.get('portNames') and ports == profile['ports']:
+                    node['portNames'] = dict(profile['portNames'])
+            try:
+                design_fields = validate_design_node_fields(data, node['ports'])
+            except ValueError as exc:
+                raise RequestError(str(exc)) from exc
+            for dk, dv in design_fields.items():
+                if dv is not None:
+                    node[dk] = dv
                 node['ram'] = data['ram'] if data.get('ram') in VALID_RAM else profile.get('defaultRam', 512)
                 node['cpus'] = data['cpus'] if data.get('cpus') in VALID_CPUS else profile.get('defaultCpus', 1)
                 requested_img = data.get('image')
@@ -1028,9 +1118,18 @@ class Lab:
                     if data['cpus'] not in VALID_CPUS:
                         raise RequestError(f'Допустимое число vCPU: {VALID_CPUS}')
                     updated['cpus'] = data['cpus']
+            try:
+                design_fields = validate_design_node_fields(data, updated['ports'])
+            except ValueError as exc:
+                raise RequestError(str(exc)) from exc
+            for dk, dv in design_fields.items():
+                if dv is None:
+                    updated.pop(dk, None)
+                else:
+                    updated[dk] = dv
             nodes = [updated if item['id'] == slot else item for item in self.graph['nodes']]
             self.commit({**self.graph, 'nodes': nodes})
-            if node.get('kind') == 'switch' and 'ports' in data:
+            if (node.get('kind') in ('switch', 'device') and ('ports' in data or 'portPlan' in data)):
                 self.patch_fabric()
 
     def delete_nodes(self, slots):
@@ -1114,6 +1213,13 @@ class Lab:
                     updated['expanded'] = True
                 else:
                     updated.pop('expanded', None)
+            if 'rackUnits' in data:
+                ru = data['rackUnits']
+                if type(ru) is not int or not 12 <= ru <= 52:
+                    raise RequestError('Высота шкафа должна быть от 12 до 52U')
+                updated['rackUnits'] = ru
+            if 'kind' in data and data['kind'] in ('submap', 'rack', 'building'):
+                updated['kind'] = data['kind']
             if 'parentGroupId' in data:
                 pg = data['parentGroupId'] or None
                 if pg is None:
@@ -1370,6 +1476,14 @@ class Lab:
                         result.update(subnet=f'10.78.{slot}.0/24', gateway=f'10.78.{slot}.2')
                         if status == 'error':
                             result['error'] = 'Не удалось запустить выход через NAT'
+                    elif kind == 'device':
+                        m = DESIGN_MODELS.get(result.get('model') or '')
+                        if m:
+                            result['modelInfo'] = {
+                                'label': m['label'], 'note': m['note'], 'specs': m.get('specs'),
+                                'category': m.get('category', ''), 'vendor': m.get('vendor', 'infra'),
+                                'hardware': m.get('hardware'),
+                            }
                     nodes.append(result)
                     continue
                 run = self.runs.get(slot)
@@ -1413,7 +1527,8 @@ class Lab:
             captures = self.fabric.call(self.fabric.capture_status())
             link_stats = self.fabric.call(self.fabric.link_stats_status())
             return {'nodes': nodes, 'links': self.graph['links'], 'groups': list(self.graph.get('groups', [])),
-                    'notes': list(self.graph.get('notes', [])), 'captures': captures, 'linkStats': link_stats}
+                    'notes': list(self.graph.get('notes', [])), 'uiMode': self.graph.get('uiMode', 'lab'),
+                    'captures': captures, 'linkStats': link_stats}
 
     def credentials(self, slot):
         with self.lock:
@@ -2614,7 +2729,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_reply({'configs': lab.list_configs()})
                 return
             if path == '/api/models' and method == 'GET':
-                self.json_reply({'models': list(MIKROTIK_MODELS.values()), 'vendorModels': list(VENDOR_MODELS.values())})
+                self.json_reply({
+                    'models': list(MIKROTIK_MODELS.values()),
+                    'vendorModels': list(VENDOR_MODELS.values()),
+                    'designModels': list(DESIGN_MODELS.values()),
+                })
                 return
             if path == '/api/images' or path.startswith('/api/images/'):
                 self.images_request(lab, path, method)
@@ -2631,6 +2750,27 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if path == '/api/lab/audit':
                     self.json_reply(run_network_audit(lab))
+                    return
+                if path == '/api/design/audit':
+                    self.json_reply(run_design_audit(lab.graph))
+                    return
+                if path == '/api/design/bom':
+                    bom = build_design_bom(lab.graph)
+                    fmt = parse_qs(urlsplit(self.path).query).get('format', ['json'])[0]
+                    if fmt == 'csv':
+                        raw = bom['cablesCsv'].encode('utf-8-sig')
+                        self.send_headers(len(raw), 'text/csv; charset=utf-8', attachment='cable-schedule.csv')
+                        self.wfile.write(raw)
+                        return
+                    self.json_reply(bom)
+                    return
+                gen_match = re.fullmatch(r'/api/nodes/(\d+)/generate-config', path)
+                if gen_match:
+                    try:
+                        res = generate_node_cli(lab.graph, int(gen_match[1]))
+                    except ValueError as exc:
+                        raise RequestError(str(exc), 404) from exc
+                    self.json_reply(res)
                     return
                 if path == '/api/lab/diff':
                     qs = parse_qs(urlsplit(self.path).query)
@@ -2710,6 +2850,8 @@ class Handler(BaseHTTPRequestHandler):
             action = re.fullmatch(r'/api/lab/(start|stop)', path)
             if method == 'POST' and path == '/api/nodes':
                 lab.add_node(data)
+            elif method == 'PATCH' and path == '/api/lab/mode':
+                lab.set_ui_mode(data.get('uiMode'))
             elif method == 'POST' and path == '/api/lab/audit':
                 self.json_reply(run_network_audit(lab))
                 return
@@ -2765,6 +2907,8 @@ class Handler(BaseHTTPRequestHandler):
                 lab.update_link(link[1], delete=True)
             elif method == 'PATCH' and link and link[2] == 'state':
                 lab.update_link_state(link[1], data)
+            elif method == 'PATCH' and link and link[2] is None:
+                lab.update_link_meta(link[1], data)
             elif method == 'POST' and link and link[2] == 'pcap':
                 link_id = link[1]
                 target_link = next((l for l in lab.graph['links'] if l['id'] == link_id), None)

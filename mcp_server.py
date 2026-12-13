@@ -15,6 +15,7 @@ import urllib.request
 
 from auditor import run_failover_test, run_network_audit
 from capsman import apply_wifi_action, get_wifi_state
+from design_engine import build_design_bom, generate_node_cli, run_design_audit
 from lab_store import LabStore, legacy_json
 from rsc_adapt import adapt_rsc_for_chr
 
@@ -142,6 +143,28 @@ TOOLS = [
                 'params': {'type': 'object', 'description': 'Optional RouterOS attributes matching official /interface/wifi docs'},
             },
             'required': ['router', 'action'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'lab_design_audit',
+        'description': 'Run static CAD/DRC audit over the topology: checks physical port compatibility (SFP+/RJ45/QSFP), speed bottlenecks, PoE switch budgets, rack unit collisions/capacity, UPS load, and VLAN symmetry.',
+        'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False},
+    },
+    {
+        'name': 'lab_design_bom',
+        'description': 'Generate Bill of Materials (equipment counts, SFP/DAC transceivers, patch cords), cable schedule, and IP/VLAN plan from the current topology.',
+        'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False},
+    },
+    {
+        'name': 'lab_generate_vendor_cli',
+        'description': 'Generate starter CLI config or port matrix for a node (Eltex MES/ESR, TP-Link JetStream, Ubiquiti UniFi, MikroTik RouterOS) from its portPlan, VLANs, and connected neighbors.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'node': {'type': ['string', 'integer'], 'description': 'Node name or numeric slot ID'},
+            },
+            'required': ['node'],
             'additionalProperties': False,
         },
     },
@@ -662,6 +685,16 @@ class McpServer:
                     return self._text_result(get_wifi_state(self._rest_call, node['id'], user, pw))
                 payload = {'action': action, **(args.get('params') or {})}
                 return self._text_result(apply_wifi_action(self._rest_call, node['id'], user, pw, payload))
+
+            if name == 'lab_design_audit':
+                return self._text_result(run_design_audit(self.lab.graph))
+
+            if name == 'lab_design_bom':
+                return self._text_result(build_design_bom(self.lab.graph))
+
+            if name == 'lab_generate_vendor_cli':
+                node = self._resolve_node(args.get('node'))
+                return self._text_result(generate_node_cli(self.lab.graph, node['id']))
 
             if name == 'mikrotik_list_routers':
                 snapshot = self.lab.snapshot()

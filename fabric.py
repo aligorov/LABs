@@ -451,13 +451,14 @@ class Fabric:
         self.captures = {}
         self.endpoint_links = {}
         self.impairments = {}
+        self.port_vlan_policies = {}
         self.stats = {}
         self.last_delivery = {}
 
     def call(self, operation):
         return asyncio.run_coroutine_threadsafe(operation, self.loop).result(timeout=10)
 
-    async def patch(self, links, switches, clouds, link_meta=None):
+    async def patch(self, links, switches, clouds, link_meta=None, switch_port_plans=None):
         # A chain of software switches is one Ethernet domain. Collapsing it
         # also prevents a redundant virtual cable from circulating frames.
         components = {}
@@ -478,6 +479,14 @@ class Fabric:
                 domain = frozenset(member for member in members if member[0] not in switches)
                 self.domains.update(dict.fromkeys(domain, domain))
         self.learned.clear()
+
+        self.port_vlan_policies = {}
+        if switch_port_plans:
+            for first, second in links:
+                if first in switch_port_plans and second[0] not in switches:
+                    self.port_vlan_policies[second] = switch_port_plans[first]
+                if second in switch_port_plans and first[0] not in switches:
+                    self.port_vlan_policies[first] = switch_port_plans[second]
 
         self.endpoint_links = {}
         self.impairments = {}
@@ -575,18 +584,45 @@ class Fabric:
         src_lid = self.endpoint_links.get(local)
         recorded_lids = set()
         now_m = time.monotonic()
+        in_pol = self.port_vlan_policies.get(local) if self.port_vlan_policies else None
+        is_tagged = len(frame) >= 18 and frame[12:14] in (b'\x81\x00', b'\x88\xa8')
+        frame_vid = (int.from_bytes(frame[14:16], 'big') & 0x0FFF) if is_tagged else None
+        effective_vid = frame_vid
+        if not is_tagged and in_pol and in_pol.get('pvid'):
+            effective_vid = int(in_pol['pvid'])
+        elif is_tagged and in_pol:
+            allowed_in = set(in_pol.get('vlans') or []) | ({in_pol['pvid']} if in_pol.get('pvid') else set())
+            if allowed_in and frame_vid not in allowed_in:
+                return
+
         for endpoint in destinations:
+            out_frame = frame
+            out_header = header
+            if self.port_vlan_policies and effective_vid is not None:
+                out_pol = self.port_vlan_policies.get(endpoint)
+                if out_pol:
+                    allowed_out = set(out_pol.get('vlans') or []) | ({out_pol['pvid']} if out_pol.get('pvid') else set())
+                    if allowed_out and effective_vid not in allowed_out:
+                        continue
+                    if out_pol.get('mode') == 'access' and is_tagged and out_pol.get('pvid') == effective_vid:
+                        out_frame = frame[:12] + frame[16:]
+                        out_header = len(out_frame).to_bytes(4, 'big')
+                    elif out_pol.get('mode') == 'trunk' and not is_tagged and out_pol.get('pvid') != effective_vid:
+                        tci = (effective_vid & 0x0FFF).to_bytes(2, 'big')
+                        out_frame = frame[:12] + b'\x81\x00' + tci + frame[12:]
+                        out_header = len(out_frame).to_bytes(4, 'big')
+
             lid = src_lid or self.endpoint_links.get(endpoint)
             imp = self.impairments.get(lid) if lid else None
             if imp:
                 loss = imp.get('lossPct', 0.0)
                 if loss > 0 and random.random() * 100.0 < loss:
                     if lid and lid not in recorded_lids:
-                        self._record_link_traffic(lid, len(frame), dropped=True)
+                        self._record_link_traffic(lid, len(out_frame), dropped=True)
                         recorded_lids.add(lid)
                     continue
                 if lid and lid not in recorded_lids:
-                    self._record_link_traffic(lid, len(frame), dropped=False)
+                    self._record_link_traffic(lid, len(out_frame), dropped=False)
                     recorded_lids.add(lid)
                 delay_ms = imp.get('delayMs', 0)
                 jitter_ms = imp.get('jitterMs', 0)
@@ -597,12 +633,12 @@ class Fabric:
                     if jitter_ms == 0:
                         deliver_at = max(deliver_at, self.last_delivery.get(endpoint, 0.0))
                     self.last_delivery[endpoint] = deliver_at
-                    self.loop.call_later(max(0.0, deliver_at - now_m), self._deliver_frame, endpoint, header, frame)
+                    self.loop.call_later(max(0.0, deliver_at - now_m), self._deliver_frame, endpoint, out_header, out_frame)
                     continue
             elif lid and lid not in recorded_lids:
-                self._record_link_traffic(lid, len(frame), dropped=False)
+                self._record_link_traffic(lid, len(out_frame), dropped=False)
                 recorded_lids.add(lid)
-            self._deliver_frame(endpoint, header, frame)
+            self._deliver_frame(endpoint, out_header, out_frame)
 
         if self.captures:
             now_wall = time.time()
