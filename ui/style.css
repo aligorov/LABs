@@ -852,3 +852,59 @@ body.is-design-mode .statusbar .status-dot { background: #0284c7; }
 .rack-u-slot.is-ups { background: #3b2714; color: #ffd699; }
 .rack-u-slot.is-patch { background: #192d38; color: #9ad8e8; }
 
+/* --- Auth Screen, Guest Share Bar, Account & AI Chat --- */
+.auth-screen {
+  position: fixed; inset: 0; z-index: 9999; display: flex; align-items: center; justify-content: center;
+  background: radial-gradient(circle at 20% 20%, #0f2938 0%, #091720 65%, #061017 100%);
+  padding: 20px;
+}
+.auth-screen[hidden] { display: none !important; }
+.auth-card {
+  width: min(410px, 94vw); background: #fff; border-radius: 14px; padding: 26px 28px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, .45); border: 1px solid rgba(255, 255, 255, .12);
+}
+.auth-logo { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; }
+.auth-logo h1 { margin: 0; font-size: 20px; color: #0f2938; }
+.auth-logo p { margin: 2px 0 0; font-size: 12.5px; color: #597083; }
+.auth-card form { display: flex; flex-direction: column; gap: 12px; }
+.auth-card label { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; font-weight: 600; color: #243b4e; }
+.auth-card input { padding: 9px 10px; border: 1px solid #cbd6e2; border-radius: 8px; font-size: 13.5px; }
+
+.share-guest-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 8px 16px; background: linear-gradient(90deg, #0b4f6c, #0d9488); color: #fff; font-size: 13px; font-weight: 600;
+}
+.share-guest-bar[hidden] { display: none !important; }
+body.is-guest-share .topbar { display: none !important; }
+body.is-guest-share .inventory-top { display: none !important; }
+body.is-guest-share #add-node, body.is-guest-share #add-group, body.is-guest-share #add-note, body.is-guest-share #auto-layout { display: none !important; }
+body.role-viewer .engineer-only, body.role-viewer .operator-only { display: none !important; }
+body.role-operator .engineer-only { display: none !important; }
+
+.account-btn { max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-settings-box {
+  background: #f5f8fb; border: 1px solid #dce5ee; border-radius: 10px; padding: 10px 12px; margin-bottom: 10px;
+}
+.ai-settings-box summary { cursor: pointer; font-weight: 600; font-size: 13px; color: #193447; }
+.ai-quick-prompts { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.ai-chat-box {
+  border: 1px solid #d7e1eb; border-radius: 10px; background: #fbfdff; padding: 12px;
+  min-height: 220px; max-height: 360px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px;
+}
+.ai-msg { padding: 9px 12px; border-radius: 10px; font-size: 13px; line-height: 1.48; white-space: pre-wrap; word-break: break-word; }
+.ai-msg.user { align-self: flex-end; max-width: 82%; background: #0f2938; color: #fff; }
+.ai-msg.assistant { align-self: flex-start; max-width: 92%; background: #eef4f9; color: #162b3a; border: 1px solid #dce6f0; }
+.ai-tools-log { font-size: 11px; color: #0369a1; margin-top: 4px; font-family: ui-monospace, Consolas, monospace; }
+.ai-chat-input-row { display: flex; gap: 8px; margin-top: 10px; }
+.ai-chat-input-row input { flex: 1; padding: 9px 11px; border: 1px solid #c7d4e0; border-radius: 8px; font-size: 13px; }
+.comment-card {
+  border: 1px solid #dce5ee; border-radius: 9px; padding: 10px 12px; margin-bottom: 8px; background: #fff;
+}
+.comment-card.is-resolved { opacity: .65; background: #f6faf8; border-color: #c2e5d4; }
+.topbar { height: auto !important; min-height: 54px; flex-wrap: wrap; row-gap: 6px; padding-top: 6px; padding-bottom: 6px; }
+.brand { flex-wrap: wrap; row-gap: 4px; }
+.top-actions { flex-wrap: wrap; gap: 6px; }
+#guest-comment-form label { display: flex; flex-direction: column; gap: 4px; width: 100%; }
+#guest-comment-form textarea { width: 100%; box-sizing: border-box; }
+
+

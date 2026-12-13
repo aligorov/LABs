@@ -53,6 +53,10 @@
         <button type="button" id="mode-lab-btn" class="mode-btn is-active" data-ui-mode="lab" title="Режим запуска ВМ (QEMU/KVM, консоли, трафик)">⚡ Эмуляция</button>
         <button type="button" id="mode-design-btn" class="mode-btn" data-ui-mode="design" title="Режим проектирования сетей: L1/L2/L3 слои, Eltex/UniFi/TP-Link, стойки 42U, BOM и DRC">📐 Проектирование</button>
       </div>
+      <div id="workspace-switch" class="mode-switch" role="group" aria-label="Рабочее пространство" hidden>
+        <button type="button" id="ws-shared-btn" class="mode-btn is-active" data-ws-scope="shared" title="Общий командный стенд">🌐 Общий</button>
+        <button type="button" id="ws-personal-btn" class="mode-btn" data-ws-scope="personal" title="Ваш личный изолированный граф">👤 Мой граф</button>
+      </div>
       <span id="lab-health-pill" class="health-pill" title="Состояние стенда"></span>
     </div>
     <div class="top-actions">
@@ -63,12 +67,24 @@
       <button id="diff-button" class="button secondary lab-only" title="Сравнить конфигурации двух роутеров (.rsc Diff)"><svg><use href="#i-edit"></use></svg>Diff конфигов</button>
       <button id="capsman-button" class="button secondary lab-only"><svg><use href="#i-wifi"></use></svg>Wi-Fi / CAPsMAN</button>
       <button id="images-button" class="button secondary lab-only"><svg><use href="#i-archive"></use></svg>Прошивки</button>
-      <button id="mcp-button" class="button secondary"><svg><use href="#i-terminal"></use></svg>MCP / ИИ</button>
+      <button id="mcp-button" class="button secondary"><svg><use href="#i-terminal"></use></svg>ИИ / MCP</button>
+      <button id="share-button" class="button secondary" title="Поделиться схемой по ссылке для просмотра и замечаний"><svg><use href="#i-link"></use></svg>Поделиться</button>
       <button id="configurations" class="button secondary" disabled><svg><use href="#i-archive"></use></svg>Проекты</button>
       <button id="stop-all" class="button secondary lab-only" disabled><svg><use href="#i-stop"></use></svg>Остановить все</button>
       <button id="start-all" class="button primary lab-only" disabled><svg><use href="#i-play"></use></svg>Запустить все</button>
+      <button id="account-button" class="button secondary account-btn" title="Профиль, пользователи, роли и уведомления" hidden>👤 <span id="account-btn-label">Вход</span></button>
     </div>
   </header>
+  <div id="share-guest-bar" class="share-guest-bar" hidden>
+    <span id="share-guest-info">🔗 Режим просмотра по ссылке</span>
+    <div style="display:flex;gap:8px;align-items:center">
+      <button id="guest-comments-btn" type="button" class="button confirm">💬 Замечания (<span id="guest-comments-count">0</span>)</button>
+      <button id="guest-bom-btn" type="button" class="button secondary">📋 Спецификация</button>
+      <button id="guest-drc-btn" type="button" class="button secondary">🔍 DRC-аудит</button>
+      <button id="guest-rack-btn" type="button" class="button secondary">🗄 Шкафы 42U</button>
+      <a href="/" class="button light">Войти в систему</a>
+    </div>
+  </div>
 
   <main class="workspace">
     <aside class="inventory" aria-label="Устройства">
@@ -460,17 +476,66 @@
       </section>
     </div>
   </dialog>
-  <dialog id="mcp-dialog" aria-labelledby="mcp-title">
+  <dialog id="mcp-dialog" class="wide-dialog" aria-labelledby="mcp-title">
     <header class="configuration-header">
-      <h2 id="mcp-title">MCP и внешнее подключение</h2>
+      <h2 id="mcp-title">ИИ-ассистент и MCP-сервер</h2>
       <div class="configuration-actions">
         <a id="mcp-gateway-dashboard" class="button confirm" href="/gateway/dashboard" target="_blank" rel="noopener noreferrer" hidden>Gateway Dashboard</a>
         <form method="dialog"><button class="button light">Закрыть</button></form>
       </div>
     </header>
+    <div id="mcp-ai-tabs" class="subtabs">
+      <button type="button" class="subtab is-active" data-mcp-tab="ai">🤖 Встроенный ИИ-чат (API)</button>
+      <button type="button" class="subtab" data-mcp-tab="mcp">🔌 Внешний MCP-сервер</button>
+    </div>
     <div class="modal-scroll">
+      <div id="mcp-pane-ai">
+        <details id="ai-settings-details" class="ai-settings-box">
+          <summary>⚙️ Настройки ИИ-провайдера (Ollama / LM Studio / OpenAI / OpenRouter / DeepSeek / Gemini / Custom)</summary>
+          <form id="ai-config-form" style="margin-top:10px">
+            <div class="form-row-2">
+              <label>Провайдер (пресет)
+                <select id="ai-provider-select"></select>
+              </label>
+              <label>Модель
+                <input id="ai-model-input" placeholder="qwen2.5:14b / gpt-4o-mini / deepseek-chat">
+              </label>
+            </div>
+            <div class="form-row-2">
+              <label>Base URL (OpenAI-compatible)
+                <input id="ai-baseurl-input" placeholder="http://127.0.0.1:11434/v1">
+              </label>
+              <label>API Key (опционально для локального Ollama/LM Studio)
+                <input id="ai-apikey-input" type="password" autocomplete="off" placeholder="sk-... или пусто">
+              </label>
+            </div>
+            <div class="mcp-toggles">
+              <label class="port-choice"><input type="checkbox" id="ai-use-mcp" checked><span>Подключить локальные MCP-инструменты проекта</span></label>
+            </div>
+            <div class="action-pair" style="margin-top:8px">
+              <button type="submit" id="ai-save-btn" class="button confirm">Сохранить настройки</button>
+              <button type="button" id="ai-test-btn" class="button light">Проверить / Список моделей</button>
+            </div>
+            <p id="ai-config-status" class="form-note" style="margin-top:6px"></p>
+          </form>
+        </details>
+        <div class="ai-quick-prompts">
+          <button type="button" class="vendor-tab" data-ai-prompt="Проведи DRC-аудит текущей схемы и назови главные риски.">🔍 DRC-аудит</button>
+          <button type="button" class="vendor-tab" data-ai-prompt="Собери спецификацию оборудования (BOM) и список нужных трансиверов/кабелей.">📋 Спецификация BOM</button>
+          <button type="button" class="vendor-tab" data-ai-prompt="Опиши текущую топологию сети, роли устройств и связность.">🗺 Описание топологии</button>
+          <button type="button" class="vendor-tab" id="ai-clear-chat">Очистить чат</button>
+        </div>
+        <div id="ai-chat-messages" class="ai-chat-box">
+          <p class="form-note">Задайте вопрос ИИ-инженеру. Он автоматически вызовет локальные MCP-инструменты (с учётом вашей роли).</p>
+        </div>
+        <form id="ai-chat-form" class="ai-chat-input-row">
+          <input id="ai-chat-input" autocomplete="off" placeholder="Спросите про топологию, VLAN, ошибки DRC, генерацию конфига Eltex/MikroTik…" required>
+          <button type="submit" id="ai-chat-send" class="button confirm">Отправить</button>
+        </form>
+      </div>
+      <div id="mcp-pane-server" hidden>
       <section class="modal-section">
-        <h3>Встроенный MCP-сервер (для ИИ-клиентов)</h3>
+        <h3>Встроенный MCP-сервер (для внешних ИИ-клиентов)</h3>
         <p id="mcp-gateway-status" class="form-note"></p>
         <div class="mcp-toggles">
           <label class="port-choice"><input type="checkbox" id="mcp-enabled"><span>MCP-сервер включён</span></label>
@@ -498,6 +563,7 @@
         <h3>Внешние порты запущенных CHR (вне ИИ: WinBox, SSH, REST, API)</h3>
         <div id="mcp-routers-list" class="image-cards"></div>
       </section>
+      </div>
     </div>
   </dialog>
   <dialog id="capsman-dialog" aria-labelledby="capsman-title">
@@ -757,6 +823,74 @@
         <button id="save-link-edit" type="submit" class="button confirm">Сохранить</button>
       </div>
     </form>
+  </dialog>
+
+  <section id="auth-screen" class="auth-screen" aria-label="Авторизация" hidden>
+    <div class="auth-card">
+      <div class="auth-logo">
+        <span class="brand-mark"><svg><use href="#i-network"></use></svg></span>
+        <div>
+          <h1 id="auth-title">NetForge Studio</h1>
+          <p id="auth-subtitle">Платформа проектирования и эмуляции сетей</p>
+        </div>
+      </div>
+      <form id="auth-form">
+        <label>Логин
+          <input id="auth-username" required minlength="2" maxlength="32" autocomplete="username" placeholder="admin">
+        </label>
+        <div id="auth-setup-fields" hidden>
+          <label>Имя (отображаемое)
+            <input id="auth-displayname" maxlength="64" placeholder="Администратор сети">
+          </label>
+          <label>Email (необязательно)
+            <input id="auth-email" type="email" maxlength="128" placeholder="admin@example.com">
+          </label>
+        </div>
+        <label>Пароль
+          <input id="auth-password" type="password" required minlength="6" maxlength="128" autocomplete="current-password" placeholder="Минимум 6 символов">
+        </label>
+        <p id="auth-error" class="form-error" hidden></p>
+        <button id="auth-submit" type="submit" class="button primary" style="width:100%;justify-content:center;padding:10px">Войти</button>
+      </form>
+    </div>
+  </section>
+
+  <dialog id="account-dialog" class="wide-dialog" aria-labelledby="account-title">
+    <header class="configuration-header">
+      <h2 id="account-title">Профиль, пользователи и уведомления</h2>
+      <div class="configuration-actions">
+        <button id="logout-btn" type="button" class="button destructive">Выйти</button>
+        <form method="dialog"><button class="button light">Закрыть</button></form>
+      </div>
+    </header>
+    <div id="account-tabs" class="subtabs">
+      <button type="button" class="subtab is-active" data-acc-tab="profile">👤 Мой профиль</button>
+      <button type="button" class="subtab admin-only-tab" data-acc-tab="users">👥 Пользователи и роли</button>
+      <button type="button" class="subtab admin-only-tab" data-acc-tab="notify">🔔 Почта SMTP и Telegram</button>
+      <button type="button" class="subtab admin-only-tab" data-acc-tab="audit">📜 Журнал аудита</button>
+    </div>
+    <div class="modal-scroll" id="account-body"></div>
+  </dialog>
+
+  <dialog id="share-dialog" class="wide-dialog" aria-labelledby="share-title">
+    <header class="configuration-header">
+      <h2 id="share-title">Поделиться схемой по ссылке и замечания</h2>
+      <div class="configuration-actions">
+        <button id="clone-shared-btn" type="button" class="button light" title="Скопировать общий стенд в ваш личный граф">Скопировать Общий → Мой граф</button>
+        <form method="dialog"><button class="button light">Закрыть</button></form>
+      </div>
+    </header>
+    <div class="modal-scroll" id="share-body"></div>
+  </dialog>
+
+  <dialog id="guest-comments-dialog" class="wide-dialog" aria-labelledby="guest-comments-title">
+    <header class="configuration-header">
+      <h2 id="guest-comments-title">Замечания и комментарии к схеме</h2>
+      <div class="configuration-actions">
+        <form method="dialog"><button class="button light">Закрыть</button></form>
+      </div>
+    </header>
+    <div class="modal-scroll" id="guest-comments-body"></div>
   </dialog>
 </body>
 </html>

@@ -32,8 +32,12 @@ import io
 
 from archive_store import (MAX_ARCHIVE, MAX_GRAPH, RESTORE, ArchiveError, configuration_name, create_archive, describe,
                            read_json as archive_json, recover_restore, stage_archive, sync_directory)
+from ai_agent import AiAssistant
 from auditor import apply_vlan_fix, run_failover_test, run_network_audit
+from auth_notify import AuthError, AuthManager, NotificationManager, ROLE_LABELS
 from capsman import apply_wifi_action, get_wifi_state
+import hmac
+import http.cookies
 from design_catalog import DESIGN_MODELS
 from design_engine import (
     build_design_bom,
@@ -54,6 +58,7 @@ from rsc_adapt import adapt_export_for_hardware
 from serial_console import SerialSession
 from routeros import RouterConsole, portable_export, qmp
 from urllib.parse import parse_qs, unquote, urlsplit
+from workspaces_share import WorkspaceShareManager
 
 
 ASSET = Path(__file__).resolve().parent
@@ -391,7 +396,11 @@ class Lab:
         self.image_lock = threading.Lock()
         self.images = ImageManager(state, image, store=self.store)
         self.gateway = GatewayBridge(ASSET, state, store=self.store)
+        self.notifier = NotificationManager(self.store)
+        self.auth = AuthManager(self.store, notifier=self.notifier)
+        self.ws = WorkspaceShareManager(self.store, notifier=self.notifier)
         self.mcp = McpServer(self)
+        self.ai = AiAssistant(self.store, self)
         self.runs = {}
         self.children = set()
         self.carriers = {}
@@ -2422,7 +2431,7 @@ class Lab:
 
 
 class Handler(BaseHTTPRequestHandler):
-    def send_headers(self, size, content_type, status=200, attachment=None):
+    def send_headers(self, size, content_type, status=200, attachment=None, extra_headers=None):
         self.send_response(status)
         self.send_header('Content-Type', content_type)
         self.send_header('Content-Length', str(size))
@@ -2432,14 +2441,80 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('X-Frame-Options', 'DENY')
         if attachment:
             self.send_header('Content-Disposition', f'attachment; filename="{attachment}"')
+        for k, v in (extra_headers or []):
+            self.send_header(k, v)
         self.end_headers()
 
-    def reply(self, body, content_type, status=200):
-        self.send_headers(len(body), content_type, status)
+    def reply(self, body, content_type, status=200, extra_headers=None):
+        self.send_headers(len(body), content_type, status, extra_headers=extra_headers)
         self.wfile.write(body)
 
-    def json_reply(self, data, status=200):
-        self.reply(json.dumps(data, ensure_ascii=False).encode(), 'application/json; charset=utf-8', status)
+    def json_reply(self, data, status=200, extra_headers=None):
+        self.reply(json.dumps(data, ensure_ascii=False).encode(), 'application/json; charset=utf-8', status, extra_headers=extra_headers)
+
+    def _session_cookie_header(self, sid, clear=False):
+        jar = http.cookies.SimpleCookie()
+        jar['nf_session'] = '' if clear else sid
+        jar['nf_session']['path'] = '/'
+        jar['nf_session']['httponly'] = True
+        jar['nf_session']['samesite'] = 'Lax'
+        if clear:
+            jar['nf_session']['max-age'] = 0
+        else:
+            jar['nf_session']['max-age'] = 12 * 3600
+        if (self.headers.get('X-Forwarded-Proto') or '').lower() == 'https':
+            jar['nf_session']['secure'] = True
+        return ('Set-Cookie', jar.output(header='').strip())
+
+    def _client_ip(self):
+        fwd = (self.headers.get('X-Forwarded-For') or '').split(',')[0].strip()
+        return fwd or (self.client_address[0] if self.client_address else '')
+
+    @staticmethod
+    def _required_role(path, method):
+        if path.startswith('/api/users') or path.startswith('/api/notifications') or path == '/api/audit-log':
+            return 'admin'
+        if path == '/api/mcp' and method != 'GET':
+            return 'admin'
+        if path == '/api/mcp/token':
+            return 'admin'
+        if path == '/api/ai/config' and method != 'GET':
+            return 'admin'
+        if path.startswith('/api/images/') and method != 'GET':
+            return 'admin'
+        if path == '/gateway' or path.startswith('/gateway/'):
+            return 'engineer'
+        if method == 'GET':
+            if path in ('/api/credentials',) or path.endswith('/pcap') or path.endswith('/packets'):
+                return 'operator'
+            return 'viewer'
+        # Mutating endpoints
+        if path in ('/api/ai/chat', '/api/auth/password', '/api/auth/token', '/api/workspace/clone-from-shared') or path.startswith('/api/shares'):
+            return 'viewer'
+        if path in ('/api/lab/start', '/api/lab/stop', '/api/nodes/power', '/api/lab/audit', '/api/lab/failover-test', '/api/ai/test'):
+            return 'operator'
+        if re.fullmatch(r'/api/nodes/\d+/(start|stop|console|terminal|credentials)', path):
+            return 'operator'
+        if re.fullmatch(r'/api/groups/[A-Za-z0-9_-]+/(start|stop)', path):
+            return 'operator'
+        if re.fullmatch(r'/api/links/[A-Za-z0-9-]+/(state|pcap)', path):
+            return 'operator'
+        return 'engineer'
+
+    def _check_auth(self, lab, path, method):
+        user, csrf, auth_type = lab.auth.authenticate_request(self.headers)
+        if not lab.auth.has_users():
+            raise AuthError('Требуется первичная настройка администратора', 401)
+        if not user:
+            raise AuthError('Требуется авторизация', 401)
+        if method != 'GET' and auth_type == 'cookie':
+            sent_csrf = self.headers.get('X-CSRF-Token') or ''
+            if not csrf or not hmac.compare_digest(sent_csrf, csrf):
+                raise AuthError('Неверный CSRF-токен. Обновите страницу.', 403)
+        needed = self._required_role(path, method)
+        if not lab.auth.has_min_role(user, needed):
+            raise AuthError(f'Недостаточно прав (требуется роль: {ROLE_LABELS.get(needed, needed)})', 403)
+        return user
 
     def read_json(self, limit=MAX_JSON, allow_empty=False):
         if self.headers.get('Sec-Fetch-Site') == 'cross-site':
@@ -2626,6 +2701,10 @@ class Handler(BaseHTTPRequestHandler):
         query = parse_qs(urlsplit(self.path).query)
         ok, code, err = lab.mcp.is_authorized(self.headers, query)
         if not ok:
+            user, _, _ = lab.auth.authenticate_request(self.headers)
+            if user and lab.auth.has_min_role(user, 'engineer'):
+                ok = True
+        if not ok:
             self.json_reply({'error': err}, code)
             return
         if path == '/mcp':
@@ -2710,7 +2789,294 @@ class Handler(BaseHTTPRequestHandler):
     def dispatch(self, method):
         path = urlsplit(self.path).path
         lab = self.server.lab
+        ip = self._client_ip()
         try:
+            # Public static assets & health/auth endpoints
+            static_files = {
+                '/': 'index.html', '/style.css': 'style.css', '/app.js': 'app.js',
+                '/favicon.svg': 'favicon.svg', '/vendor/xterm.js': 'vendor/xterm.js',
+                '/vendor/xterm.css': 'vendor/xterm.css',
+            }
+            if method == 'GET' and path in static_files:
+                file = ASSET / 'ui' / static_files[path]
+                self.reply(file.read_bytes(), mimetypes.guess_type(file)[0])
+                return
+            if method == 'GET' and path == '/api/health':
+                self.json_reply({'ok': True, 'setupRequired': not lab.auth.has_users()})
+                return
+            # Public guest share link endpoints (no login required)
+            share_m = re.fullmatch(r'/api/share/([A-Za-z0-9_-]{8,64})(?:/(comments))?', path)
+            if share_m:
+                stoken = share_m[1]
+                if method == 'GET' and share_m[2] is None:
+                    self.json_reply(lab.ws.get_shared_view(stoken, lab.graph))
+                    return
+                if method == 'POST' and share_m[2] == 'comments':
+                    data = self.read_json()
+                    c = lab.ws.add_share_comment(stoken, data, ip=ip)
+                    self.json_reply({'comment': c}, 201)
+                    return
+                raise RequestError('Операция по ссылке не найдена', 404)
+            if path == '/api/models' and method == 'GET' and parse_qs(urlsplit(self.path).query).get('share'):
+                # Allow guest share view to load hardware specs catalog
+                stoken = parse_qs(urlsplit(self.path).query)['share'][0]
+                lab.ws.get_shared_view(stoken, lab.graph)
+                self.json_reply({
+                    'models': list(MIKROTIK_MODELS.values()),
+                    'vendorModels': list(VENDOR_MODELS.values()),
+                    'designModels': list(DESIGN_MODELS.values()),
+                })
+                return
+            if path == '/mcp' or path.startswith('/mcp/'):
+                self.mcp_protocol_request(lab, path, method)
+                return
+            if path == '/api/auth/status' and method == 'GET':
+                user, csrf, _ = lab.auth.authenticate_request(self.headers)
+                self.json_reply({
+                    'setupRequired': not lab.auth.has_users(),
+                    'authenticated': bool(user),
+                    'user': user,
+                    'csrfToken': csrf,
+                    'roles': ROLE_LABELS,
+                })
+                return
+            if path == '/api/auth/setup' and method == 'POST':
+                data = self.read_json()
+                user, sid, csrf = lab.auth.setup_initial_admin(
+                    data.get('username', 'admin'), data.get('password', ''),
+                    data.get('displayName', ''), data.get('email', ''), ip=ip,
+                )
+                self.json_reply(
+                    {'user': user, 'csrfToken': csrf, 'setupRequired': False, 'authenticated': True},
+                    extra_headers=[self._session_cookie_header(sid)],
+                )
+                return
+            if path == '/api/auth/login' and method == 'POST':
+                data = self.read_json()
+                user, sid, csrf = lab.auth.login(data.get('username', ''), data.get('password', ''), ip=ip)
+                self.json_reply(
+                    {'user': user, 'csrfToken': csrf, 'authenticated': True},
+                    extra_headers=[self._session_cookie_header(sid)],
+                )
+                return
+            if path == '/api/auth/logout' and method == 'POST':
+                raw_cookie = self.headers.get('Cookie') or ''
+                jar = http.cookies.SimpleCookie()
+                try:
+                    jar.load(raw_cookie)
+                except http.cookies.CookieError:
+                    pass
+                morsel = jar.get('nf_session')
+                if morsel and morsel.value:
+                    lab.auth.logout(morsel.value, ip=ip)
+                self.json_reply({'ok': True}, extra_headers=[self._session_cookie_header('', clear=True)])
+                return
+
+            # Authenticated & RBAC-checked area
+            qs_map = parse_qs(urlsplit(self.path).query)
+            scope = (self.headers.get('X-Workspace') or (qs_map.get('scope') or ['shared'])[0] or 'shared').strip().lower()
+            is_personal = (scope == 'personal')
+            if is_personal and path.startswith(('/api/lab', '/api/nodes', '/api/links', '/api/notes', '/api/groups', '/api/design/')):
+                # Every authenticated user owns their isolated personal graph
+                user, csrf, auth_type = lab.auth.authenticate_request(self.headers)
+                if not lab.auth.has_users():
+                    raise AuthError('Требуется первичная настройка администратора', 401)
+                if not user:
+                    raise AuthError('Требуется авторизация', 401)
+                if method != 'GET' and auth_type == 'cookie':
+                    sent_csrf = self.headers.get('X-CSRF-Token') or ''
+                    if not csrf or not hmac.compare_digest(sent_csrf, csrf):
+                        raise AuthError('Неверный CSRF-токен. Обновите страницу.', 403)
+                current_user = user
+            else:
+                current_user = self._check_auth(lab, path, method)
+
+            # Share links management
+            if path == '/api/shares' and method == 'GET':
+                self.json_reply({'shares': lab.ws.list_shares(current_user)})
+                return
+            if path == '/api/shares' and method == 'POST':
+                data = self.read_json()
+                created_share = lab.ws.create_share(current_user, data)
+                lab.auth.record_audit(current_user['username'], 'share_create', created_share['title'], ip=ip)
+                self.json_reply({'share': created_share, 'shares': lab.ws.list_shares(current_user)}, 201)
+                return
+            sm_del = re.fullmatch(r'/api/shares/([A-Za-z0-9_-]{8,64})', path)
+            if sm_del and method == 'DELETE':
+                lab.ws.delete_share(sm_del[1], current_user)
+                self.json_reply({'ok': True, 'shares': lab.ws.list_shares(current_user)})
+                return
+            sm_c = re.fullmatch(r'/api/shares/([A-Za-z0-9_-]{8,64})/comments(?:/([A-Za-z0-9_-]+))?', path)
+            if sm_c:
+                stoken, cid = sm_c[1], sm_c[2]
+                if method == 'GET' and cid is None:
+                    view = lab.ws.get_shared_view(stoken, lab.graph)
+                    self.json_reply({'comments': view['comments'], 'share': view['share']})
+                    return
+                if method == 'PATCH' and cid:
+                    data = self.read_json()
+                    upd = lab.ws.update_share_comment(stoken, cid, data, current_user)
+                    self.json_reply({'comment': upd})
+                    return
+                if method == 'DELETE' and cid:
+                    lab.ws.delete_share_comment(stoken, cid, current_user)
+                    self.json_reply({'ok': True})
+                    return
+
+            if path == '/api/workspace/clone-from-shared' and method == 'POST':
+                self.read_json(allow_empty=True)
+                lab.ws.clone_from_shared(current_user['id'], lab.graph)
+                self.json_reply(lab.ws.snapshot_user_graph(current_user['id']))
+                return
+
+            # Personal workspace graph dispatch (isolated per user)
+            if is_personal:
+                uid = current_user['id']
+                if method == 'GET' and path == '/api/lab':
+                    self.json_reply(lab.ws.snapshot_user_graph(uid))
+                    return
+                if method == 'GET' and path == '/api/design/audit':
+                    self.json_reply(run_design_audit(lab.ws.get_user_graph(uid)))
+                    return
+                if method == 'GET' and path == '/api/design/bom':
+                    bom = build_design_bom(lab.ws.get_user_graph(uid))
+                    if (qs_map.get('format') or ['json'])[0] == 'csv':
+                        raw = bom['cablesCsv'].encode('utf-8-sig')
+                        self.send_headers(len(raw), 'text/csv; charset=utf-8', attachment='cable-schedule.csv')
+                        self.wfile.write(raw)
+                        return
+                    self.json_reply(bom)
+                    return
+                pgen = re.fullmatch(r'/api/nodes/(\d+)/generate-config', path)
+                if method == 'GET' and pgen:
+                    self.json_reply(generate_node_cli(lab.ws.get_user_graph(uid), int(pgen[1])))
+                    return
+                if method == 'PATCH' and path == '/api/lab/mode':
+                    data = self.read_json()
+                    g = lab.ws.get_user_graph(uid)
+                    g['uiMode'] = data.get('uiMode') if data.get('uiMode') in ('lab', 'design') else 'design'
+                    lab.ws.save_user_graph(uid, g)
+                    self.json_reply(lab.ws.snapshot_user_graph(uid))
+                    return
+                if method == 'POST' and path == '/api/nodes':
+                    self.json_reply(lab.ws.personal_add_node(uid, self.read_json()))
+                    return
+                if method == 'DELETE' and path == '/api/nodes':
+                    self.json_reply(lab.ws.personal_delete_nodes(uid, self.read_json().get('ids')))
+                    return
+                if method == 'PATCH' and path == '/api/nodes/positions':
+                    self.json_reply(lab.ws.personal_move_nodes(uid, self.read_json().get('positions')))
+                    return
+                pnode = re.fullmatch(r'/api/nodes/(\d+)(?:/(settings))?', path)
+                if pnode:
+                    slot = int(pnode[1])
+                    if method == 'PATCH':
+                        self.json_reply(lab.ws.personal_edit_node(uid, slot, self.read_json()))
+                        return
+                    if method == 'DELETE' and pnode[2] is None:
+                        self.json_reply(lab.ws.personal_delete_nodes(uid, [slot]))
+                        return
+                if method == 'POST' and path == '/api/links':
+                    self.json_reply(lab.ws.personal_add_link(uid, self.read_json()))
+                    return
+                plink = re.fullmatch(r'/api/links/([A-Za-z0-9-]+)', path)
+                if plink and method == 'PATCH':
+                    self.json_reply(lab.ws.personal_edit_link(uid, plink[1], self.read_json()))
+                    return
+                if plink and method == 'DELETE':
+                    self.json_reply(lab.ws.personal_delete_link(uid, plink[1]))
+                    return
+                if method == 'POST' and path == '/api/notes':
+                    nt, snap = lab.ws.personal_add_note(uid, self.read_json())
+                    self.json_reply({'note': nt, **snap})
+                    return
+                pnote = re.fullmatch(r'/api/notes/([A-Za-z0-9_-]+)', path)
+                if pnote and method == 'PATCH':
+                    self.json_reply(lab.ws.personal_edit_note(uid, pnote[1], self.read_json()))
+                    return
+                if pnote and method == 'DELETE':
+                    self.json_reply(lab.ws.personal_delete_note(uid, pnote[1]))
+                    return
+                if method == 'POST' and path == '/api/groups':
+                    grp, snap = lab.ws.personal_add_group(uid, self.read_json())
+                    self.json_reply({'group': grp, **snap})
+                    return
+
+            if path == '/api/auth/password' and method == 'POST':
+                data = self.read_json()
+                lab.auth.change_own_password(current_user['id'], data.get('currentPassword', ''), data.get('newPassword', ''), ip=ip)
+                self.json_reply({'ok': True})
+                return
+            if path == '/api/auth/token' and method == 'POST':
+                self.read_json(allow_empty=True)
+                self.json_reply(lab.auth.rotate_api_token(current_user['id'], ip=ip))
+                return
+
+            # Users & Roles management (admin)
+            if path == '/api/users' and method == 'GET':
+                self.json_reply({'users': lab.auth.list_users(), 'roles': ROLE_LABELS})
+                return
+            if path == '/api/users' and method == 'POST':
+                data = self.read_json()
+                created = lab.auth.create_user(data, actor=current_user['username'], ip=ip)
+                self.json_reply({'user': created, 'users': lab.auth.list_users()}, 201)
+                return
+            um = re.fullmatch(r'/api/users/([a-f0-9]{6,32})', path)
+            if um and method == 'PATCH':
+                data = self.read_json()
+                updated = lab.auth.update_user(um[1], data, current_user, ip=ip)
+                self.json_reply({'user': updated, 'users': lab.auth.list_users()})
+                return
+            if um and method == 'DELETE':
+                lab.auth.delete_user(um[1], current_user, ip=ip)
+                self.json_reply({'ok': True, 'users': lab.auth.list_users()})
+                return
+
+            # Audit log (admin)
+            if path == '/api/audit-log' and method == 'GET':
+                self.json_reply({'events': lab.auth.list_audit(120)})
+                return
+
+            # Notifications SMTP & Telegram (admin)
+            if path == '/api/notifications' and method == 'GET':
+                self.json_reply(lab.notifier.get_public_config())
+                return
+            if path == '/api/notifications' and method == 'PATCH':
+                data = self.read_json()
+                cfg = lab.notifier.update_config(data)
+                lab.auth.record_audit(current_user['username'], 'notifications_update', '', ip=ip)
+                self.json_reply(cfg)
+                return
+            if path == '/api/notifications/test' and method == 'POST':
+                data = self.read_json()
+                res = lab.notifier.send_test(data.get('channel', ''))
+                self.json_reply(res)
+                return
+
+            # Built-in AI assistant (any OpenAI-compatible provider -> local MCP)
+            if path == '/api/ai/config' and method == 'GET':
+                self.json_reply(lab.ai.get_public_config())
+                return
+            if path == '/api/ai/config' and method == 'PATCH':
+                data = self.read_json()
+                cfg = lab.ai.update_config(data)
+                lab.auth.record_audit(current_user['username'], 'ai_config_update', f"{cfg.get('provider')}:{cfg.get('model')}", ip=ip)
+                self.json_reply(cfg)
+                return
+            if path == '/api/ai/test' and method == 'POST':
+                self.read_json(allow_empty=True)
+                self.json_reply(lab.ai.test_connection())
+                return
+            if path == '/api/ai/chat' and method == 'POST':
+                data = self.read_json(limit=256 * 1024)
+                try:
+                    res = lab.ai.chat(data.get('messages'), user_role=current_user['role'])
+                except RuntimeError as exc:
+                    self.json_reply({'error': str(exc)}, 502)
+                    return
+                self.json_reply(res)
+                return
+
             if path == '/gateway' or path.startswith('/gateway/'):
                 sub = '/' + path[len('/gateway/'):] if path.startswith('/gateway/') else '/dashboard'
                 if urlsplit(self.path).query:
@@ -2721,9 +3087,6 @@ class Handler(BaseHTTPRequestHandler):
                     body = self.rfile.read(clen) if clen > 0 else b''
                 st, ctype, raw = lab.gateway.proxy_dashboard(sub, method, self.headers, body)
                 self.reply(raw, ctype, status=st)
-                return
-            if path == '/mcp' or path.startswith('/mcp/'):
-                self.mcp_protocol_request(lab, path, method)
                 return
             if path == '/api/configs' and method == 'GET':
                 self.json_reply({'configs': lab.list_configs()})
@@ -2978,6 +3341,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 raise RequestError('Операция не найдена', 404)
             self.json_reply(lab.snapshot())
+        except AuthError as exc:
+            self.json_reply({'error': str(exc)}, exc.status)
         except RequestError as exc:
             self.json_reply({'error': str(exc)}, exc.status)
         except ImageError as exc:
@@ -3036,11 +3401,17 @@ def main():
     parser.add_argument('--default-bind', type=ipaddress.IPv4Address, default=ipaddress.IPv4Address('127.0.0.1'))
     parser.add_argument('--topology', choices=('empty', 'enterprise'), help='Preset for an uninitialized topology')
     parser.add_argument('--legacy-web-settings', type=Path, help='Import the former systemd settings on first run')
+    parser.add_argument('--reset-admin', nargs=2, metavar=('USER', 'PASSWORD'), help='Create or reset an admin account and exit')
     args = parser.parse_args()
     os.umask(0o077)
     state = args.state.resolve()
     try:
         store = LabStore(state)
+        if args.reset_admin:
+            auth = AuthManager(store)
+            pub = auth.reset_admin_cli(args.reset_admin[0], args.reset_admin[1])
+            print(f'Admin account ready: {pub["username"]} ({pub["role"]})')
+            return
         store.seed('web', lambda: initial_web_settings(args.legacy_web_settings, str(args.default_bind)))
         with store.transaction() as db:
             db.execute('BEGIN IMMEDIATE')

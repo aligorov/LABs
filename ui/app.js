@@ -239,15 +239,28 @@ const canStopNode = (node) => ['running', 'starting', 'queued'].includes(node.st
 const canDeleteNode = (node) => !hasPowerControls(node) || canStartNode(node);
 const startable = () => lab.nodes.filter(hasPowerControls);
 
+let authState = { setupRequired: false, authenticated: false, user: null, csrfToken: null, roles: {} };
+let workspaceScope = 'shared';
+let guestShareToken = new URLSearchParams(location.search).get('share') || '';
+let guestShareData = null;
+let pollStarted = false;
+
 async function api(path, method = 'GET', body = null, timeout = 8000) {
-  const options = { method, cache: 'no-store' };
+  const options = { method, cache: 'no-store', headers: {} };
   if (timeout) options.signal = AbortSignal.timeout(timeout);
+  if (workspaceScope === 'personal') options.headers['X-Workspace'] = 'personal';
   if (method !== 'GET') {
-    options.headers = { 'Content-Type': 'application/json' };
+    options.headers['Content-Type'] = 'application/json';
+    if (authState.csrfToken) options.headers['X-CSRF-Token'] = authState.csrfToken;
     options.body = JSON.stringify(body ?? {});
   }
   const response = await fetch(path, options);
   const data = await response.json();
+  if (response.status === 401 && !guestShareToken && !path.startsWith('/api/auth/')) {
+    authState.authenticated = false;
+    if (data.setupRequired) authState.setupRequired = true;
+    showAuthScreen();
+  }
   if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
   return data;
 }
@@ -271,11 +284,12 @@ function apply(snapshot) {
 }
 
 async function poll() {
+  if (guestShareToken || !authState.authenticated) return;
   const pendingVersion = version;
   if (!writes) {
     try {
       const snapshot = await api('/api/lab');
-      status.textContent = 'Сервер подключён';
+      status.textContent = workspaceScope === 'personal' ? 'Личный граф · подключено' : 'Сервер подключён';
       if (pendingVersion === version && !gesture) apply(snapshot);
     } catch (error) {
       status.textContent = 'Связь с сервером потеряна';
@@ -3601,7 +3615,6 @@ $('#fit').addEventListener('click', () => {
   viewport.scrollTo(0, 0);
 });
 new ResizeObserver(() => window.requestAnimationFrame(sizeWorld)).observe(viewport);
-void poll();
 
 async function openSettings(id, mode) {
   const node = nodeById(id);
@@ -4180,7 +4193,9 @@ function renderMcpDialog(cfg) {
 $('#mcp-button').addEventListener('click', async () => {
   mcpDialog.showModal();
   try {
-    renderMcpDialog(await api('/api/mcp'));
+    const [mcpCfg, aiCfg] = await Promise.all([api('/api/mcp'), api('/api/ai/config')]);
+    renderMcpDialog(mcpCfg);
+    renderAiConfig(aiCfg);
   } catch (error) {
     notify(error.message);
   }
@@ -4216,9 +4231,6 @@ mcpDialog.addEventListener('click', (event) => {
   const target = $(`#${copyBtn.dataset.copyTarget}`);
   if (target) void copyText(target.value);
 });
-
-void refreshImages(false).catch(() => {});
-void refreshModels().catch(() => {});
 
 const capsmanDialog = $('#capsman-dialog');
 let capsmanSlot = null;
@@ -5867,3 +5879,769 @@ $('#cli-gen-apply-chr')?.addEventListener('click', async () => {
   await change(`/api/nodes/${nid}/settings`, 'PATCH', { script: lastGeneratedCli.config });
   notify('Конфигурация записана в скрипт запуска CHR');
 });
+
+// ======================== Auth, RBAC, Personal Graph, Share & AI Chat ========================
+function showAuthScreen() {
+  const scr = $('#auth-screen');
+  if (!scr) return;
+  scr.hidden = false;
+  const isSetup = !!authState.setupRequired;
+  $('#auth-title').textContent = isSetup ? 'Первичная настройка NetForge Studio' : 'Вход в NetForge Studio';
+  $('#auth-subtitle').textContent = isSetup
+    ? 'Создайте учётную запись администратора для защиты стенда и проектов'
+    : 'Авторизация · Роли · Личные графы';
+  $('#auth-setup-fields').hidden = !isSetup;
+  $('#auth-submit').textContent = isSetup ? 'Создать администратора и войти' : 'Войти';
+  $('#auth-error').hidden = true;
+  if (isSetup && !$('#auth-username').value) $('#auth-username').value = 'admin';
+  $('#auth-password').value = '';
+}
+
+function applyAuthUi() {
+  const user = authState.user;
+  document.body.classList.remove('role-admin', 'role-engineer', 'role-operator', 'role-viewer');
+  if (user) {
+    document.body.classList.add(`role-${user.role}`);
+    $('#auth-screen').hidden = true;
+    $('#account-button').hidden = false;
+    $('#account-btn-label').textContent = `${user.username} · ${user.role}`;
+    $('#workspace-switch').hidden = false;
+    const isAdmin = user.role === 'admin';
+    for (const tab of document.querySelectorAll('.admin-only-tab')) tab.hidden = !isAdmin;
+  } else {
+    $('#account-button').hidden = true;
+    $('#workspace-switch').hidden = true;
+  }
+}
+
+$('#auth-form')?.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const errEl = $('#auth-error');
+  errEl.hidden = true;
+  $('#auth-submit').disabled = true;
+  try {
+    const endpoint = authState.setupRequired ? '/api/auth/setup' : '/api/auth/login';
+    const payload = {
+      username: $('#auth-username').value.trim(),
+      password: $('#auth-password').value,
+    };
+    if (authState.setupRequired) {
+      payload.displayName = $('#auth-displayname').value.trim();
+      payload.email = $('#auth-email').value.trim();
+    }
+    const res = await api(endpoint, 'POST', payload);
+    authState = { ...authState, setupRequired: false, authenticated: true, user: res.user, csrfToken: res.csrfToken };
+    applyAuthUi();
+    await startAuthenticatedSession();
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.hidden = false;
+  } finally {
+    $('#auth-submit').disabled = false;
+  }
+});
+
+async function startAuthenticatedSession() {
+  await Promise.all([
+    refreshModels().catch(() => {}),
+    refreshImages(false).catch(() => {}),
+  ]);
+  const snap = await api('/api/lab');
+  hasLoaded = false;
+  apply(snap);
+  if (!pollStarted) {
+    pollStarted = true;
+    window.setTimeout(poll, 1200);
+  }
+}
+
+// Workspace switch: shared vs personal graph
+$('#workspace-switch')?.addEventListener('click', async (event) => {
+  const btn = event.target.closest('[data-ws-scope]');
+  if (!btn) return;
+  const nextScope = btn.dataset.wsScope;
+  if (nextScope === workspaceScope) return;
+  workspaceScope = nextScope;
+  for (const b of $('#workspace-switch').querySelectorAll('.mode-btn')) {
+    b.classList.toggle('is-active', b === btn);
+  }
+  const csvLink = $('#bom-csv-download');
+  if (csvLink) csvLink.href = workspaceScope === 'personal' ? '/api/design/bom?format=csv&scope=personal' : '/api/design/bom?format=csv';
+  currentGroupId = null;
+  selected = null;
+  nodeSelection.clear();
+  hasLoaded = false;
+  autoFit = true;
+  try {
+    const snap = await api('/api/lab');
+    apply(snap);
+    notify(workspaceScope === 'personal' ? 'Открыт ваш личный граф' : 'Открыт общий командный стенд');
+  } catch (err) {
+    notify(err.message);
+  }
+});
+
+// Account / Users / Notifications / Audit Dialog
+let accountActiveTab = 'profile';
+$('#account-button')?.addEventListener('click', () => {
+  accountActiveTab = 'profile';
+  for (const b of $('#account-tabs').querySelectorAll('.subtab')) b.classList.toggle('is-active', b.dataset.accTab === 'profile');
+  $('#account-dialog').showModal();
+  void renderAccountTab();
+});
+
+$('#logout-btn')?.addEventListener('click', async () => {
+  try {
+    await api('/api/auth/logout', 'POST', {});
+  } catch {
+    // ignore
+  }
+  $('#account-dialog').close();
+  authState = { ...authState, authenticated: false, user: null, csrfToken: null };
+  applyAuthUi();
+  showAuthScreen();
+});
+
+$('#account-tabs')?.addEventListener('click', (event) => {
+  const btn = event.target.closest('[data-acc-tab]');
+  if (!btn) return;
+  accountActiveTab = btn.dataset.accTab;
+  for (const b of $('#account-tabs').querySelectorAll('.subtab')) b.classList.toggle('is-active', b === btn);
+  void renderAccountTab();
+});
+
+async function renderAccountTab() {
+  const body = $('#account-body');
+  const u = authState.user;
+  if (!u) return;
+  if (accountActiveTab === 'profile') {
+    body.innerHTML = `<div class="drc-summary">
+      <span class="drc-pill">Логин: ${escapeText(u.username)}</span>
+      <span class="drc-pill ok">Роль: ${escapeText(u.roleLabel || u.role)}</span>
+      ${u.email ? `<span class="drc-pill">Email: ${escapeText(u.email)}</span>` : ''}
+    </div>
+    <section class="modal-section">
+      <h3>Смена пароля</h3>
+      <form id="own-pw-form" class="form-row-2" style="align-items:end">
+        <label>Текущий пароль<input id="own-pw-cur" type="password" required></label>
+        <label>Новый пароль (мин. 6 символов)<input id="own-pw-new" type="password" required minlength="6"></label>
+        <button type="submit" class="button confirm">Обновить пароль</button>
+      </form>
+    </section>
+    <section class="modal-section" style="margin-top:14px">
+      <h3>Персональный API-токен (Bearer)</h3>
+      <p class="form-note">Используйте токен для скриптов или подключения к /mcp под вашей ролью.</p>
+      <div class="winbox-field" style="margin-top:6px">
+        <input id="own-api-token" readonly placeholder="${u.hasApiToken ? 'Токен создан (нажмите для выпуска нового)' : 'Не выпущен'}">
+        <button type="button" id="rotate-own-token" class="button light">Выпустить новый токен</button>
+      </div>
+    </section>`;
+    $('#own-pw-form')?.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      try {
+        await api('/api/auth/password', 'POST', {
+          currentPassword: $('#own-pw-cur').value,
+          newPassword: $('#own-pw-new').value,
+        });
+        notify('Пароль обновлён');
+        ev.currentTarget.reset();
+      } catch (err) {
+        notify(err.message);
+      }
+    });
+    $('#rotate-own-token')?.addEventListener('click', async () => {
+      try {
+        const res = await api('/api/auth/token', 'POST', {});
+        $('#own-api-token').value = res.token;
+        void copyText(res.token, 'Новый API-токен создан и скопирован');
+      } catch (err) {
+        notify(err.message);
+      }
+    });
+    return;
+  }
+  if (accountActiveTab === 'users') {
+    body.innerHTML = '<p class="form-note">Загрузка пользователей…</p>';
+    try {
+      const res = await api('/api/users');
+      const roleOpts = Object.entries(res.roles || {}).map(([k, v]) => `<option value="${k}">${escapeText(v)}</option>`).join('');
+      body.innerHTML = `<section class="modal-section">
+        <h3>Создать пользователя</h3>
+        <form id="create-user-form" class="form-row-2" style="gap:8px">
+          <label>Логин<input id="cu-username" required minlength="2" maxlength="32" placeholder="ivanov"></label>
+          <label>Пароль<input id="cu-password" type="password" required minlength="6" placeholder="Минимум 6 символов"></label>
+          <label>Имя<input id="cu-display" maxlength="64" placeholder="Иван Иванов"></label>
+          <label>Email<input id="cu-email" type="email" maxlength="128" placeholder="user@corp.local"></label>
+          <label>Роль<select id="cu-role">${roleOpts}</select></label>
+          <div style="display:flex;align-items:end"><button type="submit" class="button confirm">Создать пользователя</button></div>
+        </form>
+      </section>
+      <table class="design-table" style="margin-top:12px">
+        <thead><tr><th>Логин</th><th>Имя / Email</th><th>Роль</th><th>Статус</th><th>Последний вход</th><th>Действия</th></tr></thead>
+        <tbody>${(res.users || []).map((item) => `<tr>
+          <td><strong>${escapeText(item.username)}</strong></td>
+          <td>${escapeText(item.displayName)}<br><small>${escapeText(item.email || '—')}</small></td>
+          <td><select data-user-role="${item.id}">${Object.entries(res.roles || {}).map(([k, v]) => `<option value="${k}" ${k === item.role ? 'selected' : ''}>${escapeText(v)}</option>`).join('')}</select></td>
+          <td>${item.disabled ? '<span class="drc-pill err">Заблокирован</span>' : '<span class="drc-pill ok">Активен</span>'}</td>
+          <td><small>${item.lastLogin ? escapeText(item.lastLogin.slice(0, 19).replace('T', ' ')) : '—'}</small></td>
+          <td>
+            <button type="button" class="button light" data-user-toggle="${item.id}" data-disabled="${!item.disabled}">${item.disabled ? 'Разблок.' : 'Блок.'}</button>
+            ${item.id !== u.id ? `<button type="button" class="button destructive" data-user-del="${item.id}">Удалить</button>` : ''}
+          </td>
+        </tr>`).join('')}</tbody>
+      </table>`;
+      $('#create-user-form')?.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        try {
+          await api('/api/users', 'POST', {
+            username: $('#cu-username').value.trim(),
+            password: $('#cu-password').value,
+            displayName: $('#cu-display').value.trim(),
+            email: $('#cu-email').value.trim(),
+            role: $('#cu-role').value,
+          });
+          notify('Пользователь создан');
+          void renderAccountTab();
+        } catch (err) {
+          notify(err.message);
+        }
+      });
+      body.onchange = async (ev) => {
+        const sel = ev.target.closest('[data-user-role]');
+        if (!sel) return;
+        try {
+          await api(`/api/users/${sel.dataset.userRole}`, 'PATCH', { role: sel.value });
+          notify('Роль обновлена');
+          void renderAccountTab();
+        } catch (err) {
+          notify(err.message);
+          void renderAccountTab();
+        }
+      };
+      body.onclick = async (ev) => {
+        const tog = ev.target.closest('[data-user-toggle]');
+        if (tog) {
+          try {
+            await api(`/api/users/${tog.dataset.userToggle}`, 'PATCH', { disabled: tog.dataset.disabled === 'true' });
+            void renderAccountTab();
+          } catch (err) { notify(err.message); }
+          return;
+        }
+        const del = ev.target.closest('[data-user-del]');
+        if (del && window.confirm('Удалить пользователя?')) {
+          try {
+            await api(`/api/users/${del.dataset.userDel}`, 'DELETE');
+            notify('Пользователь удалён');
+            void renderAccountTab();
+          } catch (err) { notify(err.message); }
+        }
+      };
+    } catch (err) {
+      body.innerHTML = `<p class="failure">${escapeText(err.message)}</p>`;
+    }
+    return;
+  }
+  if (accountActiveTab === 'notify') {
+    body.innerHTML = '<p class="form-note">Загрузка настроек уведомлений…</p>';
+    try {
+      const cfg = await api('/api/notifications');
+      const s = cfg.smtp || {};
+      const t = cfg.telegram || {};
+      const evs = cfg.events || {};
+      body.innerHTML = `<form id="notify-form">
+        <section class="modal-section">
+          <h3>📧 Почта (SMTP)</h3>
+          <label class="port-choice"><input type="checkbox" id="nf-smtp-en" ${s.enabled ? 'checked' : ''}><span>Включить отправку на почту</span></label>
+          <div class="form-row-2" style="margin-top:8px">
+            <label>SMTP Host<input id="nf-smtp-host" value="${escapeText(s.host || '')}" placeholder="smtp.yandex.ru / smtp.gmail.com"></label>
+            <label>Порт<input id="nf-smtp-port" type="number" value="${s.port || 587}"></label>
+            <label>Шифрование<select id="nf-smtp-sec">
+              <option value="starttls" ${s.security === 'starttls' ? 'selected' : ''}>STARTTLS (587)</option>
+              <option value="ssl" ${s.security === 'ssl' ? 'selected' : ''}>SSL/TLS (465)</option>
+              <option value="none" ${s.security === 'none' ? 'selected' : ''}>Без шифрования (25)</option>
+            </select></label>
+            <label>Логин SMTP<input id="nf-smtp-user" value="${escapeText(s.username || '')}"></label>
+            <label>Пароль SMTP<input id="nf-smtp-pass" type="password" value="${escapeText(s.password || '')}" placeholder="Пароль приложения"></label>
+            <label>От кого (From)<input id="nf-smtp-from" value="${escapeText(s.fromAddr || '')}" placeholder="netforge@corp.ru"></label>
+          </div>
+          <label style="margin-top:6px">Получатели (через запятую)<input id="nf-smtp-to" value="${escapeText(s.toAddrs || '')}" placeholder="admin@corp.ru, noc@corp.ru"></label>
+        </section>
+        <section class="modal-section" style="margin-top:12px">
+          <h3>✈️ Telegram Bot</h3>
+          <label class="port-choice"><input type="checkbox" id="nf-tg-en" ${t.enabled ? 'checked' : ''}><span>Включить отправку в Telegram</span></label>
+          <div class="form-row-2" style="margin-top:8px">
+            <label>Bot Token (@BotFather)<input id="nf-tg-tok" type="password" value="${escapeText(t.botToken || '')}" placeholder="123456:ABC-DEF..."></label>
+            <label>Chat ID (пользователь или группа)<input id="nf-tg-chat" value="${escapeText(t.chatId || '')}" placeholder="-1001234567890"></label>
+            <label>Topic / Thread ID (необязательно)<input id="nf-tg-thread" value="${escapeText(t.threadId || '')}" placeholder="Для тем в супергруппе"></label>
+          </div>
+        </section>
+        <section class="modal-section" style="margin-top:12px">
+          <h3>События для уведомлений</h3>
+          <div class="mcp-toggles">
+            <label class="port-choice"><input type="checkbox" id="nf-ev-login" ${evs.login_failed ? 'checked' : ''}><span>Неудачные входы / Брутфорс</span></label>
+            <label class="port-choice"><input type="checkbox" id="nf-ev-user" ${evs.user_changed ? 'checked' : ''}><span>Изменение пользователей и ролей</span></label>
+            <label class="port-choice"><input type="checkbox" id="nf-ev-audit" ${evs.audit_alert ? 'checked' : ''}><span>Замечания по ссылкам и алерты аудита</span></label>
+            <label class="port-choice"><input type="checkbox" id="nf-ev-node" ${evs.node_error ? 'checked' : ''}><span>Ошибки узлов ВМ</span></label>
+          </div>
+        </section>
+        <div class="action-pair" style="margin-top:12px">
+          <button type="submit" class="button confirm">Сохранить настройки</button>
+          <button type="button" id="nf-test-smtp" class="button light">Тест Email</button>
+          <button type="button" id="nf-test-tg" class="button light">Тест Telegram</button>
+        </div>
+        <p id="nf-test-result" class="form-note" style="margin-top:8px"></p>
+      </form>
+      ${(cfg.history || []).length ? `<h4 style="margin-top:14px">Последние отправки</h4><table class="design-table">
+        <thead><tr><th>Время</th><th>Канал</th><th>Событие</th><th>Статус</th><th>Детали</th></tr></thead>
+        <tbody>${[...cfg.history].reverse().slice(0, 10).map((h) => `<tr>
+          <td><small>${escapeText(h.ts.slice(0, 19).replace('T', ' '))}</small></td>
+          <td>${escapeText(h.channel)}</td><td>${escapeText(h.event)}</td>
+          <td>${h.ok ? '✅' : '❌'}</td><td><small>${escapeText(h.detail)}</small></td>
+        </tr>`).join('')}</tbody></table>` : ''}`;
+      const saveNotify = async () => api('/api/notifications', 'PATCH', {
+        smtp: {
+          enabled: $('#nf-smtp-en').checked,
+          host: $('#nf-smtp-host').value.trim(),
+          port: Number($('#nf-smtp-port').value || 587),
+          security: $('#nf-smtp-sec').value,
+          username: $('#nf-smtp-user').value.trim(),
+          password: $('#nf-smtp-pass').value,
+          fromAddr: $('#nf-smtp-from').value.trim(),
+          toAddrs: $('#nf-smtp-to').value.trim(),
+        },
+        telegram: {
+          enabled: $('#nf-tg-en').checked,
+          botToken: $('#nf-tg-tok').value.trim(),
+          chatId: $('#nf-tg-chat').value.trim(),
+          threadId: $('#nf-tg-thread').value.trim(),
+        },
+        events: {
+          login_failed: $('#nf-ev-login').checked,
+          user_changed: $('#nf-ev-user').checked,
+          audit_alert: $('#nf-ev-audit').checked,
+          node_error: $('#nf-ev-node').checked,
+        },
+      });
+      $('#notify-form')?.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        try {
+          await saveNotify();
+          notify('Настройки уведомлений сохранены');
+        } catch (err) { notify(err.message); }
+      });
+      const runTest = async (ch) => {
+        const resEl = $('#nf-test-result');
+        resEl.textContent = 'Отправка тестового уведомления…';
+        try {
+          await saveNotify();
+          const res = await api('/api/notifications/test', 'POST', { channel: ch });
+          resEl.textContent = res.ok ? `✅ ${res.detail}` : `❌ Ошибка: ${res.error}`;
+        } catch (err) {
+          resEl.textContent = `❌ ${err.message}`;
+        }
+      };
+      $('#nf-test-smtp')?.addEventListener('click', () => { void runTest('smtp'); });
+      $('#nf-test-tg')?.addEventListener('click', () => { void runTest('telegram'); });
+    } catch (err) {
+      body.innerHTML = `<p class="failure">${escapeText(err.message)}</p>`;
+    }
+    return;
+  }
+  if (accountActiveTab === 'audit') {
+    body.innerHTML = '<p class="form-note">Загрузка журнала…</p>';
+    try {
+      const res = await api('/api/audit-log');
+      body.innerHTML = `<table class="design-table">
+        <thead><tr><th>Время (UTC)</th><th>Пользователь</th><th>Действие</th><th>Объект</th><th>IP</th><th>Итог</th></tr></thead>
+        <tbody>${(res.events || []).map((e) => `<tr>
+          <td><small>${escapeText(e.ts.slice(0, 19).replace('T', ' '))}</small></td>
+          <td><strong>${escapeText(e.user)}</strong></td>
+          <td><code>${escapeText(e.action)}</code></td>
+          <td>${escapeText(e.target || '—')}</td>
+          <td><small>${escapeText(e.ip || '—')}</small></td>
+          <td>${e.ok ? '✅' : '❌'}</td>
+        </tr>`).join('')}</tbody></table>`;
+    } catch (err) {
+      body.innerHTML = `<p class="failure">${escapeText(err.message)}</p>`;
+    }
+  }
+}
+
+// Share Links & Comments Management Dialog
+$('#share-button')?.addEventListener('click', () => {
+  $('#share-dialog').showModal();
+  void renderShareDialog();
+});
+
+$('#clone-shared-btn')?.addEventListener('click', async () => {
+  if (!window.confirm('Скопировать текущую схему общего стенда в ваш личный граф? (Прежний личный граф будет заменён)')) return;
+  try {
+    await api('/api/workspace/clone-from-shared', 'POST', {});
+    workspaceScope = 'personal';
+    for (const b of $('#workspace-switch').querySelectorAll('.mode-btn')) {
+      b.classList.toggle('is-active', b.dataset.wsScope === 'personal');
+    }
+    const snap = await api('/api/lab');
+    hasLoaded = false;
+    apply(snap);
+    $('#share-dialog').close();
+    notify('Общий стенд скопирован в ваш личный граф');
+  } catch (err) { notify(err.message); }
+});
+
+async function renderShareDialog() {
+  const body = $('#share-body');
+  body.innerHTML = '<p class="form-note">Загрузка ссылок…</p>';
+  try {
+    const res = await api('/api/shares');
+    const list = res.shares || [];
+    body.innerHTML = `<section class="modal-section">
+      <h3>Создать ссылку доступа (без логина)</h3>
+      <form id="create-share-form" class="form-row-2" style="gap:8px">
+        <label>Название ссылки<input id="sh-title" required maxlength="80" placeholder="Схема сети на согласование"></label>
+        <label>Какой граф открыть
+          <select id="sh-scope">
+            <option value="${workspaceScope}" selected>${workspaceScope === 'personal' ? 'Мой личный граф' : 'Общий стенд'}</option>
+            <option value="${workspaceScope === 'personal' ? 'shared' : 'personal'}">${workspaceScope === 'personal' ? 'Общий стенд' : 'Мой личный граф'}</option>
+          </select>
+        </label>
+        <label>Права по ссылке
+          <select id="sh-perm">
+            <option value="comment">Просмотр + заметки и замечания</option>
+            <option value="view">Только просмотр (без замечаний)</option>
+          </select>
+        </label>
+        <label>Срок действия
+          <select id="sh-ttl">
+            <option value="0">Бессрочно</option>
+            <option value="24">24 часа</option>
+            <option value="168">7 дней</option>
+            <option value="720">30 дней</option>
+          </select>
+        </label>
+        <div style="display:flex;align-items:end"><button type="submit" class="button confirm">Создать ссылку</button></div>
+      </form>
+    </section>
+    <h3 style="margin-top:14px">Активные ссылки (${list.length})</h3>
+    ${list.length ? `<table class="design-table">
+      <thead><tr><th>Название</th><th>Граф</th><th>Права</th><th>Замечания</th><th>Действия</th></tr></thead>
+      <tbody>${list.map((s) => {
+        const url = `${location.origin}/?share=${encodeURIComponent(s.token)}`;
+        return `<tr>
+          <td><strong>${escapeText(s.title)}</strong><br><small><code>${escapeText(url)}</code></small></td>
+          <td>${s.scope === 'personal' ? '👤 Личный' : '🌐 Общий'}</td>
+          <td>${s.permission === 'comment' ? '💬 Просмотр + замечания' : '👁 Только просмотр'}</td>
+          <td><button type="button" class="button light" data-share-comments="${escapeText(s.token)}">💬 ${s.openComments} / ${s.commentsCount}</button></td>
+          <td>
+            <button type="button" class="button light" data-copy-url="${escapeText(url)}">Копировать</button>
+            <button type="button" class="button destructive" data-share-del="${escapeText(s.token)}">Отозвать</button>
+          </td>
+        </tr>`;
+      }).join('')}</tbody></table>` : '<p class="form-note">Пока нет созданных ссылок.</p>'}
+    <div id="share-comments-panel" style="margin-top:14px"></div>`;
+    $('#create-share-form')?.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      try {
+        const created = await api('/api/shares', 'POST', {
+          title: $('#sh-title').value.trim(),
+          scope: $('#sh-scope').value,
+          permission: $('#sh-perm').value,
+          expiresHours: Number($('#sh-ttl').value || 0),
+        });
+        const url = `${location.origin}/?share=${encodeURIComponent(created.share.token)}`;
+        void copyText(url, 'Ссылка создана и скопирована в буфер');
+        void renderShareDialog();
+      } catch (err) { notify(err.message); }
+    });
+    body.onclick = async (ev) => {
+      const cp = ev.target.closest('[data-copy-url]');
+      if (cp) { void copyText(cp.dataset.copyUrl, 'Ссылка скопирована'); return; }
+      const del = ev.target.closest('[data-share-del]');
+      if (del && window.confirm('Отозвать ссылку доступа?')) {
+        await api(`/api/shares/${encodeURIComponent(del.dataset.shareDel)}`, 'DELETE');
+        void renderShareDialog();
+        return;
+      }
+      const cm = ev.target.closest('[data-share-comments]');
+      if (cm) {
+        void loadOwnerShareComments(cm.dataset.shareComments);
+      }
+    };
+  } catch (err) {
+    body.innerHTML = `<p class="failure">${escapeText(err.message)}</p>`;
+  }
+}
+
+async function loadOwnerShareComments(token) {
+  const panel = $('#share-comments-panel');
+  if (!panel) return;
+  panel.innerHTML = '<p class="form-note">Загрузка замечаний…</p>';
+  try {
+    const res = await api(`/api/shares/${encodeURIComponent(token)}/comments`);
+    const list = res.comments || [];
+    panel.innerHTML = `<h4>Замечания по ссылке «${escapeText(res.share.title)}» (${list.length})</h4>` + (list.length
+      ? list.map((c) => `<div class="comment-card ${c.resolved ? 'is-resolved' : ''}">
+          <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
+            <strong>${escapeText(c.author)}</strong>
+            <small>${escapeText(c.targetLabel || 'Схема')} · ${escapeText(c.created.slice(0, 19).replace('T', ' '))}</small>
+          </div>
+          <p style="margin:6px 0">${escapeText(c.text)}</p>
+          <div class="action-pair">
+            <button type="button" class="button light" data-cm-resolve="${escapeText(c.id)}" data-cm-val="${!c.resolved}">${c.resolved ? 'Открыть снова' : '✅ Отметить решённым'}</button>
+            <button type="button" class="button destructive" data-cm-del="${escapeText(c.id)}">Удалить</button>
+          </div>
+        </div>`).join('')
+      : '<p class="form-note">По этой ссылке замечаний пока нет.</p>');
+    panel.onclick = async (ev) => {
+      const rbtn = ev.target.closest('[data-cm-resolve]');
+      if (rbtn) {
+        await api(`/api/shares/${encodeURIComponent(token)}/comments/${encodeURIComponent(rbtn.dataset.cmResolve)}`, 'PATCH', { resolved: rbtn.dataset.cmVal === 'true' });
+        void loadOwnerShareComments(token);
+        return;
+      }
+      const dbtn = ev.target.closest('[data-cm-del]');
+      if (dbtn) {
+        await api(`/api/shares/${encodeURIComponent(token)}/comments/${encodeURIComponent(dbtn.dataset.cmDel)}`, 'DELETE');
+        void loadOwnerShareComments(token);
+      }
+    };
+  } catch (err) {
+    panel.innerHTML = `<p class="failure">${escapeText(err.message)}</p>`;
+  }
+}
+
+// Guest Share Mode (/?share=<token>)
+async function startGuestShareMode() {
+  document.body.classList.add('is-guest-share');
+  uiMode = 'design';
+  syncUiModeClasses();
+  try {
+    const [view, models] = await Promise.all([
+      api(`/api/share/${encodeURIComponent(guestShareToken)}`),
+      api(`/api/models?share=${encodeURIComponent(guestShareToken)}`),
+    ]);
+    guestShareData = view;
+    modelCatalog = models.models || [];
+    vendorModelCatalog = models.vendorModels || [];
+    designModelCatalog = models.designModels || [];
+    $('#share-guest-bar').hidden = false;
+    const permTxt = view.share.permission === 'comment' ? 'Просмотр и замечания' : 'Только просмотр';
+    $('#share-guest-info').textContent = `🔗 «${view.share.title}» · Автор: ${view.share.ownerName} · ${permTxt}`;
+    $('#guest-comments-count').textContent = String((view.comments || []).length);
+    apply(view.lab);
+    status.textContent = 'Гостевой просмотр по ссылке';
+  } catch (err) {
+    $('#share-guest-bar').hidden = false;
+    $('#share-guest-info').textContent = `❌ ${err.message}`;
+  }
+}
+
+function openGuestCommentsDialog() {
+  if (!guestShareData) return;
+  const body = $('#guest-comments-body');
+  const canComment = guestShareData.share.permission === 'comment';
+  const curNode = selected?.type === 'node' ? nodeById(selected.id) : null;
+  const listHtml = (guestShareData.comments || []).map((c) => `<div class="comment-card ${c.resolved ? 'is-resolved' : ''}">
+    <div style="display:flex;justify-content:space-between;gap:8px">
+      <strong>${escapeText(c.author)}</strong>
+      <small>${c.resolved ? '✅ Решено · ' : ''}${escapeText(c.targetLabel || 'Схема')} · ${escapeText(c.created.slice(0, 19).replace('T', ' '))}</small>
+    </div>
+    <p style="margin:6px 0 0">${escapeText(c.text)}</p>
+  </div>`).join('') || '<p class="form-note">Замечаний пока нет.</p>';
+  body.innerHTML = (canComment ? `<form id="guest-comment-form" class="modal-section" style="margin-bottom:14px">
+    <h3>Оставить заметку / замечание</h3>
+    <div class="form-row-2">
+      <label>Ваше имя<input id="gc-author" required maxlength="48" placeholder="Иван (Заказчик / Инженер)"></label>
+      <label>Привязка<input id="gc-target" readonly value="${escapeText(curNode ? `Узел: ${curNode.name}` : 'Общая схема')}"></label>
+    </div>
+    <label style="margin-top:6px">Текст замечания<textarea id="gc-text" rows="3" required maxlength="600" placeholder="Опишите замечание или предложение по топологии…"></textarea></label>
+    <button type="submit" class="button confirm" style="margin-top:8px">Отправить замечание</button>
+  </form>` : '<p class="form-note">Ссылка открыта только для просмотра.</p>') + listHtml;
+  $('#guest-comment-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    try {
+      const res = await api(`/api/share/${encodeURIComponent(guestShareToken)}/comments`, 'POST', {
+        author: $('#gc-author').value.trim(),
+        text: $('#gc-text').value.trim(),
+        targetType: curNode ? 'node' : 'canvas',
+        targetId: curNode ? String(curNode.id) : '',
+        targetLabel: curNode ? curNode.name : 'Общая схема',
+      });
+      guestShareData.comments.push(res.comment);
+      $('#guest-comments-count').textContent = String(guestShareData.comments.length);
+      notify('Замечание отправлено');
+      openGuestCommentsDialog();
+    } catch (err) { notify(err.message); }
+  });
+  if (!$('#guest-comments-dialog').open) $('#guest-comments-dialog').showModal();
+}
+
+$('#guest-comments-btn')?.addEventListener('click', () => openGuestCommentsDialog());
+$('#guest-bom-btn')?.addEventListener('click', () => {
+  if (!guestShareData?.bom) return;
+  bomData = guestShareData.bom;
+  bomActiveTab = 'equipment';
+  $('#bom-dialog').showModal();
+  renderBomTab();
+});
+$('#guest-drc-btn')?.addEventListener('click', () => {
+  if (!guestShareData?.drc) return;
+  const rep = guestShareData.drc;
+  const s = rep.summary || {};
+  $('#drc-body').innerHTML = `<div class="drc-summary">
+    <span class="drc-pill err">Ошибок: ${s.errors || 0}</span>
+    <span class="drc-pill warn">Предупреждений: ${s.warnings || 0}</span>
+    <span class="drc-pill">Замечаний: ${s.infos || 0}</span>
+  </div>` + (rep.findings || []).map((f) => `<div class="drc-card sev-${escapeText(f.severity)}"><strong>${escapeText(f.title)}</strong><p class="form-note">${escapeText(f.detail)}</p></div>`).join('');
+  $('#drc-dialog').showModal();
+});
+$('#guest-rack-btn')?.addEventListener('click', () => openRackDialog());
+
+// Built-in AI Assistant Chat + Provider Config inside #mcp-dialog
+let aiConfigState = null;
+let aiChatHistory = [];
+
+$('#mcp-ai-tabs')?.addEventListener('click', (event) => {
+  const btn = event.target.closest('[data-mcp-tab]');
+  if (!btn) return;
+  const tab = btn.dataset.mcpTab;
+  for (const b of $('#mcp-ai-tabs').querySelectorAll('.subtab')) b.classList.toggle('is-active', b === btn);
+  $('#mcp-pane-ai').hidden = tab !== 'ai';
+  $('#mcp-pane-server').hidden = tab !== 'mcp';
+});
+
+function renderAiConfig(cfg) {
+  aiConfigState = cfg;
+  const sel = $('#ai-provider-select');
+  if (sel && cfg.presets) {
+    sel.replaceChildren(...cfg.presets.map((p) => new Option(p.label, p.id, false, p.id === cfg.provider)));
+  }
+  $('#ai-baseurl-input').value = cfg.baseUrl || '';
+  $('#ai-model-input').value = cfg.model || '';
+  $('#ai-apikey-input').value = cfg.apiKey || '';
+  $('#ai-use-mcp').checked = cfg.useMcpTools !== false;
+  const isAdmin = authState.user?.role === 'admin';
+  $('#ai-save-btn').disabled = !isAdmin;
+  $('#ai-config-status').textContent = isAdmin
+    ? `Активный провайдер: ${cfg.provider} · модель: ${cfg.model || 'не задана'}`
+    : `Провайдер настраивается администратором (${cfg.provider} · ${cfg.model || '—'})`;
+}
+
+$('#ai-provider-select')?.addEventListener('change', () => {
+  const pid = $('#ai-provider-select').value;
+  const preset = (aiConfigState?.presets || []).find((p) => p.id === pid);
+  if (preset && preset.id !== 'custom') {
+    $('#ai-baseurl-input').value = preset.baseUrl;
+    if (preset.defaultModel) $('#ai-model-input').value = preset.defaultModel;
+  }
+});
+
+$('#ai-config-form')?.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  try {
+    const updated = await api('/api/ai/config', 'PATCH', {
+      provider: $('#ai-provider-select').value,
+      baseUrl: $('#ai-baseurl-input').value.trim(),
+      model: $('#ai-model-input').value.trim(),
+      apiKey: $('#ai-apikey-input').value,
+      useMcpTools: $('#ai-use-mcp').checked,
+    });
+    renderAiConfig(updated);
+    notify('Настройки ИИ-провайдера сохранены');
+  } catch (err) {
+    $('#ai-config-status').textContent = `❌ ${err.message}`;
+  }
+});
+
+$('#ai-test-btn')?.addEventListener('click', async () => {
+  const st = $('#ai-config-status');
+  st.textContent = 'Проверка подключения к API провайдера…';
+  try {
+    const res = await api('/api/ai/test', 'POST', {}, 15000);
+    if (res.ok) {
+      const sample = (res.models || []).slice(0, 8).join(', ');
+      st.textContent = `✅ Подключено! Найдено моделей: ${res.count}${sample ? ` (${sample}…)` : ''}`;
+    } else {
+      st.textContent = `❌ ${res.error}`;
+    }
+  } catch (err) {
+    st.textContent = `❌ ${err.message}`;
+  }
+});
+
+function renderAiChatMessages() {
+  const box = $('#ai-chat-messages');
+  if (!aiChatHistory.length) {
+    box.innerHTML = '<p class="form-note">Задайте вопрос ИИ-инженеру. Он автоматически вызовет локальные MCP-инструменты (с учётом вашей роли).</p>';
+    return;
+  }
+  box.innerHTML = aiChatHistory.map((m) => {
+    const toolsHtml = m.toolCalls?.length
+      ? `<div class="ai-tools-log">🔧 MCP: ${escapeText(m.toolCalls.map((t) => `${t.name}(${t.ok ? 'ok' : 'err'})`).join(', '))}</div>`
+      : '';
+    return `<div class="ai-msg ${m.role}">${escapeText(m.content)}${toolsHtml}</div>`;
+  }).join('');
+  box.scrollTop = box.scrollHeight;
+}
+
+async function sendAiPrompt(text) {
+  const clean = (text || '').trim();
+  if (!clean) return;
+  aiChatHistory.push({ role: 'user', content: clean });
+  renderAiChatMessages();
+  $('#ai-chat-send').disabled = true;
+  $('#ai-chat-input').disabled = true;
+  try {
+    const res = await api('/api/ai/chat', 'POST', {
+      messages: aiChatHistory.map((m) => ({ role: m.role, content: m.content })),
+    }, 65000);
+    aiChatHistory.push({ role: 'assistant', content: res.reply || '(пустой ответ)', toolCalls: res.toolCalls || [] });
+  } catch (err) {
+    aiChatHistory.push({ role: 'assistant', content: `❌ Ошибка ИИ: ${err.message}` });
+  } finally {
+    $('#ai-chat-send').disabled = false;
+    $('#ai-chat-input').disabled = false;
+    renderAiChatMessages();
+    $('#ai-chat-input').focus();
+  }
+}
+
+$('#ai-chat-form')?.addEventListener('submit', (event) => {
+  event.preventDefault();
+  const inp = $('#ai-chat-input');
+  const txt = inp.value;
+  inp.value = '';
+  void sendAiPrompt(txt);
+});
+
+$('#mcp-pane-ai')?.addEventListener('click', (event) => {
+  const qp = event.target.closest('[data-ai-prompt]');
+  if (qp) { void sendAiPrompt(qp.dataset.aiPrompt); return; }
+  if (event.target.closest('#ai-clear-chat')) {
+    aiChatHistory = [];
+    renderAiChatMessages();
+  }
+});
+
+// App Bootstrap
+async function bootstrapApp() {
+  if (guestShareToken) {
+    await startGuestShareMode();
+    return;
+  }
+  try {
+    const st = await api('/api/auth/status');
+    authState = st;
+    if (st.setupRequired || !st.authenticated) {
+      applyAuthUi();
+      showAuthScreen();
+      return;
+    }
+    applyAuthUi();
+    await startAuthenticatedSession();
+  } catch (err) {
+    status.textContent = `Ошибка инициализации: ${err.message}`;
+  }
+}
+
+void bootstrapApp();

@@ -303,14 +303,14 @@ fi
 
 READY=false
 for _ in $(seq 1 15); do
-  if systemctl is-active --quiet "$UNIT" && curl -fsS --noproxy '*' --max-time 1 "http://$CHECK_IP:$PORT/api/models" >/dev/null 2>&1; then
+  if systemctl is-active --quiet "$UNIT" && curl -fsS --noproxy '*' --max-time 1 "http://$CHECK_IP:$PORT/api/health" >/dev/null 2>&1; then
     READY=true
     break
   fi
   sleep 1
 done
 if [[ "$READY" != true ]]; then
-  echo "MikroTik Lab did not pass the HTTP readiness check." >&2
+  echo "NetForge Studio did not pass the HTTP readiness check." >&2
   exit 1
 fi
 systemctl enable "$UNIT"
@@ -318,13 +318,14 @@ systemctl enable "$UNIT"
 cat <<EOF
 
 ============================================================
-  MikroTik Lab установлен и запущен!
+  NetForge Studio установлен и запущен!
 ============================================================
   Web UI:      http://${DETECTED_IP}:${PORT}/
   MCP API:     http://${DETECTED_IP}:${PORT}/mcp
   Каталог:     ${INSTALL_DIR}
   Данные ВМ:   ${DATA_DIR}
   Сервис:      systemctl status mikrotik-lab-web.service
+  Сброс адм.:  runuser -u ${SERVICE_USER} -- python3 ${INSTALL_DIR}/lab.py --state "${DATA_DIR}" --reset-admin admin NEWPASS
   Логи:        journalctl -u mikrotik-lab-web.service -f
 ============================================================
 EOF
