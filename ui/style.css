@@ -190,6 +190,11 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round
 .cable-visible { stroke: #7691a2; stroke-width: 2.3; opacity: .92; transition: opacity .15s ease, stroke-width .15s ease; }
 .cable-visible.running { stroke: #168275; }
 .cable-visible.disabled { stroke: #d48215; stroke-dasharray: 6 5; opacity: .9; }
+.cable-visible.impaired { stroke: #9d50bb; stroke-dasharray: 3 3; }
+.cable-visible.audit-error { stroke: #c23947 !important; stroke-width: 3.4 !important; opacity: 1 !important; }
+.cable-visible.vlan-tagged { stroke: #6c4bb6 !important; stroke-width: 3.6 !important; opacity: 1 !important; }
+.cable-visible.vlan-untagged { stroke: #d48215 !important; stroke-width: 3.4 !important; opacity: 1 !important; }
+.cable-visible.vlan-dim { opacity: .14 !important; }
 .cable-visible.capturing { stroke: #2068c8; stroke-width: 3.4; }
 .cable-visible.selected, .cable:hover + .cable-visible, .cable:focus-visible + .cable-visible { stroke: #077568; stroke-width: 4; opacity: 1; }
 .cable-visible.topology-focus { stroke: #068978; stroke-width: 3.6; opacity: 1; }
@@ -548,8 +553,8 @@ dialog p { font-size: 13.5px; }
 #pc-command-form { display: flex; align-items: center; gap: 8px; padding: 10px 14px; }
 #pc-command-form label, #pc-command-form input { margin: 0; }
 #pc-command-form input { min-width: 0; font-family: ui-monospace, monospace; }
-#images-dialog, #mcp-dialog, #capsman-dialog { width: min(880px, calc(100vw - 28px)); max-height: calc(100dvh - 34px); padding: 0; overflow: hidden; }
-#images-dialog[open], #mcp-dialog[open], #capsman-dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr); }
+#images-dialog, #mcp-dialog, #capsman-dialog, #audit-dialog, #prod-export-dialog, #diff-dialog { width: min(920px, calc(100vw - 28px)); max-height: calc(100dvh - 34px); padding: 0; overflow: hidden; }
+#images-dialog[open], #mcp-dialog[open], #capsman-dialog[open], #audit-dialog[open], #prod-export-dialog[open], #diff-dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr); }
 #capsman-dialog { width: min(1040px, calc(100vw - 28px)); }
 .capsman-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px; margin-top: 12px; }
 .capsman-card { border: 1px solid var(--hairline); border-radius: 9px; padding: 12px 14px; background: #f8fbfc; }
@@ -691,3 +696,51 @@ body.is-printing-atlas .statusbar { display: none !important; }
   body.atlas-portrait .atlas-diagram-wrap svg { max-height: 680px !important; }
   body.atlas-portrait .atlas-tables { grid-template-columns: minmax(0, 1fr) !important; }
 }
+
+.impairment-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin: 6px 0 8px; }
+.impairment-grid label { margin: 0; font-size: 11px; color: var(--muted); }
+.impairment-grid input { margin-top: 2px; padding: 4px 6px; font-size: 12px; width: 100%; }
+.packet-sniffer-list {
+  display: grid; gap: 4px; max-height: 240px; overflow-y: auto; margin-top: 8px; padding: 6px;
+  border: 1px solid #d7e3e9; border-radius: 7px; background: #0f1d2c; color: #dbe9f5;
+  font: 11px/1.4 ui-monospace, Consolas, monospace;
+}
+.pkt-row { display: grid; grid-template-columns: 52px auto minmax(0, 1fr); gap: 6px; align-items: baseline; padding: 2px 4px; border-bottom: 1px solid #1d3147; }
+.pkt-row:last-child { border-bottom: 0; }
+.pkt-proto { padding: 1px 5px; border-radius: 4px; background: #1d3e5e; color: #9cd6ff; font-weight: 700; font-size: 10px; text-align: center; }
+.pkt-vlan { padding: 1px 4px; border-radius: 4px; background: #16483e; color: #8af0cf; font-size: 10px; }
+.audit-issue-list { display: grid; gap: 7px; }
+.audit-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 11px; border-radius: 8px; border: 1px solid #dce6ec; background: #f8fbfc; font-size: 12.5px; }
+.audit-item.severity-error { border-color: #e6aeb4; background: #fdf3f4; color: #7a1d27; }
+.audit-item.severity-warn { border-color: #ebd0a8; background: #fdf8ef; color: #78480f; }
+.audit-item.severity-ok { border-color: #b5dfd3; background: #f2fbf7; color: #0b5d4e; }
+.failover-box { display: grid; gap: 8px; padding: 12px 14px; border-radius: 9px; border: 1px solid #cfe0e6; background: #f6fafb; }
+.failover-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; align-items: end; }
+.failover-controls label { margin: 0; font-size: 11.5px; }
+.failover-controls input, .failover-controls select { margin-top: 3px; padding: 5px 7px; font-size: 12px; width: 100%; }
+
+.vlan-xray-select {
+  min-height: 35px; padding: 5px 8px; border: 1px solid #ccd9e0; border-radius: 7px;
+  background: #fff; color: #263d50; font-size: 12.5px; font-weight: 600;
+}
+.vlan-xray-select.is-active { background: #efeafb; border-color: #8f72d4; color: #47298f; }
+.canvas-note {
+  position: absolute; min-width: 150px; max-width: 240px; padding: 8px 10px; border-radius: 8px;
+  border: 1px solid #dfd39f; background: #fffbe6; color: #473d14; font-size: 12px; line-height: 1.4;
+  box-shadow: 0 3px 10px rgba(20, 35, 50, .12); pointer-events: auto; z-index: 1; white-space: pre-wrap;
+  cursor: grab;
+}
+.canvas-note.note-blue { background: #ebf5ff; border-color: #aac9eb; color: #153c66; }
+.canvas-note.note-green { background: #eafaf3; border-color: #a6dbc4; color: #114b37; }
+.canvas-note.note-pink { background: #fdf0f4; border-color: #e6b5c4; color: #641c34; }
+.canvas-note-actions { position: absolute; top: 3px; right: 4px; display: flex; gap: 2px; opacity: 0; transition: opacity .12s; }
+.canvas-note:hover .canvas-note-actions { opacity: 1; }
+.canvas-note-actions button { border: 0; background: rgba(255,255,255,.7); border-radius: 4px; padding: 1px 5px; font-size: 11px; color: inherit; }
+.diff-view {
+  background: #0f1d2c; color: #dbe9f5; padding: 10px 12px; border-radius: 8px;
+  font: 11.5px/1.45 ui-monospace, Consolas, monospace; overflow-x: auto; max-height: 460px; overflow-y: auto;
+}
+.diff-line { white-space: pre; padding: 0 4px; }
+.diff-add { background: rgba(22, 156, 111, .22); color: #8ff5ce; }
+.diff-del { background: rgba(194, 57, 71, .24); color: #ffb3bc; }
+.diff-hunk { color: #8ac4ff; font-weight: 700; }

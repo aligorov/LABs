@@ -3,10 +3,12 @@
 import asyncio
 from collections import OrderedDict, deque
 import fcntl
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
 import os
 from pathlib import Path
+import random
 import re
 import secrets
 import selectors
@@ -28,6 +30,8 @@ ping HOST           отправить четыре ICMP-запроса
 traceroute HOST     показать маршрут (IPv4)
 port HOST PORT      проверить один TCP-порт
 curl URL            показать заголовки и содержимое HTTP/HTTPS (до 32 КиБ)
+serve http [PORT]   запустить встроенный HTTP-сервер на ПК (по умолч. 80)
+serve stop          остановить встроенный HTTP-сервер
 help                показать команды"""
 
 
@@ -218,6 +222,51 @@ def acquire_pc_lease(mac, dns):
     return f'IPv4 по DHCP: {settings["address"]}'
 
 
+_PC_HTTP_SERVER = None
+
+
+def _start_pc_http(port):
+    global _PC_HTTP_SERVER
+    if _PC_HTTP_SERVER is not None:
+        _PC_HTTP_SERVER.shutdown()
+        _PC_HTTP_SERVER.server_close()
+        _PC_HTTP_SERVER = None
+
+    class PcEchoHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            ip_out = pc_ip('-br', '-4', 'address', 'show', 'dev', 'eth0').strip()
+            body = json.dumps({
+                'ok': True,
+                'path': self.path,
+                'client': self.client_address[0],
+                'serverIfaces': ip_out,
+                'port': port,
+            }, ensure_ascii=False, indent=2).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt, *args):
+            pass
+
+    srv = ThreadingHTTPServer(('0.0.0.0', port), PcEchoHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    _PC_HTTP_SERVER = srv
+    return f'HTTP-сервер запущен на 0.0.0.0:{port}'
+
+
+def _stop_pc_http():
+    global _PC_HTTP_SERVER
+    if _PC_HTTP_SERVER is None:
+        return 'HTTP-сервер не запущен.'
+    _PC_HTTP_SERVER.shutdown()
+    _PC_HTTP_SERVER.server_close()
+    _PC_HTTP_SERVER = None
+    return 'HTTP-сервер остановлен.'
+
+
 def pc_command(command, network, mac, dns):
     parts = command.split()
     if not parts or parts == ['help']:
@@ -229,6 +278,20 @@ def pc_command(command, network, mac, dns):
         if network['mode'] != 'dhcp':
             raise ValueError('Выберите режим DHCP в настройках ПК.')
         return acquire_pc_lease(mac, dns)
+    if parts[0] == 'serve':
+        if len(parts) >= 2 and parts[1] == 'stop':
+            return _stop_pc_http()
+        if len(parts) >= 2 and parts[1] == 'http':
+            port = 80
+            if len(parts) == 3:
+                if not re.fullmatch(r'[0-9]{1,5}', parts[2]) or not 1 <= int(parts[2]) <= 65535:
+                    raise ValueError('Укажите TCP-порт от 1 до 65535.')
+                port = int(parts[2])
+            try:
+                return _start_pc_http(port)
+            except OSError as exc:
+                raise ValueError(f'Не удалось запустить HTTP на порту {port}: {exc}') from exc
+        raise ValueError('Используйте serve http [PORT] или serve stop')
     action, *arguments = parts
     if action in ('ping', 'traceroute', 'port'):
         count = 2 if action == 'port' else 1
@@ -290,6 +353,89 @@ def run_pc(wire_fd, control_fd, mac_address, settings, files):
             control.sendall(json.dumps({'output': output}, ensure_ascii=False).encode() + b'\n')
 
 
+def summarize_frame(frame):
+    """Return a concise human-readable L2/L3 summary for a raw Ethernet frame."""
+    if len(frame) < 14:
+        return {'size': len(frame), 'proto': 'RUNT', 'src': '', 'dst': '', 'vlans': [], 'info': f'{len(frame)}B'}
+    fmt_mac = lambda b: ':'.join(f'{x:02x}' for x in b)
+    dst_mac = fmt_mac(frame[0:6])
+    src_mac = fmt_mac(frame[6:12])
+    offset = 12
+    vlans = []
+    ethertype = struct.unpack('!H', frame[offset:offset + 2])[0]
+    while ethertype in (0x8100, 0x88a8) and offset + 4 <= len(frame):
+        tci = struct.unpack('!H', frame[offset + 2:offset + 4])[0]
+        vlans.append(tci & 0x0fff)
+        offset += 4
+        if offset + 2 > len(frame):
+            break
+        ethertype = struct.unpack('!H', frame[offset:offset + 2])[0]
+    payload = frame[offset + 2:]
+    proto = f'0x{ethertype:04x}'
+    src, dst, info = src_mac, dst_mac, ''
+
+    if ethertype <= 1500:
+        proto = 'STP/802.3' if dst_mac.startswith('01:80:c2:00:00:00') else '802.3'
+        info = f'len={ethertype}'
+    elif ethertype == 0x0806 and len(payload) >= 28:
+        proto = 'ARP'
+        op = struct.unpack('!H', payload[6:8])[0]
+        sip = socket.inet_ntoa(payload[14:18])
+        tip = socket.inet_ntoa(payload[24:28])
+        src, dst = sip, tip
+        info = f'Who has {tip}? Tell {sip}' if op == 1 else f'{sip} is at {src_mac}'
+    elif ethertype == 0x88cc:
+        proto, info = 'LLDP', 'Neighbor discovery'
+    elif ethertype == 0x8809:
+        sub = payload[0] if payload else 0
+        proto = 'LACP' if sub == 1 else 'SLOW'
+        info = 'LACPDU' if sub == 1 else f'subtype={sub}'
+    elif ethertype == 0x0800 and len(payload) >= 20:
+        ihl = (payload[0] & 0x0f) * 4
+        ip_proto = payload[9]
+        src = socket.inet_ntoa(payload[12:16])
+        dst = socket.inet_ntoa(payload[16:20])
+        l4 = payload[ihl:] if ihl >= 20 else b''
+        if ip_proto == 1 and len(l4) >= 4:
+            proto = 'ICMP'
+            ic_type = l4[0]
+            info = {8: 'Echo Request', 0: 'Echo Reply', 3: 'Dest Unreach', 11: 'Time Exceeded'}.get(ic_type, f'type={ic_type}')
+        elif ip_proto == 6 and len(l4) >= 14:
+            proto = 'TCP'
+            sp, dp = struct.unpack('!HH', l4[0:4])
+            fl = l4[13]
+            flags = ''.join(ch for bit, ch in ((2, 'S'), (16, 'A'), (1, 'F'), (4, 'R'), (8, 'P')) if fl & bit) or '.'
+            info = f':{sp} → :{dp} [{flags}]'
+        elif ip_proto == 17 and len(l4) >= 8:
+            sp, dp = struct.unpack('!HH', l4[0:4])
+            if {sp, dp} == {67, 68}:
+                proto, info = 'DHCP', f'UDP :{sp} → :{dp}'
+            elif dp == 53 or sp == 53:
+                proto, info = 'DNS', f':{sp} → :{dp}'
+            else:
+                proto, info = 'UDP', f':{sp} → :{dp}'
+        elif ip_proto == 89:
+            proto, info = 'OSPF', f'{src} → {dst}'
+        elif ip_proto == 112 and len(l4) >= 4:
+            proto = 'VRRP'
+            info = f'VRID={l4[1]} prio={l4[2]}'
+        else:
+            proto, info = f'IP/{ip_proto}', f'{len(payload)}B'
+    elif ethertype == 0x86dd and len(payload) >= 40:
+        proto = 'IPv6'
+        info = f'{len(payload)}B'
+    return {
+        'size': len(frame),
+        'srcMac': src_mac,
+        'dstMac': dst_mac,
+        'vlans': vlans,
+        'proto': proto,
+        'src': src,
+        'dst': dst,
+        'info': info,
+    }
+
+
 class Fabric:
     def __init__(self):
         self.loop = asyncio.new_event_loop()
@@ -303,11 +449,15 @@ class Fabric:
         self.web_servers = {}
         self.web_clients = {}
         self.captures = {}
+        self.endpoint_links = {}
+        self.impairments = {}
+        self.stats = {}
+        self.last_delivery = {}
 
     def call(self, operation):
         return asyncio.run_coroutine_threadsafe(operation, self.loop).result(timeout=10)
 
-    async def patch(self, links, switches, clouds):
+    async def patch(self, links, switches, clouds, link_meta=None):
         # A chain of software switches is one Ethernet domain. Collapsing it
         # also prevents a redundant virtual cable from circulating frames.
         components = {}
@@ -328,6 +478,17 @@ class Fabric:
                 domain = frozenset(member for member in members if member[0] not in switches)
                 self.domains.update(dict.fromkeys(domain, domain))
         self.learned.clear()
+
+        self.endpoint_links = {}
+        self.impairments = {}
+        for lid, meta in (link_meta or {}).items():
+            self.endpoint_links[meta['a']] = lid
+            self.endpoint_links[meta['b']] = lid
+            self.impairments[lid] = {
+                'delayMs': meta.get('delayMs', 0),
+                'jitterMs': meta.get('jitterMs', 0),
+                'lossPct': meta.get('lossPct', 0.0),
+            }
 
         retired = self.nat.keys() - clouds.keys()
         retired.update(slot for slot, (process, _) in self.nat.items() if not process or process.returncode is not None)
@@ -372,6 +533,24 @@ class Fabric:
                        'running' if (slot, 1) in self.streams else 'starting')
                 for slot, (process, _) in self.nat.items()}
 
+    def _deliver_frame(self, endpoint, header, frame):
+        peer = self.streams.get(endpoint)
+        if peer and peer.transport.get_write_buffer_size() < 262144:
+            peer.writelines((header, frame))
+
+    def _record_link_traffic(self, lid, frame_len, dropped=False):
+        st = self.stats.get(lid)
+        if not st:
+            st = {'pkts': 0, 'bytes': 0, 'dropped': 0, 'window': deque(maxlen=512)}
+            self.stats[lid] = st
+        now_m = time.monotonic()
+        if dropped:
+            st['dropped'] += 1
+        else:
+            st['pkts'] += 1
+            st['bytes'] += frame_len
+            st['window'].append((now_m, frame_len))
+
     def forward(self, local, header, frame):
         domain = self.domains.get(local)
         if not domain:
@@ -392,34 +571,93 @@ class Fabric:
             known = self.learned.get((domain, vlan, dst))
             if known and known[0] in self.streams and now - known[1] < 300:
                 destinations = {known[0]} - {local}
+
+        src_lid = self.endpoint_links.get(local)
+        recorded_lids = set()
+        now_m = time.monotonic()
         for endpoint in destinations:
-            peer = self.streams.get(endpoint)
-            if peer and peer.transport.get_write_buffer_size() < 262144:
-                peer.writelines((header, frame))
+            lid = src_lid or self.endpoint_links.get(endpoint)
+            imp = self.impairments.get(lid) if lid else None
+            if imp:
+                loss = imp.get('lossPct', 0.0)
+                if loss > 0 and random.random() * 100.0 < loss:
+                    if lid and lid not in recorded_lids:
+                        self._record_link_traffic(lid, len(frame), dropped=True)
+                        recorded_lids.add(lid)
+                    continue
+                if lid and lid not in recorded_lids:
+                    self._record_link_traffic(lid, len(frame), dropped=False)
+                    recorded_lids.add(lid)
+                delay_ms = imp.get('delayMs', 0)
+                jitter_ms = imp.get('jitterMs', 0)
+                if delay_ms > 0 or jitter_ms > 0:
+                    jit = random.uniform(-jitter_ms, jitter_ms) if jitter_ms > 0 else 0.0
+                    delay_s = max(0.0, (delay_ms + jit) / 1000.0)
+                    deliver_at = now_m + delay_s
+                    if jitter_ms == 0:
+                        deliver_at = max(deliver_at, self.last_delivery.get(endpoint, 0.0))
+                    self.last_delivery[endpoint] = deliver_at
+                    self.loop.call_later(max(0.0, deliver_at - now_m), self._deliver_frame, endpoint, header, frame)
+                    continue
+            elif lid and lid not in recorded_lids:
+                self._record_link_traffic(lid, len(frame), dropped=False)
+                recorded_lids.add(lid)
+            self._deliver_frame(endpoint, header, frame)
+
         if self.captures:
             now_wall = time.time()
             for cap in self.captures.values():
-                if cap['active'] and (local in cap['endpoints'] or bool(cap['endpoints'] & destinations)):
+                if not cap['active'] and cap.get('peek') and now_m - cap.get('last_peek', 0) > 25.0:
+                    cap['peek'] = False
+                    continue
+                if (cap['active'] or cap.get('peek')) and (local in cap['endpoints'] or bool(cap['endpoints'] & destinations)):
                     cap['frames'].append((now_wall, frame))
 
     async def capture_control(self, link_id, endpoints, action):
         eps = set(endpoints)
-        if action == 'start':
+        if action in ('start', 'peek'):
             cap = self.captures.get(link_id)
             if not cap:
-                cap = {'endpoints': eps, 'frames': deque(maxlen=5000), 'active': True, 'started': time.time()}
+                cap = {'endpoints': eps, 'frames': deque(maxlen=5000), 'active': action == 'start',
+                       'peek': action == 'peek', 'started': time.time(), 'last_peek': time.monotonic()}
                 self.captures[link_id] = cap
             else:
                 cap['endpoints'] = eps
-                cap['active'] = True
+                cap['last_peek'] = time.monotonic()
+                if action == 'start':
+                    cap['active'] = True
+                else:
+                    cap['peek'] = True
         elif action == 'stop':
             if cap := self.captures.get(link_id):
                 cap['active'] = False
+                cap['peek'] = False
         elif action == 'clear':
             if cap := self.captures.get(link_id):
                 cap['frames'].clear()
         cap = self.captures.get(link_id)
         return {'active': bool(cap and cap['active']), 'count': len(cap['frames']) if cap else 0}
+
+    async def recent_packets(self, link_id, endpoints, limit=50):
+        cap = self.captures.get(link_id)
+        if not cap or (not cap['active'] and not cap.get('peek')):
+            await self.capture_control(link_id, endpoints, 'peek')
+            cap = self.captures.get(link_id)
+        else:
+            cap['last_peek'] = time.monotonic()
+        frames = list(cap['frames'])[-limit:] if cap else []
+        out = []
+        for ts, pkt in frames:
+            summary = summarize_frame(pkt)
+            summary['ts'] = round(ts, 3)
+            out.append(summary)
+        return {
+            'linkId': link_id,
+            'active': bool(cap and cap['active']),
+            'peek': bool(cap and cap.get('peek')),
+            'totalCaptured': len(cap['frames']) if cap else 0,
+            'frames': out,
+        }
 
     async def export_pcap(self, link_id):
         cap = self.captures.get(link_id)
@@ -440,6 +678,25 @@ class Fabric:
             for link_id, cap in self.captures.items()
             if cap['active'] or cap['frames']
         }
+
+    async def link_stats_status(self):
+        now_m = time.monotonic()
+        out = {}
+        for lid, st in self.stats.items():
+            recent_bytes = 0
+            recent_pkts = 0
+            for ts, sz in st['window']:
+                if now_m - ts <= 3.0:
+                    recent_bytes += sz
+                    recent_pkts += 1
+            out[lid] = {
+                'pkts': st['pkts'],
+                'bytes': st['bytes'],
+                'dropped': st['dropped'],
+                'bps': int(recent_bytes * 8 / 3.0),
+                'pps': round(recent_pkts / 3.0, 1),
+            }
+        return out
 
     async def listen(self, slot, port_numbers):
         ports = []

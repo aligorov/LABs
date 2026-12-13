@@ -47,6 +47,13 @@ let spacePressed = false;
 let displayLayout = new Map();
 let submapShift = { gid: undefined, x: 0, y: 0 };
 const cliState = new Map();
+let auditMismatchLinkIds = new Set();
+let auditReport = null;
+let vlanXrayId = '';
+const undoStack = [];
+const nodeSnapsState = new Map();
+const linkPacketsState = new Map();
+let linkSnifferLoading = new Set();
 
 function tierOf(node) {
   const kind = kindOf(node);
@@ -676,13 +683,28 @@ function renderCables() {
     bundles.get(pairKey).push(link);
   }
 
+  const xrayMap = new Map();
+  if (vlanXrayId && auditReport?.vlanXray?.[vlanXrayId]) {
+    for (const entry of auditReport.vlanXray[vlanXrayId]) xrayMap.set(entry.linkId, entry);
+  }
+  const xrayClass = (lid) => {
+    if (!vlanXrayId) return '';
+    const hit = xrayMap.get(lid);
+    if (!hit) return 'vlan-dim';
+    if (hit.mismatch) return 'audit-error';
+    return (hit.aMode === 'tagged' || hit.bMode === 'tagged') ? 'vlan-tagged' : 'vlan-untagged';
+  };
+
   const singleSvg = singleLinks.map((link) => {
     const path = curve(anchor(link.a, link.b), anchor(link.b, link.a));
     const cap = lab.captures?.[link.id]?.active ? 'capturing' : '';
+    const imp = (link.delayMs || link.jitterMs || link.lossPct) ? 'impaired' : '';
+    const aud = auditMismatchLinkIds.has(link.id) ? 'audit-error' : '';
+    const xcls = xrayClass(link.id);
     const stateCls = link.disabled ? 'disabled' : (linkUp(link) ? 'running' : '');
     return `<path class="cable" data-link="${link.id}" d="${path}" tabindex="0" role="button"
              aria-label="${portLabel(link.a)} — ${portLabel(link.b)}"></path>
-      <path class="cable-visible ${selectionIs('link', link.id) ? 'selected' : ''} ${stateCls} ${cap}"
+      <path class="cable-visible ${selectionIs('link', link.id) ? 'selected' : ''} ${stateCls} ${imp} ${aud} ${xcls} ${cap}"
             data-link-visible="${link.id}" d="${path}" aria-hidden="true"></path>`;
   }).join('');
 
@@ -693,6 +715,9 @@ function renderCables() {
     const path = curve(aPt, bPt);
     const anyUp = list.some((l) => linkUp(l));
     const allDisabled = list.every((l) => l.disabled);
+    const anyImpaired = list.some((l) => l.delayMs || l.jitterMs || l.lossPct);
+    const anyAuditErr = list.some((l) => auditMismatchLinkIds.has(l.id));
+    const xcls = vlanXrayId ? (list.some((l) => xrayMap.has(l.id)) ? 'vlan-tagged' : 'vlan-dim') : '';
     const stateCls = allDisabled ? 'disabled' : (anyUp ? 'running' : '');
     const idsStr = list.map((l) => l.id).join(',');
     const midX = Math.round((aPt.x + bPt.x) / 2);
@@ -702,7 +727,7 @@ function renderCables() {
       : '';
     return `<path class="cable" data-link="${rep.id}" d="${path}" tabindex="0" role="button"
              aria-label="Связка (${list.length})"></path>
-      <path class="cable-visible bundle ${list.some((l) => selectionIs('link', l.id)) ? 'selected' : ''} ${stateCls}"
+      <path class="cable-visible bundle ${list.some((l) => selectionIs('link', l.id)) ? 'selected' : ''} ${stateCls} ${anyImpaired ? 'impaired' : ''} ${anyAuditErr ? 'audit-error' : ''} ${xcls}"
             data-link-visible="${rep.id}" data-bundle-links="${idsStr}" d="${path}" aria-hidden="true"></path>${badge}`;
   }).join('');
 
@@ -810,11 +835,22 @@ function renderGroupFrameHtml(grp) {
   </div>`;
 }
 
+function renderNoteHtml(note) {
+  const cls = note.color && note.color !== 'yellow' ? `note-${note.color}` : '';
+  return `<div class="canvas-note ${cls}" data-note-id="${escapeText(note.id)}" style="left:${note.x}px;top:${note.y}px">
+    <div class="canvas-note-actions">
+      <button type="button" data-edit-note="${escapeText(note.id)}" title="Изменить">✎</button>
+      <button type="button" data-del-note="${escapeText(note.id)}" title="Удалить">×</button>
+    </div>${escapeText(note.text)}</div>`;
+}
+
 function renderCanvas() {
   sizeWorld();
   const { directNodes, collapsedGroupsInView, expandedGroupsInView, ghosts } = viewItems();
+  const notesHtml = !currentGroupId ? (lab.notes || []).map(renderNoteHtml).join('') : '';
   devices.innerHTML = [
     ...expandedGroupsInView.map(renderGroupFrameHtml),
+    notesHtml,
     ...collapsedGroupsInView.map(renderGroupCardHtml),
     ...ghosts.map((g) => renderCardHtml(g.node, { isGhost: true, ghostPorts: g.ports })),
     ...directNodes.map((n) => renderCardHtml(n)),
@@ -940,6 +976,7 @@ function renderGroupDetails(root, grp) {
         : `<button type="button" class="button confirm" data-open-group="${escapeText(grp.id)}">Открыть подкарту</button>`}
       <button type="button" class="button light" data-toggle-expand-group="${escapeText(grp.id)}" title="${grp.expanded ? 'Свернуть обратно в блок' : 'Развернуть устройства прямо на схеме'}">${grp.expanded ? '⊟ Свернуть' : '⊞ Развернуть'}</button>
     </div>
+    <button type="button" class="button light details-action" style="margin-top:6px" data-clone-group="${escapeText(grp.id)}">Клонировать подкарту</button>
     ${pwr.length ? `<div class="action-pair" style="margin-top:6px">
       <button type="button" class="button confirm" data-group-action="start" data-group-id="${escapeText(grp.id)}" ${startCnt ? '' : 'disabled'}>${icon('play')}Запустить (${startCnt})</button>
       <button type="button" class="button light" data-group-action="stop" data-group-id="${escapeText(grp.id)}" ${stopCnt ? '' : 'disabled'}>${icon('stop')}Остановить (${stopCnt})</button>
@@ -984,6 +1021,9 @@ function renderDetails() {
   }
   const node = selected?.type === 'node' && nodeById(selected.id);
   const link = selected?.type === 'link' && lab.links.find((entry) => entry.id === selected.id);
+  if (link && document.activeElement?.closest(`[data-link-impairment-form="${link.id}"]`)) {
+    return;
+  }
   if (!node && !link) {
     renderLabOverview(root);
     return;
@@ -992,25 +1032,57 @@ function renderDetails() {
     const aNode = nodeById(link.a[0]);
     const bNode = nodeById(link.b[0]);
     const cap = lab.captures?.[link.id] || { active: false, count: 0 };
+    const st = lab.linkStats?.[link.id] || { pkts: 0, bytes: 0, bps: 0, pps: 0, dropped: 0 };
+    const pktData = linkPacketsState.get(link.id);
+    const formatRate = (bps) => (bps >= 1e6 ? `${(bps / 1e6).toFixed(2)} Мбит/с` : (bps >= 1000 ? `${(bps / 1000).toFixed(1)} кбит/с` : `${bps} бит/с`));
     const statusText = link.disabled
       ? 'Разорван вручную (Link Down)'
-      : (linkUp(link) ? 'Активно (оба узла работают)' : 'Неактивно (узел выключен)');
+      : (linkUp(link) ? `Активно · ${formatRate(st.bps)} (${st.pps} пак/с)` : 'Неактивно (узел выключен)');
+    const framesHtml = pktData?.frames?.length
+      ? `<div class="packet-sniffer-list">${[...pktData.frames].reverse().map((f) => {
+          const vlanTag = f.vlans?.length ? `<span class="pkt-vlan">VLAN ${f.vlans.join(',')}</span>` : '';
+          return `<div class="pkt-row">
+            <span class="pkt-proto">${escapeText(f.proto)}</span>
+            <span>${vlanTag}</span>
+            <span>${escapeText(f.src)} → ${escapeText(f.dst)} <small style="color:#89a7be">${escapeText(f.info || '')} (${f.size}B)</small></span>
+          </div>`;
+        }).join('')}</div>`
+      : `<p class="form-note">${pktData ? 'За время наблюдения кадров на линии пока не было.' : 'Нажмите «Сниффер (L2/L3)», чтобы увидеть последние кадры прямо в браузере.'}</p>`;
     root.innerHTML = `<div class="details-banner"><span class="detail-icon">${icon('link')}</span>
       <div><h3>Соединение</h3><p>${statusText}</p></div></div>
       <ul class="port-list">
         <li><code>${escapeText(portLabel(link.a))}</code><a href="#node-${aNode.id}" data-focus-node="${aNode.id}">К устройству</a></li>
         <li><code>${escapeText(portLabel(link.b))}</code><a href="#node-${bNode.id}" data-focus-node="${bNode.id}">К устройству</a></li>
       </ul>
+      <p class="form-note" style="margin-top:6px">Всего: ${st.pkts} пак. (${formatBytes(st.bytes)})${st.dropped ? ` · сброшено (loss): ${st.dropped}` : ''}</p>
       <div class="link-actions-box">
         <button type="button" class="button ${link.disabled ? 'confirm' : 'light'}" data-link-toggle="${escapeText(link.id)}" data-disabled="${!link.disabled}">
           ${link.disabled ? 'Восстановить линк (Link Up)' : 'Разорвать линк (Link Down)'}
         </button>
-        <p class="form-note">${cap.active ? `Идёт запись трафика… пакетов: ${cap.count}` : `Буфер .pcap: ${cap.count} пакетов`}</p>
-        <button type="button" class="button ${cap.active ? 'light' : 'confirm'}" data-link-pcap="${cap.active ? 'stop' : 'start'}" data-link-id="${escapeText(link.id)}">
-          ${cap.active ? 'Остановить захват .pcap' : 'Начать захват трафика (.pcap)'}
-        </button>
-        ${cap.count ? `<a class="button light" href="/api/links/${encodeURIComponent(link.id)}/pcap" download="capture-${escapeText(link.id)}.pcap">Скачать .pcap (${cap.count})</a>
-          <button type="button" class="button light" data-link-pcap="clear" data-link-id="${escapeText(link.id)}">Очистить буфер .pcap</button>` : ''}
+        <form data-link-impairment-form="${escapeText(link.id)}">
+          <strong style="font-size:12px;color:#274256">Эмуляция WAN / потерь на канале</strong>
+          <div class="impairment-grid">
+            <label>Задержка, мс<input name="delayMs" type="number" min="0" max="5000" value="${link.delayMs || 0}"></label>
+            <label>Джиттер, мс<input name="jitterMs" type="number" min="0" max="2000" value="${link.jitterMs || 0}"></label>
+            <label>Потери, %<input name="lossPct" type="number" min="0" max="100" step="0.5" value="${link.lossPct || 0}"></label>
+          </div>
+          <div class="action-pair">
+            <button type="submit" class="button light">Применить</button>
+            <button type="button" class="button light" data-link-impairment-reset="${escapeText(link.id)}" ${(link.delayMs || link.jitterMs || link.lossPct) ? '' : 'disabled'}>Сбросить</button>
+          </div>
+        </form>
+        <p class="form-note">${cap.active ? `Идёт запись .pcap… пакетов: ${cap.count}` : `Буфер .pcap: ${cap.count} пакетов`}</p>
+        <div class="action-pair">
+          <button type="button" class="button ${cap.active ? 'light' : 'confirm'}" data-link-pcap="${cap.active ? 'stop' : 'start'}" data-link-id="${escapeText(link.id)}">
+            ${cap.active ? 'Стоп .pcap' : 'Запись .pcap'}
+          </button>
+          <button type="button" class="button light" data-link-packets="${escapeText(link.id)}">${linkSnifferLoading.has(link.id) ? 'Опрос…' : 'Сниффер (L2/L3)'}</button>
+        </div>
+        ${cap.count ? `<div class="action-pair">
+          <a class="button light" href="/api/links/${encodeURIComponent(link.id)}/pcap" download="capture-${escapeText(link.id)}.pcap">Скачать .pcap (${cap.count})</a>
+          <button type="button" class="button light" data-link-pcap="clear" data-link-id="${escapeText(link.id)}">Очистить</button>
+        </div>` : ''}
+        ${framesHtml}
       </div>
       <div class="detail-section"><button class="button delete-action" data-action="unlink">${icon('trash')}Удалить кабель</button></div>`;
     return;
@@ -1159,8 +1231,27 @@ function renderDetails() {
       <button class="button light details-action" data-action="ports" ${canStart ? '' : 'disabled'}>Настроить порты</button>
     </div>
     <div class="detail-section">
-      <button class="button light details-action" data-action="script">Скрипт запуска</button>
+      <div class="action-pair">
+        <button class="button light details-action" data-action="script">Скрипт запуска</button>
+        <button class="button light details-action" data-action="prod-export" ${running ? '' : 'disabled'} title="Экспорт .rsc для физического железа с проверкой Hardware Offload">На железо (.rsc)</button>
+      </div>
       ${node.scriptError ? '<p class="script-message"></p>' : ''}
+    </div>
+    <div class="detail-section">
+      <h4>Снимки диска (.qcow2)</h4>
+      ${(() => {
+        const snapInfo = nodeSnapsState.get(node.id);
+        const rows = snapInfo?.snapshots || [];
+        return `<div class="winbox-field">
+          <input class="snap-name-in" placeholder="before-fw" maxlength="32" ${canStart ? '' : 'disabled'}>
+          <button type="button" class="button light" data-snap-create="${node.id}" ${canStart ? '' : 'disabled'}>Создать</button>
+          <button type="button" class="button light" data-snap-refresh="${node.id}" title="Обновить список">↻</button>
+        </div>
+        ${rows.length ? `<ul class="port-list" style="margin-top:6px">${rows.map((s) => `<li><code>${escapeText(s.tag)}</code><span class="port-row-peer">
+          <button type="button" class="button-link" data-snap-apply="${node.id}" data-snap-tag="${escapeText(s.tag)}" ${canStart ? '' : 'disabled'}>Откатить</button>
+          <button type="button" class="unlink-mini" data-snap-del="${node.id}" data-snap-tag="${escapeText(s.tag)}" ${canStart ? '' : 'disabled'} title="Удалить">${icon('close')}</button>
+        </span></li>`).join('')}</ul>` : `<p class="form-note">${canStart ? (snapInfo ? 'Снимков нет.' : 'Нажмите ↻ или введите имя снимка.') : 'Остановите роутер для создания или отката снимка.'}</p>`}`;
+      })()}
     </div>
     ${renderNodeGroupSection(node)}
     <div class="detail-section">
@@ -1316,14 +1407,21 @@ viewport.addEventListener('pointerdown', (event) => {
     return;
   }
   if (event.button !== 0) return;
-  if (event.target.closest('.card-quick, .card-more-ports, [data-open-group], [data-toggle-expand-group]')) return;
+  if (event.target.closest('.card-quick, .card-more-ports, [data-open-group], [data-toggle-expand-group], .canvas-note-actions')) return;
   const port = endpointOf(event.target);
-  const card = event.target.closest('.card');
-  const gCard = !card && event.target.closest('.group-card');
-  const frameHead = !card && !gCard && event.target.closest('.group-frame-head');
+  const noteEl = !port && event.target.closest('.canvas-note');
+  const card = !port && !noteEl && event.target.closest('.card');
+  const gCard = !card && !noteEl && event.target.closest('.group-card');
+  const frameHead = !card && !gCard && !noteEl && event.target.closest('.group-frame-head');
   const pointer = { pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, moved: false };
   if (port) {
     gesture = { ...pointer, kind: 'cable', port, hasCable: Boolean(linkAt(port)) };
+  } else if (noteEl) {
+    const nid = noteEl.dataset.noteId;
+    const note = (lab.notes || []).find((n) => n.id === nid);
+    if (!note) return;
+    gesture = { ...pointer, kind: 'move-note', nid, originX: note.x, originY: note.y, x: note.x, y: note.y,
+      start: canvasPoint(event.clientX, event.clientY) };
   } else if (gCard) {
     const gid = gCard.dataset.groupCard;
     const grp = groupById(gid);
@@ -1508,6 +1606,11 @@ viewport.addEventListener('pointermove', (event) => {
     previewNodeMove(gesture, point);
   } else if (gesture.kind === 'move-group') {
     previewGroupMove(gesture, point);
+  } else if (gesture.kind === 'move-note') {
+    gesture.x = coordinate(gesture.originX + Math.round(point.x - gesture.start.x));
+    gesture.y = coordinate(gesture.originY + Math.round(point.y - gesture.start.y));
+    const el = devices.querySelector(`[data-note-id="${CSS.escape(gesture.nid)}"]`);
+    if (el) { el.style.left = `${gesture.x}px`; el.style.top = `${gesture.y}px`; }
   } else if (gesture.kind === 'move-frame') {
     previewFrameMove(gesture, point);
   } else if (gesture.kind === 'marquee') {
@@ -1532,6 +1635,14 @@ viewport.addEventListener('pointerup', (event) => {
     lastCardClick = null;
     armed = null;
     selectNodes(complete.selection, selected?.id);
+    return;
+  }
+  if (complete.kind === 'move-note') {
+    if (complete.moved) {
+      canvasMovePending = true;
+      void change(`/api/notes/${encodeURIComponent(complete.nid)}`, 'PATCH', { x: complete.x, y: complete.y })
+        .catch(() => {}).finally(() => { canvasMovePending = false; renderCanvas(); });
+    }
     return;
   }
   if (complete.kind === 'move-group') {
@@ -1588,6 +1699,8 @@ viewport.addEventListener('pointerup', (event) => {
   if (complete.kind === 'move') {
     if (complete.moved) {
       lastCardClick = null;
+      undoStack.push({ type: 'positions', positions: complete.origins.map((o) => ({ id: o.id, x: o.rawX, y: o.rawY })) });
+      if (undoStack.length > 25) undoStack.shift();
       const positions = complete.origins.map((o) => ({
         id: o.id,
         x: coordinate(o.rawX + (complete.dx || 0)),
@@ -1715,7 +1828,10 @@ cables.addEventListener('pointerover', (event) => {
     path.classList.toggle('topology-focus', hit);
     path.classList.toggle('topology-dimmed', !hit);
   }
-  $('#canvas-hint').textContent = `${portLabel(link.a)} ↔ ${portLabel(link.b)}`;
+  const st = lab.linkStats?.[link.id];
+  const impNote = [link.delayMs ? `${link.delayMs}ms` : '', link.lossPct ? `${link.lossPct}% loss` : ''].filter(Boolean).join(', ');
+  const rateNote = st?.bps ? ` · ${st.bps >= 1000 ? `${(st.bps / 1000).toFixed(1)} кбит/с` : `${st.bps} бит/с`} (${st.pps} pps)` : '';
+  $('#canvas-hint').textContent = `${portLabel(link.a)} ↔ ${portLabel(link.b)}${rateNote}${impNote ? ` · [${impNote}]` : ''}`;
 });
 cables.addEventListener('pointerleave', () => {
   applyTopologyHighlight(hoveredNodeId);
@@ -2168,6 +2284,29 @@ $('#details').addEventListener('click', (event) => {
     }).catch(() => renderDetails());
     return;
   }
+  const pktBtn = event.target.closest('[data-link-packets]');
+  if (pktBtn) {
+    const lid = pktBtn.dataset.linkPackets;
+    linkSnifferLoading.add(lid);
+    renderDetails();
+    void api(`/api/links/${encodeURIComponent(lid)}/packets`)
+      .then((res) => linkPacketsState.set(lid, res))
+      .catch((err) => notify(err.message))
+      .finally(() => { linkSnifferLoading.delete(lid); renderDetails(); });
+    return;
+  }
+  const impReset = event.target.closest('[data-link-impairment-reset]');
+  if (impReset) {
+    impReset.disabled = true;
+    void change(`/api/links/${encodeURIComponent(impReset.dataset.linkImpairmentReset)}/state`, 'PATCH',
+      { delayMs: 0, jitterMs: 0, lossPct: 0 }).catch(() => renderDetails());
+    return;
+  }
+  const cloneBtn = event.target.closest('[data-clone-group]');
+  if (cloneBtn) {
+    openGroupDialog({ mode: 'clone', gid: cloneBtn.dataset.cloneGroup });
+    return;
+  }
   const pcapBtn = event.target.closest('[data-link-pcap]');
   if (pcapBtn) {
     pcapBtn.disabled = true;
@@ -2191,6 +2330,11 @@ $('#details').addEventListener('click', (event) => {
   const button = event.target.closest('[data-action]');
   if (!button || !selected) return;
   if (button.dataset.action === 'unlink') {
+    const lnk = lab.links.find((l) => l.id === selected.id);
+    if (lnk) {
+      undoStack.push({ type: 'relink', a: lnk.a, b: lnk.b });
+      if (undoStack.length > 25) undoStack.shift();
+    }
     button.disabled = true;
     void change(`/api/links/${selected.id}`, 'DELETE').catch(() => renderDetails());
     return;
@@ -2214,6 +2358,17 @@ $('#details').addEventListener('change', (event) => {
 });
 
 $('#details').addEventListener('submit', (event) => {
+  const impForm = event.target.closest('[data-link-impairment-form]');
+  if (impForm) {
+    event.preventDefault();
+    const fd = new FormData(impForm);
+    void change(`/api/links/${encodeURIComponent(impForm.dataset.linkImpairmentForm)}/state`, 'PATCH', {
+      delayMs: Math.round(Number(fd.get('delayMs')) || 0),
+      jitterMs: Math.round(Number(fd.get('jitterMs')) || 0),
+      lossPct: Number(fd.get('lossPct')) || 0,
+    }).then(() => notify('Параметры канала применены')).catch(() => {});
+    return;
+  }
   const form = event.target.closest('[data-cli-form]');
   if (!form) return;
   event.preventDefault();
@@ -2255,6 +2410,10 @@ async function performDeviceAction(id, action, trigger) {
   }
   if (action === 'capsman') {
     void openCapsmanDialog(id);
+    return;
+  }
+  if (action === 'prod-export') {
+    void openProdExport(id, trigger);
     return;
   }
   if (action === 'copy-winbox') {
@@ -3058,6 +3217,30 @@ function openGroupDialog(opts = { mode: 'create', nodeIds: [] }) {
   if (!dialog) return;
   groupDialogState = opts;
   $('#group-dialog-error').hidden = true;
+  const isCreate = opts.mode === 'create';
+  const hasIds = isCreate && (opts.nodeIds || []).length > 0;
+  $('#group-target-wrap').hidden = !(hasIds && (lab.groups || []).length);
+  $('#group-target-mode').value = 'new';
+  $('#group-existing-wrap').hidden = true;
+  $('#group-create-fields').hidden = false;
+  $('#group-clone-replace-wrap').hidden = opts.mode !== 'clone';
+  $('#group-existing-select').innerHTML = (lab.groups || []).map((g) =>
+    `<option value="${escapeText(g.id)}">${escapeText(groupChain(g.id).map((x) => x.name).join(' / '))}</option>`).join('');
+  if (opts.mode === 'clone') {
+    const src = groupById(opts.gid);
+    if (!src) return;
+    $('#group-dialog-title').textContent = `Клонировать «${src.name}»`;
+    $('#group-name-input').value = '';
+    $('#group-name-input').placeholder = 'Авто (следующий номер)';
+    $('#group-comment-input').value = '';
+    $('#group-clone-from').value = '';
+    $('#group-clone-to').value = '';
+    $('#group-dialog-note').textContent = 'Будут скопированы устройства и внутренние кабели (без внешних аплинков — подключите их вручную). Пустые поля — автонумерация (Шкаф 1 → Шкаф 2, R1A → R2A).';
+    dialog.showModal();
+    $('#group-name-input').focus();
+    return;
+  }
+  $('#group-name-input').placeholder = '';
   if (opts.mode === 'edit') {
     const grp = groupById(opts.gid);
     if (!grp) return;
@@ -3097,6 +3280,24 @@ $('#group-form')?.addEventListener('submit', async (event) => {
   errEl.hidden = true;
   saveBtn.disabled = true;
   try {
+    if (groupDialogState.mode === 'clone') {
+      const res = await change(`/api/groups/${encodeURIComponent(groupDialogState.gid)}/clone`, 'POST', {
+        name, replaceFrom: $('#group-clone-from').value, replaceTo: $('#group-clone-to').value,
+      }, false);
+      $('#group-dialog').close();
+      if (res?.group?.id) select('group', res.group.id);
+      notify('Подкарта клонирована');
+      return;
+    }
+    if (groupDialogState.mode === 'create' && $('#group-target-mode').value === 'existing') {
+      const gid = $('#group-existing-select').value;
+      await change(`/api/groups/${encodeURIComponent(gid)}`, 'PATCH', { addNodes: groupDialogState.nodeIds || [] }, false);
+      $('#group-dialog').close();
+      nodeSelection.clear();
+      select('group', gid);
+      return;
+    }
+    if (!name) throw new Error('Укажите название подкарты');
     if (groupDialogState.mode === 'edit') {
       await change(`/api/groups/${encodeURIComponent(groupDialogState.gid)}`, 'PATCH', { name, comment }, false);
       $('#group-dialog').close();
@@ -4417,6 +4618,23 @@ function renderAtlasDiagramSvg(spec) {
     </g>`);
   }
 
+  const notesSvg = [];
+  if (scopeGid === null && (lab.notes || []).length) {
+    const nColors = { yellow: ['#fffbe6', '#dfd39f', '#473d14'], blue: ['#ebf5ff', '#aac9eb', '#153c66'],
+      green: ['#eafaf3', '#a6dbc4', '#114b37'], pink: ['#fdf0f4', '#e6b5c4', '#641c34'] };
+    for (const nt of lab.notes) {
+      const [bg, brd, fg] = nColors[nt.color] || nColors.yellow;
+      const lines = nt.text.split('\n').slice(0, 6);
+      const nh = Math.max(42, 16 + lines.length * 14);
+      const nw = 190;
+      boxCoords.push({ x1: nt.x, y1: nt.y, x2: nt.x + nw, y2: nt.y + nh });
+      notesSvg.push(`<g transform="translate(${nt.x},${nt.y})">
+        <rect width="${nw}" height="${nh}" rx="7" fill="${bg}" stroke="${brd}" stroke-width="1.2"/>
+        ${lines.map((ln, idx) => `<text x="9" y="${17 + idx * 14}" fill="${fg}" font-size="10.5">${escapeText(atlasClip(ln, 30))}</text>`).join('')}
+      </g>`);
+    }
+  }
+
   if (!boxCoords.length) {
     return { svg: '<p class="atlas-empty">На этой схеме пока нет устройств.</p>', visibleLinks };
   }
@@ -4425,7 +4643,7 @@ function renderAtlasDiagramSvg(spec) {
   const maxX = Math.max(...boxCoords.map((b) => b.x2)) + 42;
   const maxY = Math.max(...boxCoords.map((b) => b.y2)) + 32;
   const svg = `<svg viewBox="${minX} ${minY} ${Math.max(320, maxX - minX)} ${Math.max(180, maxY - minY)}" xmlns="http://www.w3.org/2000/svg" stroke="none" role="img">
-    ${framesSvg.join('')}${cablesSvg.join('')}${groupsSvg.join('')}${cardsSvg.join('')}
+    ${framesSvg.join('')}${notesSvg.join('')}${cablesSvg.join('')}${groupsSvg.join('')}${cardsSvg.join('')}
   </svg>`;
   return { svg, visibleLinks };
 }
@@ -4732,5 +4950,316 @@ window.addEventListener('afterprint', () => {
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && atlasOpen && !document.querySelector('dialog[open]')) {
     closePrintAtlas();
+  }
+});
+
+// ==================== Network audit, failover test & production export ====================
+
+$('#group-target-mode')?.addEventListener('change', (event) => {
+  const existing = event.target.value === 'existing';
+  $('#group-existing-wrap').hidden = !existing;
+  $('#group-create-fields').hidden = existing;
+});
+
+let prodExportText = '';
+
+async function openProdExport(id, trigger) {
+  if (trigger) trigger.disabled = true;
+  try {
+    const res = await api(`/api/nodes/${id}/export?mode=production`, 'GET', null, 70000);
+    prodExportText = res.script;
+    const sevLabel = { error: 'Критично', warn: 'Внимание', info: 'Инфо' };
+    $('#prod-export-title').textContent = `Экспорт для железа: ${res.model}`;
+    $('#prod-export-body').innerHTML = `
+      ${res.changes.length ? `<div class="audit-issue-list">${res.changes.map((c) => `<div class="audit-item severity-ok">✓ ${escapeText(c)}</div>`).join('')}</div>` : ''}
+      ${res.warnings.length ? `<h4>Предупреждения (${res.warnings.length})</h4><div class="audit-issue-list">${res.warnings.map((w) =>
+        `<div class="audit-item severity-${w.severity === 'info' ? 'ok' : w.severity}"><span><strong>${sevLabel[w.severity] || w.severity}:</strong> ${escapeText(w.message)}<br><code>${escapeText(w.line.slice(0, 160))}</code></span></div>`).join('')}</div>` : '<p class="form-note">Предупреждений нет.</p>'}
+      <textarea class="mcp-snippet" readonly rows="16" spellcheck="false">${escapeText(res.script)}</textarea>`;
+    const dl = $('#prod-export-download');
+    dl.href = URL.createObjectURL(new Blob([res.script], { type: 'text/plain;charset=utf-8' }));
+    dl.download = res.filename;
+    $('#prod-export-dialog').showModal();
+  } catch (error) {
+    notify(error.message);
+  } finally {
+    if (trigger) trigger.disabled = false;
+  }
+}
+$('#prod-export-copy')?.addEventListener('click', () => { void copyText(prodExportText, '.rsc скопирован'); });
+
+function renderAuditReport(rep) {
+  const s = rep.summary;
+  const sevCls = (x) => (x === 'ok' ? 'ok' : x === 'warn' ? 'warn' : 'error');
+  const items = [];
+  for (const r of rep.routerIssues) items.push(`<div class="audit-item severity-warn"><span><strong>${escapeText(r.name)}</strong>: ${escapeText(r.message)}</span></div>`);
+  for (const l of rep.linkAudits) items.push(`<div class="audit-item severity-${l.severity}"><span><strong>${escapeText(l.a)} ↔ ${escapeText(l.b)}</strong><br>${escapeText(l.detail)}</span><button type="button" class="button light submap-btn" data-audit-link="${escapeText(l.linkId)}">Показать</button></div>`);
+  for (const b of rep.bondIssues) items.push(`<div class="audit-item severity-${b.severity}"><span><strong>${escapeText(b.router)}</strong>: ${escapeText(b.detail)}</span></div>`);
+  for (const g of rep.vrrpGroups) items.push(`<div class="audit-item severity-${sevCls(g.status)}"><span><strong>${escapeText(g.key)}</strong>: ${escapeText(g.detail)}<br><small>${g.members.map((m) => `${escapeText(m.router)}=${m.role}`).join(' · ')}</small></span></div>`);
+  for (const r of rep.routingIssues) items.push(`<div class="audit-item severity-error"><span><strong>${r.proto} ${escapeText(r.router)}</strong> → ${escapeText(String(r.peer))}: ${escapeText(r.detail)}</span></div>`);
+  const pcs = lab.nodes.filter((n) => kindOf(n) === 'pc' && n.status === 'running');
+  const linkOpts = lab.links.filter((l) => !l.disabled).map((l) => `<option value="${escapeText(l.id)}">${escapeText(portLabel(l.a))} ↔ ${escapeText(portLabel(l.b))}</option>`).join('');
+  $('#audit-body').innerHTML = `
+    <div class="overview-grid">
+      <div class="stat-card ${s.issuesCount ? 'err' : 'ok'}"><strong>${s.issuesCount}</strong><span>проблем</span></div>
+      <div class="stat-card"><strong>${s.routersChecked}/${s.routersTotal}</strong><span>роутеров проверено</span></div>
+      <div class="stat-card"><strong>${s.vrrpOk}/${s.vrrpTotal}</strong><span>VRRP OK</span></div>
+      <div class="stat-card ${s.vlanMismatches ? 'err' : ''}"><strong>${s.vlanMismatches}</strong><span>VLAN-расхождений</span></div>
+    </div>
+    <div class="audit-issue-list" style="margin-top:12px">${items.join('') || '<div class="audit-item severity-ok">Нет данных (запустите роутеры)</div>'}</div>
+    <div class="failover-box" style="margin-top:14px">
+      <strong>Failover-тест связности</strong>
+      <div class="failover-controls">
+        <label>Тестовый ПК<select id="fo-pc">${pcs.map((p) => `<option value="${p.id}">${escapeText(p.name)}</option>`).join('')}</select></label>
+        <label>Цель (ping)<input id="fo-target" value="8.8.8.8"></label>
+        <label>Кабель для обрыва<select id="fo-link"><option value="">— без обрыва (только baseline) —</option>${linkOpts}</select></label>
+        <button type="button" id="fo-run" class="button confirm" ${pcs.length ? '' : 'disabled'}>Запустить</button>
+      </div>
+      <pre id="fo-result" class="cli-output" hidden></pre>
+    </div>`;
+}
+
+async function runAudit() {
+  const btn = $('#audit-refresh');
+  btn.disabled = true;
+  $('#audit-body').innerHTML = '<p class="form-note">Опрос роутеров по REST API…</p>';
+  try {
+    auditReport = await api('/api/lab/audit', 'POST', {}, 60000);
+    auditMismatchLinkIds = new Set(auditReport.linkAudits.filter((l) => l.severity === 'error').map((l) => l.linkId));
+    renderAuditReport(auditReport);
+    renderCanvas();
+  } catch (error) {
+    $('#audit-body').innerHTML = `<p class="failure">${escapeText(error.message)}</p>`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+$('#audit-button')?.addEventListener('click', () => { $('#audit-dialog').showModal(); void runAudit(); });
+$('#audit-refresh')?.addEventListener('click', () => { void runAudit(); });
+$('#audit-dialog')?.addEventListener('close', () => { auditMismatchLinkIds = new Set(); renderCanvas(); });
+$('#audit-body')?.addEventListener('click', async (event) => {
+  const showBtn = event.target.closest('[data-audit-link]');
+  if (showBtn) {
+    $('#audit-dialog').close();
+    select('link', showBtn.dataset.auditLink);
+    return;
+  }
+  const run = event.target.closest('#fo-run');
+  if (!run) return;
+  run.disabled = true;
+  const out = $('#fo-result');
+  out.hidden = false;
+  out.textContent = 'Выполняется (ping → обрыв кабеля → ping → восстановление → ping)…';
+  try {
+    const res = await api('/api/lab/failover-test', 'POST', {
+      pcId: Number($('#fo-pc').value), target: $('#fo-target').value, linkId: $('#fo-link').value || null,
+    }, 90000);
+    const mark = (p) => (p ? (p.ok ? '✓ OK' : '✗ FAIL') : '—');
+    out.textContent = `${res.ok ? 'ТЕСТ ПРОЙДЕН' : 'ТЕСТ НЕ ПРОЙДЕН'}\nПК: ${res.pcName} → ${res.target}\nBaseline: ${mark(res.baseline)}\n` +
+      (res.linkLabel ? `Обрыв ${res.linkLabel}: ${mark(res.duringOutage)}\nПосле восстановления: ${mark(res.recovered)}\n` : '');
+  } catch (error) {
+    out.textContent = `Ошибка: ${error.message}`;
+  } finally {
+    run.disabled = false;
+  }
+});
+
+// ==================== VLAN X-Ray, Audit Auto-Fix, Snapshots, Config Diff, Notes & Undo ====================
+
+function refreshVlanXraySelect() {
+  const sel = $('#vlan-xray-select');
+  if (!sel) return;
+  const cur = sel.value;
+  const vlans = Object.keys(auditReport?.vlanXray || {}).sort((a, b) => Number(a) - Number(b));
+  sel.innerHTML = `<option value="">VLAN: все</option>` +
+    vlans.map((v) => `<option value="${escapeText(v)}" ${cur === v ? 'selected' : ''}>VLAN ${escapeText(v)}</option>`).join('');
+  sel.classList.toggle('is-active', Boolean(sel.value));
+}
+
+$('#vlan-xray-select')?.addEventListener('change', (event) => {
+  vlanXrayId = event.target.value;
+  event.target.classList.toggle('is-active', Boolean(vlanXrayId));
+  renderCables();
+});
+
+// Extend audit rendering to include VLAN Auto-Fix buttons + refresh X-Ray selector
+const _origRenderAudit = renderAuditReport;
+renderAuditReport = function (rep) {
+  _origRenderAudit(rep);
+  refreshVlanXraySelect();
+  for (const row of $('#audit-body').querySelectorAll('[data-audit-link]')) {
+    const lid = row.dataset.auditLink;
+    const item = rep.linkAudits.find((l) => l.linkId === lid);
+    if (item?.fixes?.length) {
+      const fixBtn = document.createElement('button');
+      fixBtn.type = 'button';
+      fixBtn.className = 'button confirm submap-btn';
+      fixBtn.dataset.auditFix = lid;
+      fixBtn.textContent = 'Исправить VLAN';
+      row.before(fixBtn);
+    }
+  }
+};
+
+$('#audit-body')?.addEventListener('click', async (event) => {
+  const fixBtn = event.target.closest('[data-audit-fix]');
+  if (!fixBtn) return;
+  fixBtn.disabled = true;
+  try {
+    const res = await api('/api/lab/audit/fix', 'POST', { linkId: fixBtn.dataset.auditFix }, 30000);
+    notify(`Применено: ${res.applied.join(', ')}`);
+    await runAudit();
+  } catch (err) {
+    notify(err.message);
+    fixBtn.disabled = false;
+  }
+});
+
+// Disk snapshots (.qcow2) inside Router Inspector
+$('#details').addEventListener('click', async (event) => {
+  const refBtn = event.target.closest('[data-snap-refresh]');
+  const creBtn = event.target.closest('[data-snap-create]');
+  const appBtn = event.target.closest('[data-snap-apply]');
+  const delBtn = event.target.closest('[data-snap-del]');
+  if (!refBtn && !creBtn && !appBtn && !delBtn) return;
+  const slot = Number((refBtn || creBtn || appBtn || delBtn).dataset[
+    refBtn ? 'snapRefresh' : creBtn ? 'snapCreate' : appBtn ? 'snapApply' : 'snapDel'
+  ]);
+  try {
+    if (refBtn) {
+      nodeSnapsState.set(slot, await api(`/api/nodes/${slot}/snapshots`));
+    } else if (creBtn) {
+      const tag = $('#details').querySelector('.snap-name-in')?.value?.trim() || `snap-${Date.now().toString().slice(-4)}`;
+      creBtn.disabled = true;
+      nodeSnapsState.set(slot, await api(`/api/nodes/${slot}/snapshots`, 'POST', { action: 'create', name: tag }, 25000));
+      notify(`Снимок «${tag}» создан`);
+    } else if (appBtn) {
+      appBtn.disabled = true;
+      nodeSnapsState.set(slot, await api(`/api/nodes/${slot}/snapshots`, 'POST', { action: 'apply', name: appBtn.dataset.snapTag }, 25000));
+      notify(`Откат к снимку «${appBtn.dataset.snapTag}» выполнен`);
+    } else if (delBtn) {
+      delBtn.disabled = true;
+      nodeSnapsState.set(slot, await api(`/api/nodes/${slot}/snapshots`, 'POST', { action: 'delete', name: delBtn.dataset.snapTag }, 25000));
+    }
+    renderDetails();
+  } catch (err) {
+    notify(err.message);
+    renderDetails();
+  }
+});
+
+// Config Diff Modal
+$('#diff-button')?.addEventListener('click', () => {
+  const running = lab.nodes.filter((n) => kindOf(n) === 'router' && n.status === 'running');
+  if (running.length < 2) {
+    notify('Запустите минимум два роутера CHR для сравнения конфигураций');
+    return;
+  }
+  const opts = running.map((r) => `<option value="${r.id}">${escapeText(r.name)} (${escapeText(modelOf(r) || 'CHR')})</option>`).join('');
+  $('#diff-a').innerHTML = opts;
+  $('#diff-b').innerHTML = opts;
+  if (running.length >= 2) $('#diff-b').value = String(running[1].id);
+  $('#diff-body').innerHTML = '<p class="form-note">Выберите два роутера и нажмите «Сравнить».</p>';
+  $('#diff-dialog').showModal();
+});
+
+$('#diff-run')?.addEventListener('click', async () => {
+  const a = $('#diff-a').value;
+  const b = $('#diff-b').value;
+  const btn = $('#diff-run');
+  btn.disabled = true;
+  $('#diff-body').innerHTML = '<p class="form-note">Экспорт и сравнение конфигураций…</p>';
+  try {
+    const res = await api(`/api/lab/diff?a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}`, 'GET', null, 70000);
+    if (res.identical) {
+      $('#diff-body').innerHTML = `<div class="audit-item severity-ok">Конфигурации <strong>${escapeText(res.aName)}</strong> и <strong>${escapeText(res.bName)}</strong> идентичны.</div>`;
+    } else {
+      const html = res.lines.map((line) => {
+        const cls = line.startsWith('+') && !line.startsWith('+++') ? 'diff-add'
+          : (line.startsWith('-') && !line.startsWith('---') ? 'diff-del'
+          : (line.startsWith('@@') ? 'diff-hunk' : ''));
+        return `<div class="diff-line ${cls}">${escapeText(line)}</div>`;
+      }).join('');
+      $('#diff-body').innerHTML = `<div class="diff-view">${html}</div>`;
+    }
+  } catch (err) {
+    $('#diff-body').innerHTML = `<p class="failure">${escapeText(err.message)}</p>`;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+// Canvas Sticky Notes
+let noteDialogState = null;
+$('#add-note')?.addEventListener('click', () => {
+  if (currentGroupId) enterGroup(null);
+  const rect = viewport.getBoundingClientRect();
+  const pt = canvasPoint(rect.left + rect.width * .45, rect.top + rect.height * .38);
+  noteDialogState = { mode: 'create', x: coordinate(pt.x), y: coordinate(pt.y) };
+  $('#note-dialog-title').textContent = 'Новая заметка на схеме';
+  $('#note-text-input').value = '';
+  $('#note-color-input').value = 'yellow';
+  $('#note-dialog-error').hidden = true;
+  $('#note-dialog').showModal();
+  $('#note-text-input').focus();
+});
+
+$('#cancel-note')?.addEventListener('click', () => $('#note-dialog').close());
+
+$('#note-form')?.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (!noteDialogState) return;
+  const text = $('#note-text-input').value.trim();
+  const color = $('#note-color-input').value;
+  $('#note-dialog-error').hidden = true;
+  $('#save-note').disabled = true;
+  try {
+    if (noteDialogState.mode === 'edit') {
+      await change(`/api/notes/${encodeURIComponent(noteDialogState.nid)}`, 'PATCH', { text, color }, false);
+    } else {
+      await change('/api/notes', 'POST', { text, color, x: noteDialogState.x, y: noteDialogState.y }, false);
+    }
+    $('#note-dialog').close();
+  } catch (err) {
+    $('#note-dialog-error').textContent = err.message;
+    $('#note-dialog-error').hidden = false;
+  } finally {
+    $('#save-note').disabled = false;
+  }
+});
+
+viewport.addEventListener('click', (event) => {
+  const editNote = event.target.closest('[data-edit-note]');
+  if (editNote) {
+    const nt = (lab.notes || []).find((n) => n.id === editNote.dataset.editNote);
+    if (!nt) return;
+    noteDialogState = { mode: 'edit', nid: nt.id };
+    $('#note-dialog-title').textContent = 'Изменить заметку';
+    $('#note-text-input').value = nt.text;
+    $('#note-color-input').value = nt.color || 'yellow';
+    $('#note-dialog-error').hidden = true;
+    $('#note-dialog').showModal();
+    return;
+  }
+  const delNote = event.target.closest('[data-del-note]');
+  if (delNote) {
+    void change(`/api/notes/${encodeURIComponent(delNote.dataset.delNote)}`, 'DELETE').catch(() => {});
+  }
+});
+
+// Cmd/Ctrl+Z Undo for recent moves and unlinks
+document.addEventListener('keydown', (event) => {
+  if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'z'
+      && !event.target.closest('input, textarea, select, [contenteditable]')) {
+    const act = undoStack.pop();
+    if (!act) return;
+    event.preventDefault();
+    if (act.type === 'positions') {
+      void change('/api/nodes/positions', 'PATCH', { positions: act.positions })
+        .then(() => notify('Отменено перемещение')).catch(() => {});
+    } else if (act.type === 'relink') {
+      void change('/api/links', 'POST', { a: act.a, b: act.b })
+        .then(() => notify('Кабель восстановлен')).catch(() => {});
+    }
   }
 });

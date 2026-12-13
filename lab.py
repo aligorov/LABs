@@ -7,6 +7,7 @@ import base64
 import binascii
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+import difflib
 import fcntl
 import ipaddress
 import json
@@ -31,6 +32,7 @@ import io
 
 from archive_store import (MAX_ARCHIVE, MAX_GRAPH, RESTORE, ArchiveError, configuration_name, create_archive, describe,
                            read_json as archive_json, recover_restore, stage_archive, sync_directory)
+from auditor import apply_vlan_fix, run_failover_test, run_network_audit
 from capsman import apply_wifi_action, get_wifi_state
 from fabric import PC_NETWORK, Fabric, TestPc
 from gateway_bridge import GatewayBridge
@@ -39,6 +41,7 @@ from lab_store import LabStore, legacy_json
 from mcp_server import McpServer, run_password_ssh
 from models_catalog import MIKROTIK_MODELS
 import queue
+from rsc_adapt import adapt_export_for_hardware
 from serial_console import SerialSession
 from routeros import RouterConsole, portable_export, qmp
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -265,6 +268,12 @@ def archive_graph(data):
         item = {'id': identifier, 'a': first, 'b': second}
         if link.get('disabled') is True:
             item['disabled'] = True
+        if type(link.get('delayMs')) is int and 0 < link['delayMs'] <= 5000:
+            item['delayMs'] = link['delayMs']
+        if type(link.get('jitterMs')) is int and 0 < link['jitterMs'] <= 2000:
+            item['jitterMs'] = link['jitterMs']
+        if isinstance(link.get('lossPct'), (int, float)) and 0 < link['lossPct'] <= 100:
+            item['lossPct'] = float(link['lossPct'])
         links.append(item)
     groups, group_ids = [], set()
     raw_groups = data.get('groups', [])
@@ -296,7 +305,24 @@ def archive_graph(data):
     for node in nodes.values():
         if 'groupId' in node and node['groupId'] not in group_ids:
             node.pop('groupId', None)
-    return {'nodes': list(nodes.values()), 'links': links, 'groups': groups, 'next_id': next_id}
+    notes, note_ids = [], set()
+    raw_notes = data.get('notes', [])
+    if isinstance(raw_notes, list) and len(raw_notes) <= MAX_DEVICES:
+        for note in raw_notes:
+            if not isinstance(note, dict):
+                continue
+            nid = note.get('id')
+            nx, ny = note.get('x', 0), note.get('y', 0)
+            ntext = note.get('text', '')
+            if (isinstance(nid, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,32}', nid) and nid not in note_ids
+                    and isinstance(ntext, str) and ntext.strip() and len(ntext) <= 400
+                    and all(type(v) is int and 0 <= v <= MAX_COORD for v in (nx, ny))):
+                nitem = {'id': nid, 'text': ntext.strip(), 'x': nx, 'y': ny}
+                if note.get('color') in ('yellow', 'blue', 'green', 'pink'):
+                    nitem['color'] = note['color']
+                note_ids.add(nid)
+                notes.append(nitem)
+    return {'nodes': list(nodes.values()), 'links': links, 'groups': groups, 'notes': notes, 'next_id': next_id}
 
 
 class Lab:
@@ -367,11 +393,21 @@ class Lab:
 
     def patch_fabric(self):
         links = [(tuple(link['a']), tuple(link['b'])) for link in self.graph['links'] if not link.get('disabled')]
+        link_meta = {
+            link['id']: {
+                'a': tuple(link['a']),
+                'b': tuple(link['b']),
+                'delayMs': link.get('delayMs', 0),
+                'jitterMs': link.get('jitterMs', 0),
+                'lossPct': link.get('lossPct', 0.0),
+            }
+            for link in self.graph['links'] if not link.get('disabled')
+        }
         switches = {node['id']: node['ports'] for node in self.graph['nodes'] if node.get('kind') == 'switch'}
         clouds = {node['id']: self.path(node['id'], 'qmp') for node in self.graph['nodes'] if node.get('kind') == 'nat'}
-        self.fabric.call(self.fabric.patch(links, switches, clouds))
+        self.fabric.call(self.fabric.patch(links, switches, clouds, link_meta=link_meta))
 
-    def set_link_disabled(self, link_id, disabled):
+    def update_link_state(self, link_id, data):
         with self.lock:
             links = self.graph['links']
             found = False
@@ -379,9 +415,36 @@ class Lab:
             for link in links:
                 if link['id'] == link_id:
                     found = True
-                    updated = {k: v for k, v in link.items() if k != 'disabled'}
-                    if disabled:
-                        updated['disabled'] = True
+                    updated = dict(link)
+                    if 'disabled' in data:
+                        if data['disabled']:
+                            updated['disabled'] = True
+                        else:
+                            updated.pop('disabled', None)
+                    if 'delayMs' in data:
+                        val = data['delayMs']
+                        if val is None or val == 0:
+                            updated.pop('delayMs', None)
+                        elif type(val) is int and 0 <= val <= 5000:
+                            updated['delayMs'] = val
+                        else:
+                            raise RequestError('Задержка линка должна быть от 0 до 5000 мс')
+                    if 'jitterMs' in data:
+                        val = data['jitterMs']
+                        if val is None or val == 0:
+                            updated.pop('jitterMs', None)
+                        elif type(val) is int and 0 <= val <= 2000:
+                            updated['jitterMs'] = val
+                        else:
+                            raise RequestError('Джиттер должен быть от 0 до 2000 мс')
+                    if 'lossPct' in data:
+                        val = data['lossPct']
+                        if val is None or val == 0:
+                            updated.pop('lossPct', None)
+                        elif isinstance(val, (int, float)) and not isinstance(val, bool) and 0 <= val <= 100:
+                            updated['lossPct'] = round(float(val), 2)
+                        else:
+                            raise RequestError('Потери пакетов должны быть от 0 до 100%')
                     new_links.append(updated)
                 else:
                     new_links.append(link)
@@ -390,6 +453,9 @@ class Lab:
             self.commit({**self.graph, 'links': new_links})
             self.patch_fabric()
             self.wake_carrier.set()
+
+    def set_link_disabled(self, link_id, disabled):
+        self.update_link_state(link_id, {'disabled': bool(disabled)})
 
     def refresh_carriers(self):
         while not self.closing.is_set():
@@ -1075,6 +1141,154 @@ class Lab:
         if ids:
             self.power_selected(ids, action)
 
+    def clone_group(self, gid, data):
+        with self.lock:
+            groups = list(self.graph.get('groups', []))
+            src_grp = next((g for g in groups if g['id'] == gid), None)
+            if not src_grp:
+                raise RequestError('Подкарта не найдена', 404)
+            tree = self._group_descendants(gid)
+            nodes = list(self.graph['nodes'])
+            src_members = [n for n in nodes if n.get('groupId') in tree]
+            next_id = self.graph['next_id']
+            if len(nodes) + len(src_members) > MAX_DEVICES or next_id + len(src_members) - 1 > MAX_SLOTS:
+                raise RequestError('Недостаточно свободных слотов для клонирования подкарты', 409)
+            if len(groups) + len(tree) > MAX_DEVICES:
+                raise RequestError('Достигнут предел числа подкарт')
+
+            existing_gnames = {g['name'] for g in groups}
+            raw_new_name = (data.get('name') or '').strip() if isinstance(data.get('name'), str) else ''
+            replace_from = (data.get('replaceFrom') or '') if isinstance(data.get('replaceFrom'), str) else ''
+            replace_to = (data.get('replaceTo') or '') if isinstance(data.get('replaceTo'), str) else ''
+
+            if not raw_new_name:
+                m = re.match(r'^(.*?)(\d+)$', src_grp['name'])
+                if m:
+                    prefix, num = m.group(1), int(m.group(2))
+                    cand_num = num + 1
+                    while f'{prefix}{cand_num}' in existing_gnames:
+                        cand_num += 1
+                    raw_new_name = f'{prefix}{cand_num}'[:48]
+                    if not replace_from and not replace_to:
+                        replace_from, replace_to = str(num), str(cand_num)
+                else:
+                    idx = 2
+                    cand = f'{src_grp["name"][:40]} ({idx})'
+                    while cand in existing_gnames:
+                        idx += 1
+                        cand = f'{src_grp["name"][:40]} ({idx})'
+                    raw_new_name = cand
+
+            def sub_text(txt):
+                if replace_from and replace_to and txt:
+                    return txt.replace(replace_from, replace_to)
+                return txt
+
+            used_names = {n['name'].lower() for n in nodes}
+
+            def unique_node_name(old_name):
+                cand = sub_text(old_name) if (replace_from and replace_to) else f'{old_name}_2'
+                cand = re.sub(r'[^A-Za-z0-9_-]+', '-', cand).strip('_-') or 'Node'
+                if not re.match(r'^[A-Za-z0-9]', cand):
+                    cand = 'N' + cand
+                cand = cand[:21]
+                if cand.lower() not in used_names and NAME.fullmatch(cand):
+                    used_names.add(cand.lower())
+                    return cand
+                base = cand[:18]
+                idx = 2
+                while f'{base}_{idx}'.lower() in used_names:
+                    idx += 1
+                res = f'{base}_{idx}'[:21]
+                used_names.add(res.lower())
+                return res
+
+            gid_map = {}
+            new_groups = list(groups)
+            src_grps = [g for g in groups if g['id'] in tree]
+            for g in src_grps:
+                new_gid = f'g-{secrets.token_hex(4)}'
+                gid_map[g['id']] = new_gid
+
+            dx, dy = 40, 320
+            for g in src_grps:
+                new_gid = gid_map[g['id']]
+                cloned_g = {
+                    'id': new_gid,
+                    'name': (raw_new_name if g['id'] == gid else sub_text(g['name']))[:48],
+                    'comment': validate_comment(sub_text(g.get('comment', ''))),
+                    'x': max(0, min(MAX_COORD, g['x'] + dx)),
+                    'y': max(0, min(MAX_COORD, g['y'] + dy)),
+                }
+                if g['id'] == gid:
+                    if src_grp.get('parentGroupId'):
+                        cloned_g['parentGroupId'] = src_grp['parentGroupId']
+                elif g.get('parentGroupId') in gid_map:
+                    cloned_g['parentGroupId'] = gid_map[g['parentGroupId']]
+                new_groups.append(cloned_g)
+
+            slot_map = {}
+            cloned_nodes = []
+            cur_slot = next_id
+            for n in src_members:
+                old_slot = n['id']
+                slot_map[old_slot] = cur_slot
+                cn = {
+                    'id': cur_slot,
+                    'name': unique_node_name(n['name']),
+                    'kind': n.get('kind', 'router'),
+                    'ports': list(n['ports']),
+                    'x': max(0, min(MAX_COORD, n['x'] + dx)),
+                    'y': max(0, min(MAX_COORD, n['y'] + dy)),
+                    'groupId': gid_map[n['groupId']],
+                }
+                if 'comment' in n:
+                    cn['comment'] = validate_comment(sub_text(n['comment']))
+                if 'portNames' in n:
+                    cn['portNames'] = dict(n['portNames'])
+                if cn['kind'] == 'router':
+                    cn['management'] = n.get('management', MAX_PORTS + 1)
+                    if 'model' in n:
+                        cn['model'] = n['model']
+                    if 'ram' in n:
+                        cn['ram'] = n['ram']
+                    if 'cpus' in n:
+                        cn['cpus'] = n['cpus']
+                    if 'image' in n:
+                        cn['image'] = n['image']
+                    if 'config' in n:
+                        cn['config'] = n['config']
+                    if 'role' in n:
+                        cn['role'] = n['role']
+                    if 'script' in n and n['script']:
+                        cn['script'] = validate_script(sub_text(n['script']))
+                elif cn['kind'] == 'pc':
+                    cn['network'] = dict(n.get('network', PC_NETWORK))
+                cloned_nodes.append(cn)
+                cur_slot += 1
+
+            cloned_links = []
+            for l in self.graph['links']:
+                a_id, a_p = l['a']
+                b_id, b_p = l['b']
+                if a_id in slot_map and b_id in slot_map:
+                    cloned_links.append({
+                        'id': secrets.token_hex(6),
+                        'a': [slot_map[a_id], a_p],
+                        'b': [slot_map[b_id], b_p],
+                    })
+
+            self.commit({
+                **self.graph,
+                'nodes': [*nodes, *cloned_nodes],
+                'links': [*self.graph['links'], *cloned_links],
+                'groups': new_groups,
+                'next_id': cur_slot,
+            })
+            if any(n['kind'] in ('switch', 'nat') for n in cloned_nodes):
+                self.patch_fabric()
+            return next(g for g in new_groups if g['id'] == gid_map[gid])
+
     def endpoint(self, data):
         if not isinstance(data, list) or len(data) != 2:
             raise RequestError('Выберите порт устройства')
@@ -1161,7 +1375,9 @@ class Lab:
                             result['effectiveImage'] = default_img
                 nodes.append(result)
             captures = self.fabric.call(self.fabric.capture_status())
-            return {'nodes': nodes, 'links': self.graph['links'], 'groups': list(self.graph.get('groups', [])), 'captures': captures}
+            link_stats = self.fabric.call(self.fabric.link_stats_status())
+            return {'nodes': nodes, 'links': self.graph['links'], 'groups': list(self.graph.get('groups', [])),
+                    'notes': list(self.graph.get('notes', [])), 'captures': captures, 'linkStats': link_stats}
 
     def credentials(self, slot):
         with self.lock:
@@ -1214,6 +1430,106 @@ class Lab:
         text = '\n'.join(header + portable_export(raw)) + '\n'
         safe = re.sub(r'[^A-Za-z0-9_.-]+', '_', f'{node["name"]}-{model}')
         return f'{safe}.rsc', text
+
+    def export_production_config(self, slot):
+        fname, portable_text = self.export_config(slot)
+        with self.lock:
+            node = dict(self.lookup(slot))
+        model = node.get('model') or 'CHR'
+        adapted = adapt_export_for_hardware(portable_text, model=model)
+        return {'filename': fname.replace('.rsc', '-prod.rsc'), **adapted}
+
+    def list_node_snapshots(self, slot):
+        with self.lock:
+            node = dict(self.lookup(slot))
+            if node.get('kind', 'router') != 'router':
+                raise RequestError('Снимки доступны только для CHR')
+            overlay = self.path(slot, 'qcow2')
+            exists = overlay.is_file()
+        if not exists:
+            return {'hasDisk': False, 'snapshots': []}
+        proc = subprocess.run(['qemu-img', 'snapshot', '-l', str(overlay)],
+                              capture_output=True, text=True, timeout=10)
+        snaps = []
+        for line in proc.stdout.splitlines()[2:]:
+            parts = line.split(None, 5)
+            if len(parts) >= 5 and parts[0].isdigit():
+                snaps.append({'id': parts[0], 'tag': parts[1], 'size': parts[2], 'date': f'{parts[3]} {parts[4]}'})
+        return {'hasDisk': True, 'snapshots': snaps}
+
+    def manage_node_snapshot(self, slot, action, name):
+        tag = (name or '').strip()
+        if not re.fullmatch(r'[A-Za-z0-9_.-]{1,32}', tag):
+            raise RequestError('Имя снимка: 1–32 латинских символа, цифры, _ . -')
+        with self.lock:
+            node = dict(self.lookup(slot))
+            if node.get('kind', 'router') != 'router':
+                raise RequestError('Снимки доступны только для CHR')
+            if self.status(slot) not in ('stopped', 'error'):
+                raise RequestError('Остановите роутер перед созданием или откатом снимка .qcow2', 409)
+            overlay = self.path(slot, 'qcow2')
+            if not overlay.is_file():
+                raise RequestError('У роутера ещё не создан диск .qcow2 (сначала запустите его хотя бы раз)', 409)
+        flag = {'create': '-c', 'apply': '-a', 'delete': '-d'}.get(action)
+        if not flag:
+            raise RequestError('Укажите действие: create, apply или delete')
+        proc = subprocess.run(['qemu-img', 'snapshot', flag, tag, str(overlay)],
+                              capture_output=True, text=True, timeout=20)
+        if proc.returncode != 0:
+            raise RequestError(f'Ошибка qemu-img: {(proc.stderr or proc.stdout).strip()[:200]}', 500)
+        return self.list_node_snapshots(slot)
+
+    def compare_configs(self, slot_a, slot_b):
+        _, txt_a = self.export_config(slot_a)
+        _, txt_b = self.export_config(slot_b)
+        with self.lock:
+            name_a = self.lookup(slot_a)['name']
+            name_b = self.lookup(slot_b)['name']
+        clean = lambda t: [l for l in t.splitlines() if not l.startswith('# Generated ')]
+        lines_a, lines_b = clean(txt_a), clean(txt_b)
+        diff = list(difflib.unified_diff(lines_a, lines_b, fromfile=name_a, tofile=name_b, lineterm='', n=3))
+        return {'aName': name_a, 'bName': name_b, 'identical': len(diff) == 0, 'lines': diff[:800]}
+
+    def add_note(self, data):
+        with self.lock:
+            notes = list(self.graph.get('notes', []))
+            if len(notes) >= MAX_DEVICES:
+                raise RequestError('Достигнут предел числа заметок')
+            x, y = self.coordinates(data)
+            text = (data.get('text') or '').strip() if isinstance(data.get('text'), str) else ''
+            if not text or len(text) > 400:
+                raise RequestError('Введите текст заметки (до 400 символов)')
+            color = data.get('color', 'yellow')
+            if color not in ('yellow', 'blue', 'green', 'pink'):
+                color = 'yellow'
+            note = {'id': f'n-{secrets.token_hex(4)}', 'text': text, 'x': x, 'y': y, 'color': color}
+            self.commit({**self.graph, 'notes': [*notes, note]})
+            return note
+
+    def edit_note(self, nid, data):
+        with self.lock:
+            notes = list(self.graph.get('notes', []))
+            note = next((n for n in notes if n['id'] == nid), None)
+            if not note:
+                raise RequestError('Заметка не найдена', 404)
+            updated = dict(note)
+            if 'text' in data:
+                txt = (data.get('text') or '').strip() if isinstance(data.get('text'), str) else ''
+                if not txt or len(txt) > 400:
+                    raise RequestError('Введите текст заметки (до 400 символов)')
+                updated['text'] = txt
+            if 'x' in data and 'y' in data:
+                updated['x'], updated['y'] = self.coordinates(data)
+            if data.get('color') in ('yellow', 'blue', 'green', 'pink'):
+                updated['color'] = data['color']
+            self.commit({**self.graph, 'notes': [updated if n['id'] == nid else n for n in notes]})
+
+    def delete_note(self, nid):
+        with self.lock:
+            notes = [n for n in self.graph.get('notes', []) if n['id'] != nid]
+            if len(notes) == len(self.graph.get('notes', [])):
+                raise RequestError('Заметка не найдена', 404)
+            self.commit({**self.graph, 'notes': notes})
 
     def export_all(self):
         buf = io.BytesIO()
@@ -2161,12 +2477,37 @@ class Handler(BaseHTTPRequestHandler):
                 if path == '/api/lab':
                     self.json_reply(lab.snapshot())
                     return
+                if path == '/api/lab/audit':
+                    self.json_reply(run_network_audit(lab))
+                    return
+                if path == '/api/lab/diff':
+                    qs = parse_qs(urlsplit(self.path).query)
+                    try:
+                        sa = int(qs.get('a', [''])[0])
+                        sb = int(qs.get('b', [''])[0])
+                    except ValueError as exc:
+                        raise RequestError('Укажите два корректных устройства (?a=ID&b=ID)') from exc
+                    self.json_reply(lab.compare_configs(sa, sb))
+                    return
+                snap_match = re.fullmatch(r'/api/nodes/(\d+)/snapshots', path)
+                if snap_match:
+                    self.json_reply(lab.list_node_snapshots(int(snap_match[1])))
+                    return
                 pcap_match = re.fullmatch(r'/api/links/([A-Za-z0-9-]+)/pcap', path)
                 if pcap_match:
                     link_id = pcap_match[1]
                     raw = lab.fabric.call(lab.fabric.export_pcap(link_id))
                     self.send_headers(len(raw), 'application/vnd.tcpdump.pcap', attachment=f'capture-{link_id}.pcap')
                     self.wfile.write(raw)
+                    return
+                packets_match = re.fullmatch(r'/api/links/([A-Za-z0-9-]+)/packets', path)
+                if packets_match:
+                    link_id = packets_match[1]
+                    target_link = next((l for l in lab.graph['links'] if l['id'] == link_id), None)
+                    if not target_link:
+                        raise RequestError('Соединение не найдено', 404)
+                    res = lab.fabric.call(lab.fabric.recent_packets(link_id, [tuple(target_link['a']), tuple(target_link['b'])]))
+                    self.json_reply(res)
                     return
                 if path == '/api/credentials':
                     self.json_reply(lab.all_credentials())
@@ -2178,6 +2519,10 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 export_match = re.fullmatch(r'/api/nodes/(\d+)/export', path)
                 if export_match:
+                    mode = parse_qs(urlsplit(self.path).query).get('mode', ['lab'])[0]
+                    if mode == 'production':
+                        self.json_reply(lab.export_production_config(int(export_match[1])))
+                        return
                     fname, text = lab.export_config(int(export_match[1]))
                     raw = text.encode('utf-8')
                     self.send_headers(len(raw), 'text/plain; charset=utf-8', attachment=fname)
@@ -2199,15 +2544,49 @@ class Handler(BaseHTTPRequestHandler):
                 file = ASSET / 'ui' / files[path]
                 self.reply(file.read_bytes(), mimetypes.guess_type(file)[0])
                 return
-            node = re.fullmatch(r'/api/nodes/(\d+)(?:/(start|stop|credentials|console|settings|terminal|cli|capsman|packages))?', path)
+            node = re.fullmatch(r'/api/nodes/(\d+)(?:/(start|stop|credentials|console|settings|terminal|cli|capsman|packages|snapshots))?', path)
             settings = method == 'PATCH' and node and node[2] == 'settings'
-            grp = re.fullmatch(r'/api/groups/([A-Za-z0-9_-]+)(?:/(start|stop))?', path)
-            allow_empty = (method == 'DELETE' and grp and grp[2] is None) or (method == 'POST' and grp and grp[2] in ('start', 'stop'))
+            grp = re.fullmatch(r'/api/groups/([A-Za-z0-9_-]+)(?:/(start|stop|clone))?', path)
+            note_m = re.fullmatch(r'/api/notes/([A-Za-z0-9_-]+)', path)
+            allow_empty = (
+                (method == 'DELETE' and ((grp and grp[2] is None) or note_m))
+                or (method == 'POST' and grp and grp[2] in ('start', 'stop', 'clone'))
+                or (method == 'POST' and path in ('/api/lab/audit', '/api/lab/failover-test'))
+            )
             data = self.read_json(MAX_SETTINGS_JSON if settings else MAX_JSON, allow_empty=bool(allow_empty))
             link = re.fullmatch(r'/api/links/([A-Za-z0-9-]+)(?:/(state|pcap))?', path)
             action = re.fullmatch(r'/api/lab/(start|stop)', path)
             if method == 'POST' and path == '/api/nodes':
                 lab.add_node(data)
+            elif method == 'POST' and path == '/api/lab/audit':
+                self.json_reply(run_network_audit(lab))
+                return
+            elif method == 'POST' and path == '/api/lab/audit/fix':
+                try:
+                    self.json_reply(apply_vlan_fix(lab, data.get('linkId', '')))
+                except ValueError as exc:
+                    raise RequestError(str(exc), 400) from exc
+                return
+            elif method == 'POST' and path == '/api/notes':
+                self.json_reply({'note': lab.add_note(data), **lab.snapshot()})
+                return
+            elif method == 'PATCH' and note_m:
+                lab.edit_note(note_m[1], data)
+            elif method == 'DELETE' and note_m:
+                lab.delete_note(note_m[1])
+            elif method == 'POST' and path == '/api/lab/failover-test':
+                pc_id = data.get('pcId')
+                if pc_id is not None and type(pc_id) is not int:
+                    raise RequestError('Некорректный идентификатор ПК')
+                target = str(data.get('target') or '8.8.8.8').strip()
+                if not re.fullmatch(r'[A-Za-z0-9.-]{1,64}', target):
+                    raise RequestError('Некорректный адрес цели проверки')
+                link_id = data.get('linkId') or None
+                try:
+                    self.json_reply(run_failover_test(lab, pc_slot=pc_id, target=target, link_id=link_id))
+                except ValueError as exc:
+                    raise RequestError(str(exc), 400) from exc
+                return
             elif method == 'POST' and path == '/api/groups':
                 self.json_reply({'group': lab.add_group(data), **lab.snapshot()})
                 return
@@ -2217,6 +2596,9 @@ class Handler(BaseHTTPRequestHandler):
                 lab.delete_group(grp[1])
             elif method == 'POST' and grp and grp[2] in ('start', 'stop'):
                 lab.power_group(grp[1], grp[2])
+            elif method == 'POST' and grp and grp[2] == 'clone':
+                self.json_reply({'group': lab.clone_group(grp[1], data), **lab.snapshot()})
+                return
             elif method == 'DELETE' and path == '/api/nodes':
                 lab.delete_nodes(data.get('ids'))
             elif method == 'POST' and path == '/api/nodes/power':
@@ -2230,7 +2612,7 @@ class Handler(BaseHTTPRequestHandler):
             elif method == 'DELETE' and link and link[2] is None:
                 lab.update_link(link[1], delete=True)
             elif method == 'PATCH' and link and link[2] == 'state':
-                lab.set_link_disabled(link[1], bool(data.get('disabled')))
+                lab.update_link_state(link[1], data)
             elif method == 'POST' and link and link[2] == 'pcap':
                 link_id = link[1]
                 target_link = next((l for l in lab.graph['links'] if l['id'] == link_id), None)
@@ -2258,6 +2640,9 @@ class Handler(BaseHTTPRequestHandler):
                 if method == 'POST' and node[2] == 'packages':
                     pkg = data.get('package', '')
                     self.json_reply(lab.install_package(slot, pkg))
+                    return
+                if method == 'POST' and node[2] == 'snapshots':
+                    self.json_reply(lab.manage_node_snapshot(slot, data.get('action'), data.get('name')))
                     return
                 if method in ('POST', 'DELETE') and node[2] == 'console':
                     self.json_reply(lab.console_session(slot, data, method))

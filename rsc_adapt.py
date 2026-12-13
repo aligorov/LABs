@@ -148,3 +148,98 @@ def adapt_rsc_for_chr(source, ports=8):
         out.append(':if ([:len [find where interface="lab-mgmt" and list="Lan"]] = 0) do={ add interface=lab-mgmt list=Lan comment="MikroTik Lab Management" }')
 
     return '\n'.join(out) + '\n'
+
+
+_L3HW_MODELS = (
+    'CRS520', 'CRS518', 'CRS510', 'CRS504', 'CRS354', 'CRS326-24S+2Q+',
+    'CRS317', 'CRS312', 'CRS309', 'CRS305',
+)
+
+
+def adapt_export_for_hardware(portable_text, model='CHR'):
+    """Convert portable lab .rsc output for physical MikroTik hardware & lint ASIC offload caveats."""
+    is_crs = model.startswith(('CRS', 'CSS', 'RB4011', 'RB5009'))
+    is_l3hw = any(model.startswith(pfx) for pfx in _L3HW_MODELS)
+    lines = portable_text.splitlines()
+    out = []
+    changes = []
+    warnings = []
+    section = ''
+    has_vlan_routed = False
+    has_l3hw_set = False
+    hw_restored = 0
+    lab_stripped = 0
+
+    for line in lines:
+        s = line.strip()
+        if re.fullmatch(r'/[a-z][\w-]*(?:[ /][a-z][\w-]*)*', s):
+            section = s.replace('/', ' ').strip()
+            out.append(line)
+            continue
+
+        if any(tok in line for tok in ('lab-mgmt', 'MikroTik Lab Management', '10.77.0.')):
+            lab_stripped += 1
+            continue
+
+        new_line = line
+        if is_crs and section == 'interface bridge port' and 'hw=no' in new_line:
+            new_line = new_line.replace('hw=no', 'hw=yes')
+            hw_restored += 1
+
+        if is_crs and section == 'interface bridge' and 'use-ip-firewall=yes' in new_line:
+            warnings.append({
+                'severity': 'error',
+                'line': s,
+                'message': f'На физической {model} параметр use-ip-firewall=yes сбрасывает аппаратный offload бриджа на CPU!',
+            })
+
+        if is_crs and section == 'interface bonding' and 'mode=active-backup' in new_line:
+            warnings.append({
+                'severity': 'warn',
+                'line': s,
+                'message': 'В лабе использован active-backup (нет MLAG на CHR). На физическом стеке/MLAG переключите bonding на mode=802.3ad.',
+            })
+
+        if section == 'interface vlan':
+            has_vlan_routed = True
+        if 'l3-hw-offloading=yes' in line:
+            has_l3hw_set = True
+        if section == 'ip service' and s.startswith('set ') and 'address=' not in line and 'disabled=yes' not in line:
+            warnings.append({
+                'severity': 'warn',
+                'line': s,
+                'message': 'Служба управления открыта для всех IP — в продакшене ограничьте address=MGMT_SUBNET.',
+            })
+        if section == 'ip dhcp-client' and 'ether1' in line:
+            warnings.append({
+                'severity': 'info',
+                'line': s,
+                'message': 'Проверьте ether1 (OOB/WAN DHCP) перед заливкой на физическое устройство.',
+            })
+
+        out.append(new_line)
+
+    if hw_restored:
+        changes.append(f'Восстановлен hw=yes на {hw_restored} портах бриджа')
+    if lab_stripped:
+        changes.append(f'Удалено {lab_stripped} остаточных строк лабораторного управления')
+    if is_l3hw and has_vlan_routed and not has_l3hw_set:
+        changes.append('Добавлена рекомендация L3 Hardware Offloading (Switch ASIC)')
+        out.extend([
+            '',
+            f'# Production hint for {model}: verify Switch ASIC HW offload & L3HW after import:',
+            '/interface ethernet switch set 0 l3-hw-offloading=yes',
+            '# After import run: /interface bridge port print (ensure "H" flag on all switch ports)',
+        ])
+        warnings.append({
+            'severity': 'info',
+            'line': '/interface ethernet switch set 0 l3-hw-offloading=yes',
+            'message': f'{model} поддерживает L3 Hardware Offloading на чипе — добавлена строка включения (проверьте совместимость с VRRP/NAT).',
+        })
+
+    return {
+        'model': model,
+        'script': '\n'.join(out) + '\n',
+        'changes': changes,
+        'warnings': warnings,
+    }

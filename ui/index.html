@@ -52,6 +52,8 @@
       <span id="lab-health-pill" class="health-pill" title="Состояние виртуального стенда"></span>
     </div>
     <div class="top-actions">
+      <button id="audit-button" class="button secondary" title="Кросс-девайсная проверка L2 VLAN, VRRP, Bonding, BGP/OSPF и Failover-тест"><svg><use href="#i-check"></use></svg>Аудит сети</button>
+      <button id="diff-button" class="button secondary" title="Сравнить конфигурации двух роутеров (.rsc Diff)"><svg><use href="#i-edit"></use></svg>Diff конфигов</button>
       <button id="capsman-button" class="button secondary"><svg><use href="#i-wifi"></use></svg>Wi-Fi / CAPsMAN</button>
       <button id="images-button" class="button secondary"><svg><use href="#i-archive"></use></svg>Прошивки</button>
       <button id="mcp-button" class="button secondary"><svg><use href="#i-terminal"></use></svg>MCP / ИИ</button>
@@ -132,6 +134,10 @@
             <svg><use href="#i-layout"></use></svg><span>Авто-раскладка</span>
           </button>
           <button id="add-group" type="button" class="button light" title="Создать подкарту (контейнер для группы устройств)"><svg><use href="#i-folder"></use></svg><span>Подкарта</span></button>
+          <button id="add-note" type="button" class="button light" title="Добавить заметку на схему"><svg><use href="#i-edit"></use></svg><span>Заметка</span></button>
+          <select id="vlan-xray-select" class="vlan-xray-select" aria-label="Рентген VLAN" title="Подсветка выбранного VLAN на кабелях">
+            <option value="">VLAN: все</option>
+          </select>
           <button id="print-atlas" type="button" class="button light" title="Показать все схемы (главная + подкарты) с описанием для печати или PDF"><svg><use href="#i-printer"></use></svg><span>Печать</span></button>
           <button id="add-node" class="button confirm"><svg><use href="#i-plus"></use></svg>Устройство</button>
           <button id="toggle-right-pane" type="button" class="mini-icon-btn panel-toggle" title="Скрыть/показать инспектор"><svg><use href="#i-panel-right"></use></svg></button>
@@ -489,17 +495,102 @@
   <dialog id="group-dialog" aria-labelledby="group-dialog-title">
     <form id="group-form">
       <h2 id="group-dialog-title">Создать подкарту</h2>
-      <label>Название подкарты (например: Шкаф 1 или Зона 1)
-        <input id="group-name-input" required minlength="1" maxlength="48" autocomplete="off">
-      </label>
-      <label>Описание (необязательно)
-        <input id="group-comment-input" maxlength="200" autocomplete="off" placeholder="R1A + R1B + серверы VLAN 20">
-      </label>
+      <div id="group-target-wrap" hidden>
+        <label>Действие
+          <select id="group-target-mode">
+            <option value="new">Создать новую подкарту</option>
+            <option value="existing">Перенести в существующую</option>
+          </select>
+        </label>
+        <label id="group-existing-wrap" hidden>Выберите подкарту
+          <select id="group-existing-select"></select>
+        </label>
+      </div>
+      <div id="group-create-fields">
+        <label>Название подкарты (например: Шкаф 1 или Зона 1)
+          <input id="group-name-input" minlength="1" maxlength="48" autocomplete="off">
+        </label>
+        <label id="group-comment-wrap">Описание (необязательно)
+          <input id="group-comment-input" maxlength="200" autocomplete="off" placeholder="R1A + R1B + серверы VLAN 20">
+        </label>
+        <div id="group-clone-replace-wrap" class="form-row-2" hidden>
+          <label>Заменить в именах (что)
+            <input id="group-clone-from" maxlength="16" autocomplete="off" placeholder="1">
+          </label>
+          <label>Заменить на (что)
+            <input id="group-clone-to" maxlength="16" autocomplete="off" placeholder="6">
+          </label>
+        </div>
+      </div>
       <p id="group-dialog-note" class="form-note"></p>
       <p id="group-dialog-error" class="form-error" hidden></p>
       <div class="dialog-actions">
         <button id="cancel-group" type="button" class="button light">Отмена</button>
         <button id="save-group" type="submit" class="button confirm">Сохранить</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="audit-dialog" aria-labelledby="audit-title">
+    <header class="configuration-header">
+      <h2 id="audit-title">Аудит сети (L2 VLAN, VRRP, Bonding, OSPF/BGP) и Failover</h2>
+      <div class="configuration-actions">
+        <button id="audit-refresh" type="button" class="button confirm">Запустить аудит</button>
+        <form method="dialog"><button class="button light">Закрыть</button></form>
+      </div>
+    </header>
+    <div class="modal-scroll" id="audit-body">
+      <p class="form-note">Нажмите «Запустить аудит» для проверки всех запущенных MikroTik CHR по REST API и кабельных соединений.</p>
+    </div>
+  </dialog>
+
+  <dialog id="prod-export-dialog" aria-labelledby="prod-export-title">
+    <header class="configuration-header">
+      <h2 id="prod-export-title">Продакшен-экспорт для реального железа (.rsc)</h2>
+      <div class="configuration-actions">
+        <button id="prod-export-copy" type="button" class="button light">Копировать .rsc</button>
+        <a id="prod-export-download" class="button confirm" download="router-prod.rsc">Скачать .rsc</a>
+        <form method="dialog"><button class="button light">Закрыть</button></form>
+      </div>
+    </header>
+    <div class="modal-scroll" id="prod-export-body"></div>
+  </dialog>
+
+  <dialog id="diff-dialog" aria-labelledby="diff-title">
+    <header class="configuration-header">
+      <h2 id="diff-title">Сравнение конфигураций (.rsc Diff)</h2>
+      <div class="configuration-actions">
+        <form method="dialog"><button class="button light">Закрыть</button></form>
+      </div>
+    </header>
+    <div class="modal-scroll">
+      <div class="failover-controls">
+        <label>Роутер A<select id="diff-a"></select></label>
+        <label>Роутер B<select id="diff-b"></select></label>
+        <button id="diff-run" type="button" class="button confirm">Сравнить</button>
+      </div>
+      <div id="diff-body" style="margin-top:12px"></div>
+    </div>
+  </dialog>
+
+  <dialog id="note-dialog" aria-labelledby="note-dialog-title">
+    <form id="note-form">
+      <h2 id="note-dialog-title">Заметка на схеме</h2>
+      <label>Текст заметки (подсети, VLAN, комментарии)
+        <textarea id="note-text-input" rows="4" required maxlength="400" placeholder="Например: VLAN 20 = 10.20.20.0/24&#10;VRRP GW: 10.20.20.1"></textarea>
+      </label>
+      <label>Цвет стикера
+        <select id="note-color-input">
+          <option value="yellow">Жёлтый</option>
+          <option value="blue">Голубой</option>
+          <option value="green">Зелёный</option>
+          <option value="pink">Розовый</option>
+        </select>
+      </label>
+      <p id="note-dialog-error" class="form-error" hidden></p>
+      <div class="dialog-actions">
+        <button id="cancel-note" type="button" class="button light">Отмена</button>
+        <button id="save-note" type="submit" class="button confirm">Сохранить</button>
       </div>
     </form>
   </dialog>

@@ -13,8 +13,10 @@ import urllib.parse
 import urllib.request
 
 
+from auditor import run_failover_test, run_network_audit
 from capsman import apply_wifi_action, get_wifi_state
 from lab_store import LabStore, legacy_json
+from rsc_adapt import adapt_rsc_for_chr
 
 PROTOCOL_VERSION = '2025-03-26'
 
@@ -67,14 +69,65 @@ TOOLS = [
     },
     {
         'name': 'lab_link_state',
-        'description': 'Simulate physical cable unplug/reconnect (QMP carrier down/up) between two ports without deleting the link.',
+        'description': 'Simulate physical cable unplug/reconnect (Link Down/Up) or WAN impairment (delay_ms, jitter_ms, loss_pct) without deleting the link.',
         'inputSchema': {
             'type': 'object',
             'properties': {
                 'link_id': {'type': 'string', 'description': 'Cable link ID from lab_topology'},
                 'disabled': {'type': 'boolean', 'description': 'true to unplug (link down), false to reconnect (link up)'},
+                'delay_ms': {'type': 'integer', 'minimum': 0, 'maximum': 5000, 'description': 'Optional one-way latency in milliseconds (0 disables)'},
+                'jitter_ms': {'type': 'integer', 'minimum': 0, 'maximum': 2000, 'description': 'Optional jitter +/- milliseconds'},
+                'loss_pct': {'type': 'number', 'minimum': 0, 'maximum': 100, 'description': 'Optional packet loss percentage (0-100)'},
             },
-            'required': ['link_id', 'disabled'],
+            'required': ['link_id'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'lab_audit',
+        'description': 'Run a live cross-device operational audit across all MikroTik routers: VLAN trunk mismatches across cables, Bonding/LACP health, VRRP Master/Backup/Split-Brain status, and OSPF/BGP neighbor states.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {},
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'lab_failover_test',
+        'description': 'Run an automated end-to-end ping test from a running test PC (optionally pulsing a redundant link down briefly to prove VRRP/BGP/LACP failover and auto-restoring it).',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'pc': {'type': ['string', 'integer'], 'description': 'Optional test PC name or slot ID (defaults to first running PC)'},
+                'target': {'type': 'string', 'default': '8.8.8.8', 'description': 'Target IPv4/host to ping'},
+                'link_id': {'type': 'string', 'description': 'Optional cable ID to temporarily disable and restore for failover verification'},
+            },
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'lab_export_for_hardware',
+        'description': 'Export a running lab router config adapted for real physical MikroTik hardware (.rsc): removes lab management interfaces/ACLs, restores hw=yes on bridge ports, and lints CRS3xx/CRS5xx hardware offload & LACP caveats.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'router': {'type': ['string', 'integer'], 'description': 'Router name (e.g. "CORE1") or numeric slot ID'},
+            },
+            'required': ['router'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'lab_import_from_hardware',
+        'description': 'Adapt a real physical MikroTik .rsc configuration for a lab CHR node (preserving model port names, stripping switch ASIC ACLs/breakout sub-channels/l2mtu, adapting bond-core for CHR) and optionally save it as the node startup script.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'router': {'type': ['string', 'integer'], 'description': 'Target lab router name or slot ID'},
+                'rsc': {'type': 'string', 'description': 'Raw RouterOS .rsc configuration exported from physical hardware'},
+                'apply_to_startup': {'type': 'boolean', 'default': True, 'description': 'Save adapted .rsc into the node startup script'},
+            },
+            'required': ['router', 'rsc'],
             'additionalProperties': False,
         },
     },
@@ -326,6 +379,8 @@ class McpServer:
         snapshot = self.lab.snapshot()
         nodes = snapshot['nodes']
         links = snapshot['links']
+        groups = snapshot.get('groups', [])
+        group_by_id = {g['id']: g for g in groups}
         by_id = {n['id']: n for n in nodes}
 
         def port_label(node, port):
@@ -349,14 +404,23 @@ class McpServer:
 
         for link in links:
             a, b = tuple(link['a']), tuple(link['b'])
-            join(a, b)
-            up = by_id.get(a[0], {}).get('status') == 'running' and by_id.get(b[0], {}).get('status') == 'running'
-            connections.append({
+            if not link.get('disabled'):
+                join(a, b)
+            up = (not link.get('disabled')) and by_id.get(a[0], {}).get('status') == 'running' and by_id.get(b[0], {}).get('status') == 'running'
+            conn = {
                 'id': link['id'],
                 'from': ep_label(a),
                 'to': ep_label(b),
                 'link_up': up,
-            })
+                'disabled': bool(link.get('disabled')),
+            }
+            if link.get('delayMs'):
+                conn['delayMs'] = link['delayMs']
+            if link.get('jitterMs'):
+                conn['jitterMs'] = link['jitterMs']
+            if link.get('lossPct'):
+                conn['lossPct'] = link['lossPct']
+            connections.append(conn)
             if a[0] in wiring:
                 wiring[a[0]][port_label(by_id.get(a[0]), a[1])] = ep_label(b)
             if b[0] in wiring:
@@ -417,18 +481,36 @@ class McpServer:
             kind = n.get('kind', 'router')
             kind_label = n.get('model') or kind if kind == 'router' else kind
             w = ', '.join(f'{p}->{peer}' for p, peer in sorted(wiring[n['id']].items())) or 'no cables'
+            grp_tag = f' @{group_by_id[n["groupId"]]["name"]}' if n.get('groupId') in group_by_id else ''
             extra = f' [{n.get("image") or n.get("effectiveImage")}]' if kind == 'router' else (
                 f' [DHCP {n.get("subnet")}, gw {n.get("gateway")}]' if kind == 'nat' else '')
-            summary_lines.append(f'{n["name"]} ({kind_label}, {n["status"]}{extra}): {w}')
+            summary_lines.append(f'{n["name"]} ({kind_label}, {n["status"]}{grp_tag}{extra}): {w}')
 
-        enriched_nodes = [{**n, 'connections': wiring[n['id']]} for n in nodes]
+        enriched_nodes = [
+            {
+                **n,
+                **({'groupName': group_by_id[n['groupId']]['name']} if n.get('groupId') in group_by_id else {}),
+                'connections': wiring[n['id']],
+            }
+            for n in nodes
+        ]
+        enriched_groups = [
+            {
+                **g,
+                'nodes': [n['name'] for n in nodes if n.get('groupId') == g['id']],
+            }
+            for g in groups
+        ]
         result = {
             'summary': summary_lines,
+            'groups': enriched_groups,
             'connections': connections,
             'l2_domains': l2_domains,
             'nodes': enriched_nodes,
             'links': links,
         }
+        if snapshot.get('linkStats'):
+            result['link_stats'] = snapshot['linkStats']
         if include_l3:
             result['l3'] = l3
         return result
@@ -526,9 +608,52 @@ class McpServer:
 
             if name == 'lab_link_state':
                 link_id = args.get('link_id', '')
-                disabled = bool(args.get('disabled'))
-                self.lab.set_link_disabled(link_id, disabled)
-                return self._text_result({'link_id': link_id, 'disabled': disabled})
+                patch_data = {}
+                if 'disabled' in args:
+                    patch_data['disabled'] = bool(args['disabled'])
+                if 'delay_ms' in args:
+                    patch_data['delayMs'] = int(args['delay_ms'])
+                if 'jitter_ms' in args:
+                    patch_data['jitterMs'] = int(args['jitter_ms'])
+                if 'loss_pct' in args:
+                    patch_data['lossPct'] = float(args['loss_pct'])
+                self.lab.update_link_state(link_id, patch_data)
+                return self._text_result({'link_id': link_id, **patch_data})
+
+            if name == 'lab_audit':
+                return self._text_result(run_network_audit(self.lab))
+
+            if name == 'lab_failover_test':
+                pc_ref = args.get('pc')
+                pc_slot = self._resolve_node(pc_ref, expected_kind='pc')['id'] if pc_ref is not None else None
+                target = str(args.get('target') or '8.8.8.8')
+                link_id = args.get('link_id') or None
+                try:
+                    return self._text_result(run_failover_test(self.lab, pc_slot=pc_slot, target=target, link_id=link_id))
+                except ValueError as exc:
+                    raise McpError(-32602, str(exc)) from exc
+
+            if name == 'lab_export_for_hardware':
+                node = self._resolve_node(args.get('router'), expected_kind='router')
+                return self._text_result(self.lab.export_production_config(node['id']))
+
+            if name == 'lab_import_from_hardware':
+                node = self._resolve_node(args.get('router'), expected_kind='router')
+                raw_rsc = args.get('rsc') or ''
+                if not isinstance(raw_rsc, str) or not raw_rsc.strip():
+                    raise McpError(-32602, 'rsc text is required')
+                adapted = adapt_rsc_for_chr(raw_rsc, ports=len(node['ports']))
+                applied = False
+                if args.get('apply_to_startup', True):
+                    self.lab.edit_node(node['id'], {'script': adapted})
+                    applied = True
+                return self._text_result({
+                    'router': node['name'],
+                    'model': node.get('model') or 'CHR',
+                    'ports': len(node['ports']),
+                    'appliedToStartupScript': applied,
+                    'adaptedRsc': adapted,
+                })
 
             if name == 'lab_capsman_manage':
                 node, user, pw = self._router_auth(args.get('router'))
