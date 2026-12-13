@@ -12,16 +12,17 @@ const labels = {
 };
 const kinds = {
   router: { label: 'MikroTik CHR', group: 'MikroTik CHR', prefix: 'CHR', ports: 3, note: 'Порт управления выделяется отдельно.' },
+  qemu: { label: 'Сторонняя ОС (QEMU)', group: 'Сторонние ОС (QEMU)', prefix: 'VM', ports: 4, note: 'OpenWrt, Alpine/FRR, Debian, VyOS, Cisco, Arista (.qcow2/.img). Консоль + SSH.' },
   switch: { label: 'Коммутатор', group: 'Коммутаторы', prefix: 'SW', ports: 8, note: 'Соединяет подключённые порты в один сегмент Ethernet.' },
   nat: { label: 'Облако NAT', group: 'Облака NAT', prefix: 'NAT', ports: 1, note: 'Подключите один интерфейс или коммутатор. Адрес выдаётся по DHCP.' },
   pc: { label: 'Тестовый ПК', group: 'Тестовые ПК', prefix: 'PC', ports: 1, note: 'Один Ethernet-порт. Поддерживаются DHCP и статический IPv4.' },
 };
 const kindOf = (node) => node.kind || 'router';
-const modelOf = (node) => (kindOf(node) === 'router' ? (node.model || 'CHR') : '');
+const modelOf = (node) => (['router', 'qemu'].includes(kindOf(node)) ? (node.model || (kindOf(node) === 'qemu' ? 'generic-qcow2' : 'CHR')) : '');
 const commentOf = (node) => node.comment ?? node.role ?? '';
 const subtitleOf = (node) => {
   const kind = kindOf(node);
-  const typeLabel = kind === 'router' && node.model && node.model !== 'CHR' ? node.model : kinds[kind].label;
+  const typeLabel = (kind === 'router' || kind === 'qemu') && node.model && node.model !== 'CHR' ? node.model : kinds[kind].label;
   return [typeLabel, commentOf(node)].filter(Boolean).join(' · ');
 };
 const escapeText = (text) => String(text ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
@@ -78,6 +79,7 @@ const inventoryGroups = [
   { id: 'wifi', label: 'Wi-Fi / CAP (ax)', symbol: 'wifi', match: (n) => tierOf(n) === 'wifi' },
   { id: 'isp', label: 'Провайдеры (ISP)', symbol: 'router', match: (n) => tierOf(n) === 'isp' },
   { id: 'router', label: 'Другие CHR', symbol: 'router', match: (n) => kindOf(n) === 'router' && tierOf(n) === 'router' },
+  { id: 'qemu', label: 'Сторонние ОС (QEMU)', symbol: 'router', match: (n) => kindOf(n) === 'qemu' },
   { id: 'switch', label: 'Коммутаторы', symbol: 'switch', match: (n) => kindOf(n) === 'switch' },
   { id: 'nat', label: 'Облака NAT', symbol: 'nat', match: (n) => kindOf(n) === 'nat' },
   { id: 'pc', label: 'Тестовые ПК', symbol: 'pc', match: (n) => kindOf(n) === 'pc' },
@@ -115,6 +117,7 @@ let menuAnchor = null;
 let imageState = { images: [], default: null, downloads: [], feeds: [], feedError: '' };
 let configTemplates = [];
 let modelCatalog = [];
+let vendorModelCatalog = [];
 let imagePollTimer = null;
 
 async function copyText(text, successMessage = 'Скопировано') {
@@ -217,7 +220,7 @@ const portLabel = (endpoint) => {
 };
 const selectionIs = (type, id) => selected?.type === type && selected.id === id;
 const linkUp = (link) => !link.disabled && [link.a, link.b].every(([id]) => nodeById(id)?.status === 'running');
-const hasPowerControls = (node) => ['router', 'pc'].includes(kindOf(node));
+const hasPowerControls = (node) => ['router', 'pc', 'qemu'].includes(kindOf(node));
 const canStartNode = (node) => ['stopped', 'error'].includes(node.status);
 const canStopNode = (node) => ['running', 'starting', 'queued'].includes(node.status);
 const canDeleteNode = (node) => !hasPowerControls(node) || canStartNode(node);
@@ -1123,6 +1126,60 @@ function renderDetails() {
     phase.textContent = node.phase || node.error || '';
     phase.classList.toggle('failure', !!node.error);
     root.querySelector('.pc-address').textContent = node.network?.mode === 'static' ? node.network.address : 'IPv4 по DHCP';
+    return;
+  }
+  if (kind === 'qemu') {
+    const sshCmd = running && node.ssh ? `ssh root@${location.hostname} -p ${node.ssh}` : '';
+    const httpUrl = running && node.http ? `${location.protocol}//${location.hostname}:${node.http}/` : '';
+    root.innerHTML = `<div class="details-banner"><span class="detail-icon qemu">${icon('router')}</span>
+      <div><h3>${escapeText(node.name)}</h3><p class="device-comment">${escapeText(subtitleOf(node))}</p></div></div>
+      <div class="details-status"><span class="details-status-left"><i class="status-dot ${node.status}"></i>${labels[node.status]}</span>
+        <button type="button" class="button-link" data-action="name">Изменить</button></div>
+      ${renderGhostJumpBanner(node)}
+      ${node.phase ? `<p class="startup-phase">${escapeText(node.phase)}</p>` : ''}
+      <div class="action-pair">
+        <button class="button ${canStart ? 'confirm' : 'light'}" data-action="${canStart ? 'start' : 'stop'}"
+          ${node.status === 'stopping' ? 'disabled' : ''}>${icon(canStart ? 'play' : 'stop')}${canStart ? 'Запустить' : 'Остановить'}</button>
+        <button class="button light console-button" data-action="console" ${node.console ? '' : 'disabled'}>${icon('terminal')}Консоль</button>
+      </div>
+      ${running ? `<div class="detail-section"><h4>Доступ (QEMU)</h4>
+        ${httpUrl ? `<div class="web-actions"><a class="button light" href="${httpUrl}" target="_blank" rel="noopener noreferrer">HTTP${icon('external')}</a></div>` : ''}
+        <label class="winbox-label">SSH<span class="winbox-field"><input class="ssh-input" readonly value="${escapeText(sshCmd)}"></span></label>
+      </div>` : ''}
+      <div class="detail-section"><h4>Образ ОС и ресурсы</h4>
+        <p class="form-note">${escapeText(node.modelInfo?.label || modelOf(node))} · RAM: ${node.ram || 512} МиБ · ${node.cpus || 1} vCPU</p>
+        <p class="form-note">Образ: ${escapeText(node.image || node.modelInfo?.recommendedFeed || 'не выбран')}</p>
+        <div class="action-pair" style="margin-top:6px">
+          <button class="button light details-action" data-action="image" ${canStart ? '' : 'disabled'}>Сменить образ</button>
+          <button class="button light details-action" data-action="resources" ${canStart ? '' : 'disabled'}>RAM / vCPU</button>
+        </div>
+      </div>
+      <div class="detail-section"><h4>Интерфейсы (${node.ports.length})</h4><ul class="port-list">${ports.join('')}</ul>
+        <button class="button light details-action" data-action="ports" ${canStart ? '' : 'disabled'}>Настроить порты</button>
+      </div>
+      <div class="detail-section"><h4>Снимки диска (.qcow2)</h4>
+        ${(() => {
+          const snapInfo = nodeSnapsState.get(node.id);
+          const rows = snapInfo?.snapshots || [];
+          return `<div class="winbox-field">
+            <input class="snap-name-in" placeholder="checkpoint" maxlength="32" ${canStart ? '' : 'disabled'}>
+            <button type="button" class="button light" data-snap-create="${node.id}" ${canStart ? '' : 'disabled'}>Создать</button>
+            <button type="button" class="button light" data-snap-refresh="${node.id}">↻</button>
+          </div>
+          ${rows.length ? `<ul class="port-list" style="margin-top:6px">${rows.map((s) => `<li><code>${escapeText(s.tag)}</code><span class="port-row-peer">
+            <button type="button" class="button-link" data-snap-apply="${node.id}" data-snap-tag="${escapeText(s.tag)}" ${canStart ? '' : 'disabled'}>Откатить</button>
+            <button type="button" class="unlink-mini" data-snap-del="${node.id}" data-snap-tag="${escapeText(s.tag)}" ${canStart ? '' : 'disabled'}>${icon('close')}</button>
+          </span></li>`).join('')}</ul>` : ''}`;
+        })()}
+      </div>
+      ${renderNodeGroupSection(node)}
+      <div class="detail-section"><button class="button delete-action" data-action="delete" ${canStart ? '' : 'disabled'}>${icon('trash')}Удалить устройство</button></div>`;
+    if (node.status === 'error') {
+      const error = document.createElement('pre');
+      error.className = 'failure';
+      error.textContent = node.error;
+      root.querySelector('.action-pair').after(error);
+    }
     return;
   }
   if (kind !== 'router') {
@@ -3033,27 +3090,34 @@ $('#delete-catalog-entry').addEventListener('click', () => {
   });
 });
 
-function populateImageSelect(select, selectedId) {
-  const options = imageState.images.map((item) => {
+function populateImageSelect(select, selectedId, vendorOnly = false) {
+  const pool = imageState.images.filter((item) => vendorOnly ? item.vendor === 'qemu' : item.vendor !== 'qemu');
+  const options = pool.map((item) => {
     const label = `${item.version} (${item.id})${item.isDefault ? ' · по умолчанию' : ''}`;
     return new Option(label, item.id, false, item.id === selectedId);
   });
   if (!options.length) {
-    options.push(new Option('Скачать Stable автоматически при запуске', '', true, true));
+    options.push(new Option(
+      vendorOnly ? 'Нет образов ОС — скачайте или загрузите в «Прошивках»' : 'Скачать Stable автоматически при запуске',
+      '',
+      true,
+      true
+    ));
   }
   select.replaceChildren(...options);
-  if (selectedId && imageState.images.some((item) => item.id === selectedId)) {
+  if (selectedId && pool.some((item) => item.id === selectedId)) {
     select.value = selectedId;
-  } else if (imageState.default) {
+  } else if (!vendorOnly && imageState.default) {
     select.value = imageState.default;
   }
 }
 
 function modelById(modelId) {
-  return modelCatalog.find((item) => item.id === modelId);
+  return modelCatalog.find((item) => item.id === modelId) || vendorModelCatalog.find((item) => item.id === modelId);
 }
 
 function parseNewChoice(value) {
+  if (value?.startsWith('qemu:')) return { kind: 'qemu', model: value.slice(5) };
   if (value?.startsWith('model:')) return { kind: 'router', model: value.slice(6) };
   return { kind: value || 'router', model: value === 'router' ? 'CHR' : null };
 }
@@ -3073,6 +3137,12 @@ function populateKindSelect(selectedValue = 'model:CHR') {
     grp.label = cat;
     for (const m of items) grp.append(new Option(m.label, `model:${m.id}`));
     groups.push(grp);
+  }
+  if (vendorModelCatalog.length) {
+    const vGrp = document.createElement('optgroup');
+    vGrp.label = 'Сторонние ОС (QEMU / KVM)';
+    for (const vm of vendorModelCatalog) vGrp.append(new Option(vm.label, `qemu:${vm.id}`));
+    groups.push(vGrp);
   }
   const infraGroup = document.createElement('optgroup');
   infraGroup.label = 'Сеть и тесты';
@@ -3106,7 +3176,7 @@ function bindPaletteItem(palette) {
 function renderModelPalette() {
   const host = $('#model-palette-items');
   if (!host || !modelCatalog.length) return;
-  host.innerHTML = modelCatalog.map((m) => {
+  const mtHtml = modelCatalog.map((m) => {
     const sym = m.wifiRadios?.length ? 'wifi' : ((m.category || '').includes('CRS') ? 'switch' : 'router');
     const cls = m.wifiRadios?.length ? 'wifi' : '';
     return `
@@ -3116,6 +3186,13 @@ function renderModelPalette() {
       <svg class="grip"><use href="#i-grip"></use></svg>
     </button>`;
   }).join('');
+  const vHtml = vendorModelCatalog.map((vm) => `
+    <button type="button" class="palette" data-kind="qemu" data-model="${escapeText(vm.id)}" draggable="true" aria-label="Добавить ${escapeText(vm.label)}">
+      <span class="palette-icon qemu"><svg><use href="#i-router"></use></svg></span>
+      <span>${escapeText(vm.label)}</span>
+      <svg class="grip"><use href="#i-grip"></use></svg>
+    </button>`).join('');
+  host.innerHTML = mtHtml + vHtml;
   for (const palette of host.querySelectorAll('.palette[data-kind]')) bindPaletteItem(palette);
 }
 
@@ -3123,6 +3200,7 @@ async function refreshModels() {
   try {
     const res = await api('/api/models');
     modelCatalog = res.models || [];
+    vendorModelCatalog = res.vendorModels || [];
     renderModelPalette();
   } catch {
     // keep cached
@@ -3132,24 +3210,31 @@ async function refreshModels() {
 function setNewKind(choiceValue) {
   const { kind, model } = parseNewChoice(choiceValue);
   const type = kinds[kind];
-  const profile = kind === 'router' ? modelById(model || 'CHR') : null;
+  const profile = (kind === 'router' || kind === 'qemu') ? modelById(model || (kind === 'qemu' ? 'generic-qcow2' : 'CHR')) : null;
   const prefix = profile?.prefix || type.prefix;
   let next = 1;
   while (lab.nodes.some((node) => node.name.toLowerCase() === `${prefix}${next}`.toLowerCase())) next += 1;
   $('#new-name').value = `${prefix}${next}`;
   const defaultPorts = profile ? profile.ports : type.ports;
-  const fixedModel = !!(profile && profile.id !== 'CHR');
+  const fixedModel = !!(profile && kind === 'router' && profile.id !== 'CHR');
   $('#new-ports').value = defaultPorts;
   $('#new-ports').readOnly = fixedModel;
   $('#new-ports-field').hidden = kind === 'nat';
   $('#new-ports').disabled = $('#new-ports-field').hidden;
-  $('#new-image-field').hidden = kind !== 'router';
-  $('#new-image').disabled = kind !== 'router';
+  const hasImage = kind === 'router' || kind === 'qemu';
+  $('#new-image-field').hidden = !hasImage;
+  $('#new-image').disabled = !hasImage;
   $('#new-config-field').hidden = kind !== 'router';
   $('#new-config').disabled = kind !== 'router';
   if (kind === 'router') {
     populateImageSelect($('#new-image'), imageState.default);
     populateConfigSelect($('#new-config'));
+  } else if (kind === 'qemu') {
+    const opts = [new Option(profile?.recommendedFeed ? `Авто (${profile.recommendedFeed})` : 'Выберите образ…', '', true, true)];
+    for (const img of (imageState.images || [])) {
+      opts.push(new Option(`${img.id} (${img.format || 'img'})`, img.id));
+    }
+    $('#new-image').replaceChildren(...opts);
   }
   const specsBox = $('#new-device-specs');
   if (specsBox) {
@@ -3367,8 +3452,8 @@ $('#new-device-form').addEventListener('submit', async (event) => {
       comment: $('#new-comment').value,
       x: coordinate(nodePlacement.x), y: coordinate(nodePlacement.y),
     };
-    if (choice.kind === 'router' && choice.model) payload.model = choice.model;
-    if (payload.kind === 'router' && $('#new-image').value) payload.image = $('#new-image').value;
+    if ((choice.kind === 'router' || choice.kind === 'qemu') && choice.model) payload.model = choice.model;
+    if ((payload.kind === 'router' || payload.kind === 'qemu') && $('#new-image').value) payload.image = $('#new-image').value;
     if (payload.kind === 'router' && $('#new-config').value) payload.config = $('#new-config').value;
     if (currentGroupId) payload.groupId = currentGroupId;
     const snapshot = await change('/api/nodes', 'POST', payload, false);
@@ -3452,7 +3537,7 @@ async function openSettings(id, mode) {
       // ignore
     }
     const select = $('#settings-image-select');
-    populateImageSelect(select, node.image || node.effectiveImage);
+    populateImageSelect(select, node.image || node.effectiveImage, node.kind === 'qemu');
     const updateRecreate = () => {
       const changed = select.value && select.value !== (node.image || '');
       $('#settings-recreate-wrap').hidden = !(node.hasDisk && changed);
@@ -3740,7 +3825,7 @@ function renderImagesDialog() {
 
   const installedIds = new Set(imageState.images.map((item) => item.id));
   const downloadingIds = new Set(activeDownloads.filter((item) => item.status !== 'error').map((item) => item.id));
-  $('#image-feeds').innerHTML = (imageState.feeds || []).map((feed) => {
+  const chrFeedsHtml = (imageState.feeds || []).map((feed) => {
     const exists = installedIds.has(feed.imageId);
     const busy = downloadingIds.has(feed.imageId);
     return `<div class="feed-card">
@@ -3752,21 +3837,36 @@ function renderImagesDialog() {
         data-download-version="${escapeText(feed.version)}" data-download-channel="${escapeText(feed.channel)}"
         ${exists || busy ? 'disabled' : ''}>${exists ? 'Установлена' : busy ? 'Качается…' : 'Скачать'}</button>
     </div>`;
-  }).join('') || '<p class="form-note">Список официальных версий пока недоступен.</p>';
+  }).join('');
+  const vendorFeedsHtml = (imageState.vendorFeeds || []).map((vf) => {
+    const exists = installedIds.has(vf.id);
+    const busy = downloadingIds.has(vf.id);
+    return `<div class="feed-card">
+      <div>
+        <strong>${escapeText(vf.label)}</strong>
+        <small>${escapeText(vf.note)}</small>
+      </div>
+      <button type="button" class="button ${exists ? 'light' : 'confirm'}"
+        data-download-vendor="${escapeText(vf.id)}"
+        ${exists || busy ? 'disabled' : ''}>${exists ? 'Установлена' : busy ? 'Качается…' : 'Скачать'}</button>
+    </div>`;
+  }).join('');
+  $('#image-feeds').innerHTML = (chrFeedsHtml + vendorFeedsHtml) || '<p class="form-note">Список официальных версий пока недоступен.</p>';
 
   $('#image-list').innerHTML = (imageState.images || []).map((img) => {
     const hashShort = img.sha256 ? img.sha256.slice(0, 12) + '…' : '—';
+    const isChr = (img.vendor || 'chr') === 'chr';
     return `<div class="image-card">
       <div>
-        <strong>${escapeText(img.version)} ${img.isDefault ? '<span class="badge">По умолчанию</span>' : ''}</strong>
+        <strong>${escapeText(img.version)} ${img.isDefault ? '<span class="badge">По умолчанию</span>' : `<span class="badge live">${escapeText(img.vendor || img.format || 'img')}</span>`}</strong>
         <small>${escapeText(img.filename)} · ${formatBytes(img.size)} · SHA-256: ${hashShort}</small>
       </div>
       <div class="image-card-actions">
-        ${img.isDefault ? '' : `<button type="button" class="button light" data-default-image="${escapeText(img.id)}">Сделать основной</button>`}
+        ${(!isChr || img.isDefault) ? '' : `<button type="button" class="button light" data-default-image="${escapeText(img.id)}">Сделать основной</button>`}
         <button type="button" class="button light" data-delete-image="${escapeText(img.id)}" ${img.inUse ? 'disabled title="Используется роутером"' : ''}>Удалить</button>
       </div>
     </div>`;
-  }).join('') || '<p class="form-note">Нет загруженных образов. Скачайте прошивку выше или загрузите файл .img / .zip.</p>';
+  }).join('') || '<p class="form-note">Нет загруженных образов. Скачайте прошивку выше или загрузите файл .img / .qcow2 / .zip.</p>';
 
   const pkgHost = $('#extra-packages-list');
   if (pkgHost) {
@@ -3872,6 +3972,18 @@ $('#image-file').addEventListener('change', async (event) => {
 });
 
 imagesDialog.addEventListener('click', async (event) => {
+  const vBtn = event.target.closest('[data-download-vendor]');
+  if (vBtn) {
+    vBtn.disabled = true;
+    try {
+      await api('/api/images/vendor-download', 'POST', { id: vBtn.dataset.downloadVendor });
+      await refreshImages(false);
+    } catch (error) {
+      imagesStatus(error.message, true);
+      vBtn.disabled = false;
+    }
+    return;
+  }
   const dlBtn = event.target.closest('[data-download-version]');
   if (dlBtn) {
     dlBtn.disabled = true;

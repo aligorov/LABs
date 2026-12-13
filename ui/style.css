@@ -147,6 +147,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round
 .node-icon.switch, .detail-icon.switch, .palette-icon.switch { background: #e8f0fd; color: #315994; }
 .node-icon.nat, .detail-icon.nat, .palette-icon.nat { background: #fbefdc; color: #825314; }
 .node-icon.pc, .detail-icon.pc, .palette-icon.pc { background: #e4f2f6; color: #246274; }
+.node-icon.qemu, .detail-icon.qemu, .palette-icon.qemu { background: #f0ebf9; color: #5b3b9c; }
 .node-icon.tier-core { background: #e1f3ef; color: #09685d; }
 .node-icon.tier-transit { background: #e7effd; color: #2553a1; }
 .node-icon.tier-zone { background: #efeafb; color: #5b3b9c; }
@@ -261,6 +262,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round
 .card.kind-switch { border-top: 3px solid #3c73ba; }
 .card.kind-nat { border-top: 3px solid #c78622; }
 .card.kind-pc { border-top: 3px solid #24849e; }
+.card.kind-qemu { border-top: 3px solid #6b4c9a; }
 .card.has-issue { border-color: #d67680; }
 .card.topology-dimmed { opacity: .34; }
 .card.topology-focus { border-color: #0e8a7a; box-shadow: 0 6px 18px #0c6f6326; z-index: 3; }

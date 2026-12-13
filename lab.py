@@ -36,10 +36,10 @@ from auditor import apply_vlan_fix, run_failover_test, run_network_audit
 from capsman import apply_wifi_action, get_wifi_state
 from fabric import PC_NETWORK, Fabric, TestPc
 from gateway_bridge import GatewayBridge
-from images import IMAGE_ID_RE, ImageError, ImageManager
+from images import IMAGE_ID_RE, ImageError, ImageManager, detect_disk_format
 from lab_store import LabStore, legacy_json
 from mcp_server import McpServer, run_password_ssh
-from models_catalog import MIKROTIK_MODELS
+from models_catalog import MIKROTIK_MODELS, VENDOR_MODELS
 import queue
 from rsc_adapt import adapt_export_for_hardware
 from serial_console import SerialSession
@@ -61,9 +61,9 @@ MAX_JSON = 32768
 # A single byte can take six JSON bytes (for example, an escaped newline).
 MAX_SETTINGS_JSON = MAX_JSON + 6 * MAX_SCRIPT
 MAX_COMMENT = 500
-KINDS = ('router', 'switch', 'nat', 'pc')
+KINDS = ('router', 'switch', 'nat', 'pc', 'qemu')
 SINGLE_PORT = ('nat',)
-STARTABLE = ('router', 'pc')
+STARTABLE = ('router', 'pc', 'qemu')
 FOLDER_NAME = re.compile(r'[\w][\w .-]{0,59}')
 MAX_FOLDER_DEPTH = 8
 SERVICES_VERSION = 2
@@ -120,7 +120,8 @@ def valid_ports(ports):
 
 
 def router_resources(node):
-    model = MIKROTIK_MODELS.get(node.get('model') or 'CHR', {})
+    model_id = node.get('model') or 'CHR'
+    model = MIKROTIK_MODELS.get(model_id) or VENDOR_MODELS.get(model_id) or {}
     ram = int(node.get('ram') or model.get('defaultRam', 256))
     cpus = int(node.get('cpus') or model.get('defaultCpus', 1))
     return (max(ram, 512), max(cpus, 2)) if len(node['ports']) > 27 else (ram, cpus)
@@ -205,8 +206,17 @@ def archive_graph(data):
         node = {'id': slot, 'name': name, 'kind': kind, 'ports': sorted(ports), 'x': x, 'y': y}
         if 'comment' in source:
             node['comment'] = validate_comment(source['comment'])
-        if 'model' in source and source['model'] in MIKROTIK_MODELS:
+        if 'model' in source and (source['model'] in MIKROTIK_MODELS or source['model'] in VENDOR_MODELS):
             node['model'] = source['model']
+        if kind == 'qemu':
+            if 'image' in source and source['image'] is not None:
+                image = source['image']
+                if isinstance(image, str) and IMAGE_ID_RE.fullmatch(image):
+                    node['image'] = image
+            if source.get('nicDriver') in ('virtio-net-pci', 'e1000'):
+                node['nicDriver'] = source['nicDriver']
+            if type(source.get('management')) is int and 2 <= source['management'] <= MAX_PORTS + 1:
+                node['management'] = source['management']
         if source.get('ram') in VALID_RAM:
             node['ram'] = source['ram']
         if source.get('cpus') in VALID_CPUS:
@@ -481,7 +491,7 @@ class Lab:
                 }
                 desired = {
                     (node['id'], port): (node['id'], port) in wired
-                    for node in self.graph['nodes'] if node['id'] in slots and node.get('kind', 'router') == 'router'
+                    for node in self.graph['nodes'] if node['id'] in slots and node.get('kind', 'router') in ('router', 'qemu')
                     for port in node['ports']
                 }
                 for endpoint in self.carriers.keys() - desired.keys():
@@ -801,6 +811,13 @@ class Lab:
                 profile = MIKROTIK_MODELS[model_id]
                 if model_id != 'CHR' and 'ports' not in data:
                     ports = profile['ports']
+            if kind == 'qemu':
+                model_id = model_id or 'generic-qcow2'
+                if not isinstance(model_id, str) or model_id not in VENDOR_MODELS:
+                    raise RequestError('Неизвестный профиль сторонней ОС QEMU')
+                profile = VENDOR_MODELS[model_id]
+                if 'ports' not in data:
+                    ports = profile['ports']
             if type(ports) is not int or not 1 <= ports <= MAX_PORTS:
                 raise RequestError(f'Выберите от 1 до {MAX_PORTS} портов')
             if kind == 'pc' and not 1 <= ports <= 4:
@@ -850,6 +867,22 @@ class Lab:
                 requested_cfg = data.get('config')
                 if isinstance(requested_cfg, str) and requested_cfg.strip():
                     node['config'] = self.validate_config_name(requested_cfg.strip())
+            if kind == 'qemu':
+                node['model'] = model_id
+                node['management'] = MAX_PORTS + 1
+                if data.get('nicDriver') in ('virtio-net-pci', 'e1000'):
+                    node['nicDriver'] = data['nicDriver']
+                elif profile.get('nicDriver'):
+                    node['nicDriver'] = profile['nicDriver']
+                if not data.get('portNames') and ports == profile['ports']:
+                    node['portNames'] = dict(profile['portNames'])
+                node['ram'] = data['ram'] if data.get('ram') in VALID_RAM else profile.get('defaultRam', 512)
+                node['cpus'] = data['cpus'] if data.get('cpus') in VALID_CPUS else profile.get('defaultCpus', 1)
+                requested_img = data.get('image')
+                if isinstance(requested_img, str) and requested_img.strip():
+                    img_id = requested_img.strip()
+                    self.images.get_image_path(img_id)
+                    node['image'] = img_id
             if kind == 'pc':
                 node['network'] = PC_NETWORK.copy()
             self.commit({**self.graph, 'nodes': [*nodes, node], 'next_id': slot + 1})
@@ -941,17 +974,17 @@ class Lab:
                     raise RequestError('Скрипт запуска доступен только для CHR')
                 updated['script'] = validate_script(data['script'])
             if 'image' in data:
-                if node.get('kind', 'router') != 'router':
-                    raise RequestError('Выбор прошивки доступен только для CHR')
+                if node.get('kind', 'router') not in ('router', 'qemu'):
+                    raise RequestError('Выбор образа доступен только для CHR и QEMU')
                 if self.status(slot) not in ('stopped', 'error'):
-                    raise RequestError('Остановите роутер перед сменой прошивки', 409)
+                    raise RequestError('Остановите устройство перед сменой образа', 409)
                 img_id = data['image']
                 if img_id:
                     self.images.get_image_path(img_id)
                 if img_id != node.get('image'):
                     overlay = self.path(slot, 'qcow2')
                     if overlay.exists() and data.get('recreateDisk') is not True:
-                        raise RequestError('У этого роутера уже создан диск. Подтвердите пересоздание диска для смены прошивки.', 409)
+                        raise RequestError('У этого устройства уже создан диск. Подтвердите пересоздание диска для смены образа.', 409)
                     for ext in ('pending.qcow2', 'qcow2', 'ready', 'ready.tmp', 'hardware.json'):
                         self.path(slot, ext).unlink(missing_ok=True)
                     if img_id:
@@ -983,8 +1016,8 @@ class Lab:
                         raise RequestError('Указанная подкарта не найдена')
                     updated['groupId'] = gid
             if 'ram' in data or 'cpus' in data:
-                if node.get('kind', 'router') != 'router':
-                    raise RequestError('Настройки RAM/vCPU доступны только для CHR')
+                if node.get('kind', 'router') not in ('router', 'qemu'):
+                    raise RequestError('Настройки RAM/vCPU доступны только для CHR и QEMU')
                 if self.status(slot) not in ('stopped', 'error'):
                     raise RequestError('Остановите роутер перед изменением RAM/vCPU', 409)
                 if 'ram' in data:
@@ -1354,23 +1387,26 @@ class Lab:
                         result['managementError'] = run.management_error
                     if run.script_error:
                         result['scriptError'] = run.script_error
-                if kind == 'router':
+                if status == 'running' and kind == 'qemu':
+                    result.update(console=True, **self.public_ports(slot))
+                if kind in ('router', 'qemu'):
                     result['hasDisk'] = self.path(slot, 'qcow2').is_file()
-                    model_id = result.get('model') or 'CHR'
+                    model_id = result.get('model') or ('CHR' if kind == 'router' else 'generic-qcow2')
                     result['model'] = model_id
-                    if model_id in MIKROTIK_MODELS:
-                        m = MIKROTIK_MODELS[model_id]
+                    m = MIKROTIK_MODELS.get(model_id) or VENDOR_MODELS.get(model_id)
+                    if m:
                         result['modelInfo'] = {
                             'label': m['label'],
                             'note': m['note'],
-                            'specs': m['specs'],
+                            'specs': m.get('specs'),
                             'category': m.get('category', ''),
+                            'vendor': m.get('vendor', 'mikrotik'),
                             'defaultRam': m.get('defaultRam', 256),
                             'defaultCpus': m.get('defaultCpus', 1),
                             **({'wifiRadios': m['wifiRadios']} if m.get('wifiRadios') else {}),
                         }
                     result['ram'], result['cpus'] = router_resources(node)
-                    if not result.get('image'):
+                    if kind == 'router' and not result.get('image'):
                         if default_img := self.images.default_image_id():
                             result['effectiveImage'] = default_img
                 nodes.append(result)
@@ -1442,8 +1478,8 @@ class Lab:
     def list_node_snapshots(self, slot):
         with self.lock:
             node = dict(self.lookup(slot))
-            if node.get('kind', 'router') != 'router':
-                raise RequestError('Снимки доступны только для CHR')
+            if node.get('kind', 'router') not in ('router', 'qemu'):
+                raise RequestError('Снимки доступны только для CHR и QEMU')
             overlay = self.path(slot, 'qcow2')
             exists = overlay.is_file()
         if not exists:
@@ -1463,8 +1499,8 @@ class Lab:
             raise RequestError('Имя снимка: 1–32 латинских символа, цифры, _ . -')
         with self.lock:
             node = dict(self.lookup(slot))
-            if node.get('kind', 'router') != 'router':
-                raise RequestError('Снимки доступны только для CHR')
+            if node.get('kind', 'router') not in ('router', 'qemu'):
+                raise RequestError('Снимки доступны только для CHR и QEMU')
             if self.status(slot) not in ('stopped', 'error'):
                 raise RequestError('Остановите роутер перед созданием или откатом снимка .qcow2', 409)
             overlay = self.path(slot, 'qcow2')
@@ -1561,8 +1597,8 @@ class Lab:
 
     def console_session(self, slot, data, method):
         with self.lock:
-            if self.lookup(slot).get('kind', 'router') != 'router':
-                raise RequestError('Последовательный порт доступен только на CHR', 404)
+            if self.lookup(slot).get('kind', 'router') not in ('router', 'qemu'):
+                raise RequestError('Последовательный порт доступен только на CHR и QEMU', 404)
             run = self.runs.get(slot)
             if run is None or run.status != 'running':
                 raise RequestError('Консоль доступна после начальной настройки роутера', 409)
@@ -1758,7 +1794,7 @@ class Lab:
     def used_images(self):
         with self.lock:
             return {node['image'] for node in self.graph['nodes']
-                    if node.get('kind', 'router') == 'router' and node.get('image')}
+                    if node.get('kind', 'router') in ('router', 'qemu') and node.get('image')}
 
     def power_selected(self, slots, action):
         if action not in ('start', 'stop'):
@@ -1784,7 +1820,10 @@ class Lab:
                 for endpoint in list(self.carriers):
                     if endpoint[0] == key:
                         del self.carriers[endpoint]
-                self.work.submit(self.boot_pc if kind == 'pc' else self.boot, node, run)
+                self.work.submit(
+                    self.boot_pc if kind == 'pc' else (self.boot_qemu if kind == 'qemu' else self.boot),
+                    node, run,
+                )
 
     def boot_pc(self, node, run):
         slot = node['id']
@@ -1814,6 +1853,114 @@ class Lab:
         except RUNTIME_ERRORS as exc:
             run.error = f'{run.phase}: {exc}'
         self.finish(slot, run)
+
+    def boot_qemu(self, node, run):
+        """Boot a generic/multi-vendor x86_64 QEMU VM (OpenWrt, Alpine, Debian, VyOS, Cisco, Arista)."""
+        slot = node['id']
+        with self.lock:
+            if run.cancelled.is_set():
+                run.status = 'stopped'
+                return
+            run.status = 'starting'
+            run.phase = 'Подготовка образа диска'
+        process = None
+        handed_off = False
+        overlay = self.path(slot, 'qcow2')
+        try:
+            def update_phase(text):
+                with self.lock:
+                    if not run.cancelled.is_set():
+                        run.phase = text
+
+            img_id = node.get('image')
+            profile = VENDOR_MODELS.get(node.get('model') or 'generic-qcow2', {})
+            if not img_id and profile.get('recommendedFeed'):
+                feed_id = profile['recommendedFeed']
+                try:
+                    image_path = self.images.get_image_path(feed_id)
+                    img_id = feed_id
+                except ImageError:
+                    dl = self.images.start_vendor_download(feed_id)
+                    state = self.images.downloads.get(feed_id)
+                    while state and not state['done'].wait(0.5):
+                        pub = self.images._download_public(state)
+                        update_phase(pub['phase'] if pub['total'] <= 0 else f"Скачивание {feed_id}: {pub['percent']}%")
+                    if state and state['status'] != 'done':
+                        raise RuntimeError(state['error'] or f'Не удалось скачать образ {feed_id}')
+                    image_path = self.images.get_image_path(feed_id)
+                    img_id = feed_id
+            elif img_id:
+                image_path = self.images.get_image_path(img_id)
+            else:
+                raise RuntimeError('Выберите или загрузите .qcow2/.img образ в разделе «Прошивки»')
+
+            with self.lock:
+                if node.get('image') != img_id:
+                    nodes = [{**item, 'image': img_id} if item['id'] == slot else item for item in self.graph['nodes']]
+                    self.commit({**self.graph, 'nodes': nodes})
+
+            if not overlay.is_file():
+                fmt = detect_disk_format(image_path)
+                subprocess.run(['qemu-img', 'create', '-q', '-f', 'qcow2', '-F', fmt,
+                                '-b', str(image_path), str(overlay)], check=True, timeout=30)
+
+            for kind in ('serial', 'qmp'):
+                self.path(slot, kind).unlink(missing_ok=True)
+            nic_driver = node.get('nicDriver') or profile.get('nicDriver', 'virtio-net-pci')
+            ram, cpus = router_resources(node)
+            ports = self.fabric.call(self.fabric.listen(slot, node['ports']))
+            command = [
+                'qemu-system-x86_64', '-name', node['name'], '-machine', 'pc,accel=kvm:tcg', '-cpu', 'max',
+                '-smp', str(cpus), '-m', str(ram), '-display', 'none', '-monitor', 'none',
+                '-qmp', f'unix:{self.path(slot, "qmp")},server=on,wait=off',
+                '-serial', f'unix:{self.path(slot, "serial")},server=on,wait=off',
+                '-drive', f'file={overlay},format=qcow2,if=ide', '-boot', 'order=c',
+                '-object', 'rng-random,id=lab-rng,filename=/dev/urandom',
+                '-device', 'virtio-rng-pci,rng=lab-rng,addr=0x03',
+            ]
+            for idx, (port, listener) in enumerate(zip(node['ports'], ports), start=1):
+                dev = self.nic(f'nic{port}', f'net{port}', self.data_mac(node, port), 8 + idx, driver=nic_driver)
+                command.extend(['-netdev', f'socket,id=net{port},connect=127.0.0.1:{listener}', '-device', dev])
+            public = self.public_ports(slot)
+            internal = self.internal_ports(slot)
+            forwards = [(public['ssh'], internal['ssh']), (public['http'], internal['http']), (public['https'], internal['https'])]
+            rules = ','.join([
+                f"hostfwd=tcp:127.0.0.1:{internal['ssh']}-:22",
+                f"hostfwd=tcp:127.0.0.1:{internal['http']}-:80",
+                f"hostfwd=tcp:127.0.0.1:{internal['https']}-:443",
+            ])
+            command.extend([
+                '-netdev', f'user,id=netmgmt,{rules}',
+                '-device', self.nic('nicmgmt', 'netmgmt', self.mac(slot, node.get('management', MAX_PORTS + 1)), 24, driver=nic_driver),
+            ])
+            with self.lock:
+                if run.cancelled.is_set():
+                    return
+                with self.path(slot, 'log').open('wb') as log:
+                    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+                run.process = process
+                self.children.add(process)
+                run.phase = 'Загрузка ОС'
+            self.wait_for(run, lambda: self.path(slot, 'serial').exists(), 30, 'QEMU serial')
+            self.wake_carrier.set()
+            try:
+                self.fabric.call(self.fabric.open_web_ports(slot, self.bind or '0.0.0.0', forwards))
+            except OSError:
+                pass
+            with self.lock:
+                if not run.cancelled.is_set():
+                    run.status = 'running'
+                    handed_off = True
+                    return
+        except RUNTIME_ERRORS as exc:
+            if not run.cancelled.is_set():
+                detail = f'{run.phase}: {exc}'
+                if process and process.poll() is not None:
+                    detail += '\n' + self.path(slot, 'log').read_text(errors='replace')[-1000:]
+                run.error = detail
+        finally:
+            if not handed_off:
+                self.finish(slot, run, powerdown=False)
 
     def boot(self, node, run):
         slot = node['id']
@@ -2300,6 +2447,11 @@ class Handler(BaseHTTPRequestHandler):
             entry = lab.images.start_download(data.get('version', ''), data.get('channel', ''))
             self.json_reply(entry, 202)
             return
+        if path == '/api/images/vendor-download' and method == 'POST':
+            data = self.read_json()
+            entry = lab.images.start_vendor_download(data.get('id', ''))
+            self.json_reply(entry, 202)
+            return
         if path == '/api/images/download/cancel' and method == 'POST':
             data = self.read_json()
             lab.images.cancel_download(data.get('id', ''))
@@ -2462,7 +2614,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_reply({'configs': lab.list_configs()})
                 return
             if path == '/api/models' and method == 'GET':
-                self.json_reply({'models': list(MIKROTIK_MODELS.values())})
+                self.json_reply({'models': list(MIKROTIK_MODELS.values()), 'vendorModels': list(VENDOR_MODELS.values())})
                 return
             if path == '/api/images' or path.startswith('/api/images/'):
                 self.images_request(lab, path, method)

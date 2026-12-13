@@ -10,13 +10,48 @@ import time
 import urllib.error
 import urllib.request
 from zipfile import BadZipFile, ZipFile
+import zlib
 
 from lab_store import LabStore, legacy_json, sha256_file
 
 VERSION_RE = re.compile(r'^[0-9]+\.[0-9]+(?:\.[0-9]+|(?:rc|beta|alpha)[0-9]+)?$')
 IMAGE_ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,80}$')
-MAX_UPLOAD = 512 * 1024 * 1024
-MIN_DISK_BYTES = 16 * 1024 * 1024
+MAX_UPLOAD = 2048 * 1024 * 1024
+MIN_DISK_BYTES = 8 * 1024 * 1024
+QCOW2_MAGIC = b'QFI\xfb'
+
+VENDOR_FEEDS = {
+    'openwrt-24.10': {
+        'id': 'openwrt-24.10',
+        'vendor': 'openwrt',
+        'label': 'OpenWrt 24.10.0 (x86_64)',
+        'version': '24.10.0',
+        'filename': 'openwrt-24.10.0-x86-64.img',
+        'url': 'https://downloads.openwrt.org/releases/24.10.0/targets/x86/64/openwrt-24.10.0-x86-64-generic-ext4-combined.img.gz',
+        'archive': 'gz',
+        'note': '~14 МиБ сжатый · быстрый роутер/AP',
+    },
+    'alpine-3.21': {
+        'id': 'alpine-3.21',
+        'vendor': 'alpine',
+        'label': 'Alpine Linux 3.21 Cloud (x86_64)',
+        'version': '3.21.0',
+        'filename': 'alpine-3.21.0-x86_64.qcow2',
+        'url': 'https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/cloud/nocloud_alpine-3.21.0-x86_64-bios-tiny-metal-r0.qcow2',
+        'archive': None,
+        'note': '~45 МиБ · лёгкий Linux/FRR, root без пароля',
+    },
+    'debian-12': {
+        'id': 'debian-12',
+        'vendor': 'debian',
+        'label': 'Debian 12 Bookworm Cloud (amd64)',
+        'version': '12-bookworm',
+        'filename': 'debian-12-nocloud-amd64.qcow2',
+        'url': 'https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-nocloud-amd64.qcow2',
+        'archive': None,
+        'note': '~402 МиБ · полный Debian Linux/FRR/Nginx',
+    },
+}
 
 KNOWN_HASHES = {
     '7.25.2': {
@@ -45,14 +80,25 @@ def file_sha256(path):
     return sha256_file(path)
 
 
+def detect_disk_format(path):
+    with path.open('rb') as stream:
+        head = stream.read(4)
+    return 'qcow2' if head == QCOW2_MAGIC else 'raw'
+
+
 def verify_disk_image(path):
     size = path.stat().st_size
     if size < MIN_DISK_BYTES:
-        raise ImageError('Файл образа слишком мал для диска RouterOS CHR')
+        raise ImageError('Файл образа слишком мал для виртуального диска')
     with path.open('rb') as stream:
-        mbr = stream.read(512)
-    if len(mbr) != 512 or mbr[510:512] != b'\x55\xaa':
-        raise ImageError('Файл не является загрузочным raw-образом диска (.img)')
+        head = stream.read(512)
+    if len(head) < 4:
+        raise ImageError('Повреждённый файл образа')
+    if head[:4] == QCOW2_MAGIC:
+        return 'qcow2'
+    if len(head) == 512 and head[510:512] == b'\x55\xaa':
+        return 'raw'
+    raise ImageError('Файл не является загрузочным .img (MBR) или .qcow2 образом')
 
 
 def safe_image_id(stem):
@@ -96,6 +142,10 @@ class ImageManager:
         self.store.set('image_settings', data)
 
     def _image_path(self, image_id):
+        for ext in ('.img', '.qcow2'):
+            candidate = self.directory / f'{image_id}{ext}'
+            if candidate.is_file():
+                return candidate
         return self.directory / f'{image_id}.img'
 
     def _write_metadata(self, image_id, meta):
@@ -135,7 +185,7 @@ class ImageManager:
                 })
                 break
 
-            for img in sorted(self.directory.glob('*.img')):
+            for img in sorted([*self.directory.glob('*.img'), *self.directory.glob('*.qcow2')]):
                 image_id = img.stem
                 key = f'image:{image_id}'
                 if self.store.get(key) is not None:
@@ -144,6 +194,7 @@ class ImageManager:
                 if not meta:
                     meta = {
                         'id': image_id, 'filename': img.name, 'version': image_id.removeprefix('chr-'),
+                        'vendor': 'chr' if image_id.startswith('chr-') else 'custom',
                         'channel': 'custom', 'source': 'local', 'sha256': file_sha256(img),
                         'size': img.stat().st_size, 'created': datetime.now(timezone.utc).isoformat(),
                     }
@@ -164,15 +215,18 @@ class ImageManager:
     def list_images(self):
         with self.lock:
             result = []
-            for img in sorted(self.directory.glob('*.img')):
+            for img in sorted([*self.directory.glob('*.img'), *self.directory.glob('*.qcow2')]):
                 image_id = img.stem
                 if not IMAGE_ID_RE.fullmatch(image_id):
                     continue
                 meta = self.store.get(f'image:{image_id}', {})
                 stat = img.stat()
+                vendor = meta.get('vendor') or ('chr' if image_id.startswith('chr-') else 'custom')
                 result.append({
                     'id': image_id,
                     'filename': img.name,
+                    'vendor': vendor,
+                    'format': 'qcow2' if img.suffix == '.qcow2' else 'raw',
                     'version': meta.get('version', image_id),
                     'channel': meta.get('channel', 'custom'),
                     'source': meta.get('source', 'local'),
@@ -188,7 +242,7 @@ class ImageManager:
             default_id = self._read_settings().get('default')
             if default_id and self._image_path(default_id).is_file():
                 return default_id
-            images = self.list_images()
+            images = [i for i in self.list_images() if i.get('vendor', 'chr') == 'chr']
             return images[0]['id'] if images else None
 
     def set_default(self, image_id):
@@ -462,26 +516,63 @@ class ImageManager:
         except BadZipFile as exc:
             raise ImageError('Загруженный файл не является корректным ZIP-архивом') from exc
 
+    @staticmethod
+    def _extract_gzip(gz_path, dst_img):
+        """Stream-decompress a .gz disk image, ignoring trailing metadata (e.g. OpenWrt fwtool)."""
+        dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        total_out = 0
+        try:
+            with gz_path.open('rb') as src, dst_img.open('wb') as out:
+                while True:
+                    chunk = src.read(256 * 1024)
+                    if not chunk:
+                        break
+                    data = dec.decompress(chunk)
+                    if data:
+                        total_out += len(data)
+                        if total_out > MAX_UPLOAD:
+                            raise ImageError('Размер распакованного образа превышает 2 ГиБ')
+                        out.write(data)
+                    if dec.eof:
+                        tail = dec.unused_data
+                        if tail.startswith(b'\x1f\x8b'):
+                            dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                            more = dec.decompress(tail)
+                            if more:
+                                total_out += len(more)
+                                out.write(more)
+                        else:
+                            break
+                flush = dec.flush()
+                if flush:
+                    total_out += len(flush)
+                    out.write(flush)
+        except zlib.error as exc:
+            raise ImageError(f'Повреждённый .gz архив образа: {exc}') from exc
+
     def upload_image(self, stream, size, filename):
         if not 0 < size <= MAX_UPLOAD:
-            raise ImageError('Размер файла должен быть от 1 байта до 512 МиБ', 413)
-        raw_name = Path(filename or 'custom-chr.img').name
+            raise ImageError('Размер файла должен быть от 1 байта до 2 ГиБ', 413)
+        raw_name = Path(filename or 'custom-image.qcow2').name
         lower = raw_name.lower()
-        if not (lower.endswith('.img') or lower.endswith('.zip')):
-            raise ImageError('Поддерживаются только файлы .img или .img.zip')
+        if not any(lower.endswith(ext) for ext in ('.img', '.qcow2', '.img.zip', '.qcow2.zip', '.img.gz', '.qcow2.gz', '.zip')):
+            raise ImageError('Поддерживаются .img, .qcow2, .img.gz, .qcow2.gz и .zip')
 
-        stem = raw_name[:-8] if lower.endswith('.img.zip') else raw_name[:-4]
+        stem = raw_name
+        for sfx in ('.qcow2.zip', '.img.zip', '.qcow2.gz', '.img.gz', '.qcow2', '.img', '.zip'):
+            if lower.endswith(sfx):
+                stem = raw_name[:-len(sfx)]
+                break
         image_id = safe_image_id(stem)
         version_match = re.match(r'^chr-(.+)$', image_id)
         version = version_match.group(1) if version_match else image_id
 
         with self.lock:
-            if self._image_path(image_id).is_file():
+            if any((self.directory / f'{image_id}{e}').is_file() for e in ('.img', '.qcow2')):
                 raise ImageError(f'Образ {image_id} уже существует', 409)
 
         tmp_upload = self.directory / f'.upload-{image_id}.part'
         tmp_img = self.directory / f'.upload-{image_id}.img.tmp'
-        final_img = self._image_path(image_id)
         try:
             remaining = size
             with tmp_upload.open('wb') as out:
@@ -494,11 +585,24 @@ class ImageManager:
 
             if lower.endswith('.zip'):
                 self._extract_zip(tmp_upload, tmp_img)
+            elif lower.endswith('.gz'):
+                self._extract_gzip(tmp_upload, tmp_img)
             else:
                 tmp_upload.replace(tmp_img)
 
-            verify_disk_image(tmp_img)
+            fmt = verify_disk_image(tmp_img)
+            ext = '.qcow2' if fmt == 'qcow2' else '.img'
+            final_img = self.directory / f'{image_id}{ext}'
             raw_hash = file_sha256(tmp_img)
+            vendor = 'chr' if image_id.startswith('chr-') else (
+                'vyos' if 'vyos' in image_id.lower() else (
+                    'openwrt' if 'openwrt' in image_id.lower() else (
+                        'alpine' if 'alpine' in image_id.lower() else (
+                            'debian' if 'debian' in image_id.lower() else 'custom'
+                        )
+                    )
+                )
+            )
             with self.lock:
                 if final_img.exists():
                     raise ImageError(f'Образ {image_id} уже существует', 409)
@@ -506,6 +610,7 @@ class ImageManager:
                 meta = {
                     'id': image_id,
                     'filename': final_img.name,
+                    'vendor': vendor,
                     'version': version,
                     'channel': 'uploaded',
                     'source': 'upload',
@@ -515,13 +620,104 @@ class ImageManager:
                 }
                 self._write_metadata(image_id, meta)
                 settings = self._read_settings()
-                if not settings.get('default') or not self._image_path(settings['default']).is_file():
+                if vendor == 'chr' and (not settings.get('default') or not self._image_path(settings['default']).is_file()):
                     settings['default'] = image_id
                     self._write_settings(settings)
                 return meta
         finally:
             tmp_upload.unlink(missing_ok=True)
             tmp_img.unlink(missing_ok=True)
+
+    def start_vendor_download(self, vendor_id):
+        feed = VENDOR_FEEDS.get(vendor_id)
+        if not feed:
+            raise ImageError(f'Неизвестный образ: {vendor_id}', 404)
+        image_id = feed['id']
+        with self.lock:
+            if any((self.directory / f'{image_id}{e}').is_file() for e in ('.img', '.qcow2')):
+                raise ImageError(f'Образ {feed["label"]} уже скачан', 409)
+            existing = self.downloads.get(image_id)
+            if existing and existing['status'] == 'downloading':
+                return self._download_public(existing)
+            state = {
+                'id': image_id,
+                'version': feed['version'],
+                'channel': feed['vendor'],
+                'status': 'downloading',
+                'phase': f'Подключение к {feed["label"]}…',
+                'total': 0,
+                'downloaded': 0,
+                'speed': 0,
+                'error': '',
+                'cancel': threading.Event(),
+                'done': threading.Event(),
+            }
+            self.downloads[image_id] = state
+            threading.Thread(target=self._run_vendor_download, args=(state, feed), daemon=True).start()
+            return self._download_public(state)
+
+    def _run_vendor_download(self, state, feed):
+        image_id = feed['id']
+        part = self.directory / f'.{image_id}.part'
+        tmp_img = self.directory / f'.{image_id}.img.tmp'
+        try:
+            req = urllib.request.Request(feed['url'], headers={'User-Agent': 'MikroTik-Lab/1.0'})
+            with urllib.request.urlopen(req, timeout=45) as resp, part.open('wb') as out:
+                total = int(resp.headers.get('Content-Length') or 0)
+                with self.lock:
+                    state['total'] = total
+                    state['phase'] = f'Скачивание {feed["label"]}…'
+                t0 = time.monotonic()
+                while not state['cancel'].is_set():
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    with self.lock:
+                        state['downloaded'] += len(chunk)
+                        elapsed = max(0.2, time.monotonic() - t0)
+                        state['speed'] = int(state['downloaded'] / elapsed)
+            if state['cancel'].is_set():
+                raise ImageError('Загрузка отменена')
+            with self.lock:
+                state['phase'] = 'Распаковка и проверка образа…'
+            if feed.get('archive') == 'gz':
+                self._extract_gzip(part, tmp_img)
+            else:
+                part.replace(tmp_img)
+            fmt = verify_disk_image(tmp_img)
+            ext = '.qcow2' if fmt == 'qcow2' else '.img'
+            final_img = self.directory / f'{image_id}{ext}'
+            raw_hash = file_sha256(tmp_img)
+            tmp_img.replace(final_img)
+            self._write_metadata(image_id, {
+                'id': image_id,
+                'filename': final_img.name,
+                'vendor': feed['vendor'],
+                'version': feed['version'],
+                'channel': feed['vendor'],
+                'source': 'official',
+                'url': feed['url'],
+                'sha256': raw_hash,
+                'size': final_img.stat().st_size,
+                'created': datetime.now(timezone.utc).isoformat(),
+            })
+            with self.lock:
+                state['status'] = 'done'
+                state['phase'] = 'Готово'
+                self.downloads.pop(image_id, None)
+        except Exception as exc:
+            with self.lock:
+                state['status'] = 'cancelled' if state['cancel'].is_set() else 'error'
+                state['speed'] = 0
+                state['error'] = str(exc)
+                state['phase'] = 'Отменено' if state['cancel'].is_set() else 'Ошибка'
+                if state['cancel'].is_set():
+                    self.downloads.pop(image_id, None)
+        finally:
+            part.unlink(missing_ok=True)
+            tmp_img.unlink(missing_ok=True)
+            state['done'].set()
 
     @staticmethod
     def _download_public(state):
@@ -558,6 +754,7 @@ class ImageManager:
             'default': default_id,
             'downloads': downloads,
             'feeds': feeds,
+            'vendorFeeds': list(VENDOR_FEEDS.values()),
             'feedError': feed_error,
         }
 
