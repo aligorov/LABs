@@ -235,6 +235,35 @@ class RealNetworkTests(unittest.TestCase):
         self.assertEqual(mid_pve, 'infra-server-1u')
         self.assertEqual(role_pve, 'server')
 
+    def test_per_device_port_and_cpu_alerts(self):
+        self.real.add_node({
+            'name': 'CORE-ALERT',
+            'kind': 'router',
+            'model': 'RB5009UG+S+',
+            'realAccess': {'protocol': 'mikrotik-api', 'host': '10.0.0.1', 'port': 8728, 'pollEnabled': False},
+            'realAlerts': {
+                'notifyDown': True,
+                'notifyRecovery': True,
+                'watchAllUpPorts': False,
+                'watchPorts': ['ether2'],
+                'cpuThreshold': 80,
+                'tempThreshold': 70,
+            },
+        })
+        self.real.live[1] = {
+            'online': True, 'cpuLoad': 15, 'temperature': '45',
+            'ports': {'ether2': {'up': True}, 'ether4': {'up': True}},
+        }
+        with mock.patch.object(self.real, '_probe_device', return_value={
+            'online': True, 'cpuLoad': 92, 'temperature': '48',
+            'ports': {'ether2': {'up': False}, 'ether4': {'up': False}},
+        }), mock.patch.object(self.notifier, 'emit') as m_emit:
+            self.real.poll_now(1)
+        titles = [c.args[1] for c in m_emit.call_args_list]
+        self.assertTrue(any('ether2' in t for t in titles))
+        self.assertFalse(any('ether4' in t for t in titles))
+        self.assertTrue(any('CPU' in t for t in titles))
+
 
 if __name__ == '__main__':
     unittest.main()

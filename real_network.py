@@ -250,6 +250,28 @@ class RealNetworkManager:
         }
 
     @staticmethod
+    def _sanitize_alerts(data):
+        if not isinstance(data, dict):
+            return None
+        raw_ports = data.get('watchPorts', [])
+        if isinstance(raw_ports, str):
+            raw_ports = [p.strip() for p in re.split(r'[,\s;]+', raw_ports) if p.strip()]
+        watch_ports = [str(p).strip()[:32] for p in (raw_ports or []) if str(p).strip()][:32]
+        def _bound_int(val, hi):
+            try:
+                return max(0, min(hi, int(val or 0)))
+            except (TypeError, ValueError):
+                return 0
+        return {
+            'notifyDown': bool(data.get('notifyDown', True)),
+            'notifyRecovery': bool(data.get('notifyRecovery', True)),
+            'watchAllUpPorts': bool(data.get('watchAllUpPorts', False)),
+            'watchPorts': watch_ports,
+            'cpuThreshold': _bound_int(data.get('cpuThreshold', 0), 100),
+            'tempThreshold': _bound_int(data.get('tempThreshold', 0), 150),
+        }
+
+    @staticmethod
     def _public_access(acc):
         if not acc:
             return None
@@ -340,6 +362,10 @@ class RealNetworkManager:
                     if acc.get('password') == '********':
                         acc['password'] = ''
                     node['realAccess'] = acc
+            if 'realAlerts' in data:
+                al = self._sanitize_alerts(data['realAlerts'])
+                if al:
+                    node['realAlerts'] = al
             try:
                 df = validate_design_node_fields(data, node['ports'])
             except ValueError as exc:
@@ -381,6 +407,11 @@ class RealNetworkManager:
                     if data['realAccess'].get('snmpCommunity') in (None, '', '********') and old.get('snmpCommunity'):
                         acc['snmpCommunity'] = old['snmpCommunity']
                     node['realAccess'] = acc
+            if 'realAlerts' in data:
+                if data['realAlerts'] is None:
+                    node.pop('realAlerts', None)
+                else:
+                    node['realAlerts'] = self._sanitize_alerts(data['realAlerts'])
             try:
                 df = validate_design_node_fields(data, node['ports'])
             except ValueError as exc:
@@ -960,14 +991,69 @@ class RealNetworkManager:
             for nid, (n, res) in results.items():
                 prev = self.live.get(nid)
                 self.live[nid] = res
-                if self.notifier and prev and prev.get('online') and not res.get('online'):
+                if not self.notifier:
+                    continue
+                al = n.get('realAlerts') or {}
+                host_str = (n.get('realAccess') or {}).get('host') or ''
+                if prev and prev.get('online') and not res.get('online') and al.get('notifyDown', True):
                     self.notifier.emit(
                         'node_error',
-                        f'Потеряна связь с реальным устройством {n["name"]}',
-                        f'Хост: {(n.get("realAccess") or {}).get("host")}\nОшибка: {res.get("error") or "таймаут"}',
+                        f'Потеряна связь с устройством {n["name"]}',
+                        f'Хост: {host_str}\nОшибка: {res.get("error") or "таймаут"}',
                         dedup_key=f'real_down:{nid}',
                         cooldown_sec=180,
                     )
+                elif prev and not prev.get('online') and res.get('online') and al.get('notifyRecovery', True):
+                    self.notifier.emit(
+                        'node_recovered',
+                        f'Восстановлена связь с устройством {n["name"]}',
+                        f'Хост: {host_str} снова онлайн (RTT {res.get("rttMs") or "—"} мс)',
+                        dedup_key=f'real_up:{nid}',
+                        cooldown_sec=60,
+                    )
+                if prev and prev.get('online') and res.get('online'):
+                    watch_all = bool(al.get('watchAllUpPorts'))
+                    watch_set = {p.lower() for p in (al.get('watchPorts') or [])}
+                    if watch_all or watch_set:
+                        prev_ports = prev.get('ports') or {}
+                        cur_ports = res.get('ports') or {}
+                        for pname, pinfo in cur_ports.items():
+                            def_name = (pinfo.get('defaultName') or '').lower()
+                            if not watch_all and pname.lower() not in watch_set and def_name not in watch_set:
+                                continue
+                            pprev = prev_ports.get(pname)
+                            if pprev and pprev.get('up') and not pinfo.get('up'):
+                                self.notifier.emit(
+                                    'node_error',
+                                    f'Упал порт {pname} на {n["name"]}',
+                                    f'Хост: {host_str}\nПорт {pname} перешёл в DOWN',
+                                    dedup_key=f'real_port_down:{nid}:{pname}',
+                                    cooldown_sec=120,
+                                )
+                if res.get('online'):
+                    cpu_thr = int(al.get('cpuThreshold') or 0)
+                    if cpu_thr > 0 and isinstance(res.get('cpuLoad'), (int, float)) and res['cpuLoad'] >= cpu_thr:
+                        self.notifier.emit(
+                            'node_error',
+                            f'Высокий CPU ({res["cpuLoad"]}%) на {n["name"]}',
+                            f'Хост: {host_str}\nПорог: {cpu_thr}%',
+                            dedup_key=f'real_cpu:{nid}',
+                            cooldown_sec=300,
+                        )
+                    temp_thr = int(al.get('tempThreshold') or 0)
+                    if temp_thr > 0 and res.get('temperature') is not None:
+                        try:
+                            tval = float(str(res['temperature']).replace('C', '').strip())
+                        except ValueError:
+                            tval = 0.0
+                        if tval >= temp_thr:
+                            self.notifier.emit(
+                                'node_error',
+                                f'Высокая температура ({tval}°C) на {n["name"]}',
+                                f'Хост: {host_str}\nПорог: {temp_thr}°C',
+                                dedup_key=f'real_temp:{nid}',
+                                cooldown_sec=300,
+                            )
         return self.snapshot()
 
     def run_cli(self, slot, cmd):

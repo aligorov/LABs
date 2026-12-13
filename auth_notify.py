@@ -32,6 +32,7 @@ DEFAULT_NOTIFY_EVENTS = {
     'login_failed': True,
     'user_changed': True,
     'node_error': True,
+    'node_recovered': True,
     'topology_changed': False,
     'power_action': False,
     'audit_alert': True,

@@ -555,6 +555,38 @@ $('#inspector')?.addEventListener('click', async (event) => {
     }
     return;
   }
+  const saveAlerts = event.target.closest('[data-save-real-alerts]');
+  if (saveAlerts) {
+    const slot = Number(saveAlerts.dataset.saveRealAlerts);
+    const payload = {
+      realAlerts: {
+        notifyDown: $('#real-al-down').checked,
+        notifyRecovery: $('#real-al-rec').checked,
+        watchAllUpPorts: $('#real-al-allports').checked,
+        watchPorts: $('#real-al-ports').value.split(/[,\s;]+/).map((s) => s.trim()).filter(Boolean),
+        cpuThreshold: Number($('#real-al-cpu').value || 0),
+        tempThreshold: Number($('#real-al-temp').value || 0),
+      },
+    };
+    saveAlerts.disabled = true;
+    try {
+      await change(`/api/nodes/${slot}/settings`, 'PATCH', payload, false);
+      notify('Уведомления для устройства и портов сохранены');
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      saveAlerts.disabled = false;
+    }
+    return;
+  }
+  const openNotifyBtn = event.target.closest('[data-open-notify-settings]');
+  if (openNotifyBtn) {
+    accountActiveTab = 'notify';
+    for (const b of $('#account-tabs').querySelectorAll('.subtab')) b.classList.toggle('is-active', b.dataset.accTab === 'notify');
+    $('#account-dialog').showModal();
+    void renderAccountTab();
+    return;
+  }
   const copyBtn = event.target.closest('[data-real-copy]');
   if (copyBtn) {
     await copyText(copyBtn.dataset.realCopy, 'Скопировано в буфер обмена');
@@ -1131,7 +1163,7 @@ async function renderShareDialog() {
           <select id="sh-scope">
             <option value="shared" ${workspaceScope === 'shared' ? 'selected' : ''}>🌐 Общий стенд</option>
             <option value="personal" ${workspaceScope === 'personal' ? 'selected' : ''}>👤 Мой личный граф</option>
-            <option value="real" ${workspaceScope === 'real' ? 'selected' : ''}>🏭 Реальная сеть</option>
+            <option value="real" ${workspaceScope === 'real' ? 'selected' : ''}>📡 Мониторинг</option>
           </select>
         </label>
         <label>Права по ссылке
@@ -1451,6 +1483,158 @@ $('#mcp-pane-ai')?.addEventListener('click', (event) => {
     renderAiChatMessages();
   }
 });
+
+function renderRealAccessSection(node) {
+  if (workspaceScope !== 'real') return '';
+  const acc = node.realAccess || {};
+  const mon = node.liveMonitor;
+  const proto = acc.protocol || 'mikrotik-api';
+  const liveParts = mon?.online
+    ? [
+        `🟢 Онлайн · RTT ${mon.rttMs ?? '—'} мс`,
+        mon.cpuLoad !== undefined ? `CPU ${mon.cpuLoad}%` : '',
+        mon.memPct !== undefined ? `RAM ${mon.memPct}%` : '',
+        mon.temperature ? `${mon.temperature}°C` : '',
+        mon.voltage ? `${mon.voltage}V` : '',
+        mon.uptime ? `Up ${escapeText(mon.uptime)}` : '',
+        mon.version ? `v${escapeText(mon.version)}` : '',
+        mon.boardName ? escapeText(mon.boardName) : '',
+      ].filter(Boolean).join(' · ')
+    : '';
+  const liveInfo = mon
+    ? (mon.online
+      ? `<p class="form-note" style="color:#065f46;font-weight:600">${liveParts}</p>`
+      : `<p class="failure">🔴 Недоступен: ${escapeText(mon.error || 'таймаут')}</p>`)
+    : '<p class="form-note">Задайте IP и протокол, затем нажмите «Сохранить и опросить».</p>';
+  const livePortsCount = mon?.ports ? Object.keys(mon.ports).length : 0;
+  const userVal = proto === 'snmp-v2c'
+    ? (acc.snmpCommunity && acc.snmpCommunity !== '********' ? acc.snmpCommunity : (acc.hasCommunity ? '' : 'public'))
+    : (acc.username || 'admin');
+  return `<div class="detail-section" data-real-access-form="${node.id}"><h4>🔌 Доступ и мониторинг</h4>
+    ${liveInfo}
+    ${livePortsCount ? `<p class="form-note">Опрошено портов: ${livePortsCount} (UP: ${Object.values(mon.ports).filter((p) => p.up).length})</p>` : ''}
+    <div class="form-row-2" style="gap:6px;margin-top:6px">
+      <label style="font-size:11px">Протокол<select id="real-acc-proto">
+        <option value="mikrotik-api" ${proto === 'mikrotik-api' ? 'selected' : ''}>MikroTik API (8728/8729)</option>
+        <option value="mikrotik-rest" ${proto === 'mikrotik-rest' ? 'selected' : ''}>MikroTik REST (443/80)</option>
+        <option value="mikrotik-ssh" ${proto === 'mikrotik-ssh' ? 'selected' : ''}>MikroTik SSH (22)</option>
+        <option value="snmp-v2c" ${proto === 'snmp-v2c' ? 'selected' : ''}>SNMP v2c (161)</option>
+        <option value="tcp-ping" ${proto === 'tcp-ping' ? 'selected' : ''}>TCP / ICMP Ping</option>
+      </select></label>
+      <label style="font-size:11px">Порт<input id="real-acc-port" type="number" min="1" max="65535" value="${acc.port || 8728}"></label>
+      <label style="font-size:11px">Host / IP<input id="real-acc-host" value="${escapeText(acc.host || '')}" placeholder="192.168.88.1"></label>
+      <label style="font-size:11px">${proto === 'snmp-v2c' ? 'SNMP Community' : 'Логин'}<input id="real-acc-user" value="${escapeText(userVal)}" placeholder="${proto === 'snmp-v2c' && acc.hasCommunity ? 'сохранено' : ''}"></label>
+      <label style="font-size:11px">Пароль<input id="real-acc-pass" type="password" value="" placeholder="${acc.hasPassword ? 'сохранено (оставьте пустым)' : '••••••'}"></label>
+      <label class="port-choice" style="align-self:end"><input id="real-acc-poll" type="checkbox" ${acc.pollEnabled !== false ? 'checked' : ''}><span>Автоопрос</span></label>
+    </div>
+    <div class="action-pair" style="margin-top:8px">
+      <button type="button" class="button confirm" data-save-real-access="${node.id}">Сохранить и опросить</button>
+      ${['mikrotik-api', 'mikrotik-rest'].includes(proto) ? `<button type="button" class="button light" data-real-neighbors="${node.id}">📡 Соседи</button>` : ''}
+    </div>
+    ${acc.host ? `<div class="action-pair" style="margin-top:6px">
+      <button type="button" class="button light" data-real-snmp-inspect="${node.id}" title="Глубокий опрос SNMP MIB (UniFi Wi-Fi, MikroTik, VLAN, порты)">🔍 SNMP-паспорт</button>
+      <button type="button" class="button light" data-real-ai-snmp="${node.id}" title="Запустить ИИ-разбор устройства по SNMP и телеметрии">🤖 ИИ-анализ SNMP</button>
+    </div>` : ''}
+    <div id="real-neighbors-box" style="margin-top:6px"></div>
+    <button type="button" class="button light details-action" data-clone-real-personal="${node.id}" style="margin-top:6px">Клонировать всю сеть в Мой граф</button>
+  </div>`;
+}
+
+function renderRealDeviceDetails(root, node) {
+  const acc = node.realAccess || {};
+  const mon = node.liveMonitor;
+  const proto = acc.protocol || 'mikrotik-api';
+  const host = acc.host || '';
+  const statusCls = mon ? (mon.online ? 'running' : 'error') : 'stopped';
+  const statusTxt = mon ? (mon.online ? 'Онлайн' : 'Офлайн / Ошибка') : 'Не опрашивался';
+  const webUrl = host ? `${acc.useHttps || acc.port === 443 ? 'https' : 'http'}://${host}/` : '';
+  const livePorts = node.ports.map((port) => {
+    const endpoint = [node.id, port];
+    const cable = linkAt(endpoint);
+    const peer = cable && farPort(cable, endpoint);
+    const peerNode = peer && nodeById(peer[0]);
+    const label = portName(node, port);
+    const lm = matchLivePort(node, label);
+    const lp = lm?.data;
+    const dot = lp ? (lp.up ? '🟢' : (lp.disabled ? '⚪' : '🔴')) : '';
+    const rate = lp && (lp.rxBps != null || lp.txBps != null) ? ` ↓${formatBps(lp.rxBps || 0)} ↑${formatBps(lp.txBps || 0)}` : '';
+    const alias = lm && lm.name !== label ? ` (${lm.name})` : '';
+    const cmt = lp?.comment ? ` · ${lp.comment}` : '';
+    return `<li><code>${dot ? `${dot} ` : ''}${escapeText(label + alias)}</code>${cable
+      ? `<span class="port-row-peer">
+           <a href="#node-${peerNode.id}" data-focus-node="${peerNode.id}">${escapeText(portLabel(peer))}</a>
+           <button type="button" class="unlink-mini" data-unlink-id="${cable.id}" title="Отключить кабель">${icon('close')}</button>
+         </span>`
+      : `<span style="font-size:11px;color:#556f82">${escapeText((rate + cmt).trim() || (lp ? (lp.up ? 'UP' : 'DOWN') : 'Свободен'))}</span>`}</li>`;
+  });
+  const cli = cliState.get(node.id) || { cmd: '/ip/address/print', output: '', busy: false };
+  const canCli = !!host && ['mikrotik-api', 'mikrotik-rest', 'mikrotik-ssh'].includes(proto);
+  const wf = mon?.wifi;
+  const wifiSection = wf ? `<div class="detail-section">
+    <h4>📡 Wi-Fi радио и SSID (${escapeText(wf.vendor || 'SNMP')})</h4>
+    <p class="form-note" style="color:#065f46;font-weight:600">📶 Клиентов: ${wf.clients ?? 0}${wf.ssids?.length ? ` · SSID: ${escapeText(wf.ssids.join(', '))}` : ''}${wf.channels?.length ? ` · Каналы: ${wf.channels.join(', ')}` : ''}</p>
+    ${mon.vlans?.length ? `<p class="form-note">Тегированные VLAN на точке: <code>${mon.vlans.join(', ')}</code></p>` : ''}
+    ${wf.radios?.length ? `<ul class="port-list" style="margin-top:4px">${wf.radios.map((r) => `<li><code>${escapeText(r.name)} (${escapeText(r.band)})</code><span>${r.clients} кл. · эфир ${r.cuPct}%</span></li>`).join('')}</ul>` : ''}
+  </div>` : (mon?.vlans?.length ? `<div class="detail-section"><h4>Активные VLAN (SNMP)</h4><p class="form-note"><code>${mon.vlans.join(', ')}</code></p></div>` : '');
+  const al = node.realAlerts || {};
+  const alertsSection = `<div class="detail-section" data-real-alerts-form="${node.id}">
+    <h4>🔔 Уведомления (устройство и порты)</h4>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;font-size:12px;margin-bottom:6px">
+      <label class="port-choice"><input id="real-al-down" type="checkbox" ${al.notifyDown !== false ? 'checked' : ''}><span>Падение</span></label>
+      <label class="port-choice"><input id="real-al-rec" type="checkbox" ${al.notifyRecovery !== false ? 'checked' : ''}><span>Восстановление</span></label>
+      <label class="port-choice"><input id="real-al-allports" type="checkbox" ${al.watchAllUpPorts ? 'checked' : ''}><span>Все UP-порты</span></label>
+    </div>
+    <label style="font-size:11px;display:block;margin-bottom:6px">Важные порты (через запятую)
+      <input id="real-al-ports" value="${escapeText((al.watchPorts || []).join(', '))}" placeholder="ether2, ether3, sfp-sfpplus1">
+    </label>
+    <div class="form-row-2" style="gap:6px;margin-bottom:8px">
+      <label style="font-size:11px">Порог CPU % (0=выкл)<input id="real-al-cpu" type="number" min="0" max="100" value="${al.cpuThreshold || 0}"></label>
+      <label style="font-size:11px">Порог °C (0=выкл)<input id="real-al-temp" type="number" min="0" max="150" value="${al.tempThreshold || 0}"></label>
+    </div>
+    <div class="action-pair">
+      <button type="button" class="button light" data-save-real-alerts="${node.id}">Сохранить уведомления</button>
+      <button type="button" class="button light" data-open-notify-settings title="Общие настройки каналов доставки Telegram и SMTP">⚙ Telegram / SMTP</button>
+    </div>
+  </div>`;
+  root.innerHTML = `<div class="details-banner">
+      <span class="detail-icon ${kindOf(node)}">${icon(tierOf(node) === 'wifi' ? 'wifi' : (kindOf(node) === 'device' ? 'switch' : 'router'))}</span>
+      <div><h3>${escapeText(node.name)}</h3><p class="device-comment">${escapeText(subtitleOf(node))}</p></div>
+    </div>
+    <div class="details-status">
+      <span class="details-status-left"><i class="status-dot ${statusCls}"></i>${statusTxt}</span>
+      <button type="button" class="button-link" data-action="name">Изменить</button>
+    </div>
+    ${renderGhostJumpBanner(node)}
+    ${host ? `<div class="action-pair" style="margin-bottom:8px">
+      <a class="button light" href="${escapeText(webUrl)}" target="_blank" rel="noopener noreferrer">WebFig ${icon('external')}</a>
+      <button type="button" class="button light" data-real-copy="${escapeText(host)}">WinBox IP</button>
+      <button type="button" class="button light" data-real-copy="ssh ${escapeText(acc.username || 'admin')}@${escapeText(host)}">SSH</button>
+    </div>` : ''}
+    ${wifiSection}
+    ${renderRealAccessSection(node)}
+    ${alertsSection}
+    ${canCli ? `<div class="detail-section">
+      <h4>🖥 CLI-диагностика на железе</h4>
+      <div class="cli-presets">
+        <button type="button" class="cli-chip" data-real-cli-cmd="/ip/address/print">IP адреса</button>
+        <button type="button" class="cli-chip" data-real-cli-cmd="/interface/print">Интерфейсы</button>
+        <button type="button" class="cli-chip" data-real-cli-cmd="/ip/neighbor/print">Соседи</button>
+        <button type="button" class="cli-chip" data-real-cli-cmd="/ip/route/print">Маршруты</button>
+        <button type="button" class="cli-chip" data-real-cli-cmd="/system/resource/print">Ресурсы</button>
+        <button type="button" class="cli-chip" data-real-cli-cmd="/log/print">Логи</button>
+      </div>
+      <form class="cli-form" data-real-cli-form="${node.id}">
+        <input class="cli-input" value="${escapeText(cli.cmd)}" placeholder="/ip/address/print" spellcheck="false" autocomplete="off">
+        <button type="submit" class="button confirm" ${cli.busy ? 'disabled' : ''}>${cli.busy ? '…' : 'Выполнить'}</button>
+      </form>
+      ${cli.output ? `<pre class="cli-output">${escapeText(cli.output)}</pre>` : ''}
+    </div>` : ''}
+    <div class="detail-section"><h4>Интерфейсы (${node.ports.length})</h4><ul class="port-list">${livePorts.join('')}</ul>
+      <button class="button light details-action" data-action="ports" style="margin-top:6px">Настроить порты</button>
+    </div>
+    ${renderNodeGroupSection(node)}
+    <div class="detail-section"><button class="button delete-action" data-action="delete">${icon('trash')}Удалить устройство</button></div>`;
+}
 
 // App Bootstrap
 async function bootstrapApp() {
