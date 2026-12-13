@@ -269,9 +269,15 @@ async function api(path, method = 'GET', body = null, timeout = 8000) {
   return data;
 }
 
+let lastStructuralJson = '';
+
 function apply(snapshot) {
-  const changed = !hasLoaded || JSON.stringify(snapshot) !== JSON.stringify(lab);
+  const { linkStats: _ls, ...structural } = snapshot;
+  const structJson = JSON.stringify(structural);
+  const changed = !hasLoaded || structJson !== lastStructuralJson;
+  const statsChanged = !changed && JSON.stringify(snapshot.linkStats) !== JSON.stringify(lab.linkStats);
   lab = snapshot;
+  lastStructuralJson = structJson;
   if (snapshot.uiMode && snapshot.uiMode !== uiMode && Date.now() > uiModeLockUntil) {
     uiMode = snapshot.uiMode;
   }
@@ -285,6 +291,7 @@ function apply(snapshot) {
     }
   }
   if (changed) render();
+  else if (statsChanged && selected?.type === 'link') renderDetails();
 }
 
 async function poll() {
@@ -936,11 +943,25 @@ function renderCanvas() {
   hint();
 }
 
-function renderMinimap() {
+function updateMinimapViewport() {
   const mm = $('#minimap');
   const cv = $('#minimap-canvas');
   const vpBox = $('#minimap-vp');
-  if (!mm || !cv || !vpBox) return;
+  if (!mm || mm.hidden || !cv || !vpBox) return;
+  const wW = Math.max(1, world.offsetWidth || 1200);
+  const wH = Math.max(1, world.offsetHeight || 800);
+  const sx = cv.width / wW;
+  const sy = cv.height / wH;
+  vpBox.style.left = `${Math.max(0, (viewport.scrollLeft / scale) * sx)}px`;
+  vpBox.style.top = `${Math.max(0, (viewport.scrollTop / scale) * sy)}px`;
+  vpBox.style.width = `${Math.min(cv.width, (viewport.clientWidth / scale) * sx)}px`;
+  vpBox.style.height = `${Math.min(cv.height, (viewport.clientHeight / scale) * sy)}px`;
+}
+
+function renderMinimap() {
+  const mm = $('#minimap');
+  const cv = $('#minimap-canvas');
+  if (!mm || !cv) return;
   const { directNodes } = viewItems();
   if (!directNodes.length) { mm.hidden = true; return; }
   mm.hidden = false;
@@ -969,10 +990,7 @@ function renderMinimap() {
     ctx.fillStyle = nodeSelection.has(n.id) ? '#0284c7' : (n.status === 'running' ? '#0d9488' : '#64748b');
     ctx.fillRect(p.x * sx, p.y * sy, Math.max(4, 172 * sx), Math.max(3, 80 * sy));
   }
-  vpBox.style.left = `${Math.max(0, (viewport.scrollLeft / scale) * sx)}px`;
-  vpBox.style.top = `${Math.max(0, (viewport.scrollTop / scale) * sy)}px`;
-  vpBox.style.width = `${Math.min(W, (viewport.clientWidth / scale) * sx)}px`;
-  vpBox.style.height = `${Math.min(H, (viewport.clientHeight / scale) * sy)}px`;
+  updateMinimapViewport();
 }
 
 function computeShortestPath(fromId, toId) {

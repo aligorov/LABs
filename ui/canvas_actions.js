@@ -1241,7 +1241,7 @@ document.addEventListener('keydown', (event) => {
 });
 
 viewport.addEventListener('scroll', () => {
-  window.requestAnimationFrame(renderMinimap);
+  window.requestAnimationFrame(updateMinimapViewport);
 });
 
 $('#minimap')?.addEventListener('pointerdown', (event) => {

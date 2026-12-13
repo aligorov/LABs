@@ -936,7 +936,9 @@ body.role-operator .engineer-only { display: none !important; }
   100% { box-shadow: 0 0 0 0 rgba(13, 148, 136, 0); }
 }
 
-.cable-visible.running {
+.cable-visible.running.topology-focus,
+.cable-visible.running.capturing,
+.cable-visible.path-hit {
   stroke-dasharray: 9 4;
   animation: nfFlow 1.6s linear infinite;
 }
