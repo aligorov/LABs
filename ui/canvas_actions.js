@@ -1277,8 +1277,12 @@ $('#export-svg-btn')?.addEventListener('click', () => {
     notify('На текущем виде нет узлов для экспорта');
     return;
   }
-  const svgMarkup = renderAtlasDiagramSvg(atlasScopeSpec(currentGroupId, false));
-  const svgDoc = `<?xml version="1.0" encoding="UTF-8"?>\n${svgMarkup}`;
+  const { svg } = renderAtlasDiagramSvg(atlasScopeSpec(currentGroupId, false));
+  if (!svg || !svg.startsWith('<svg')) {
+    notify('На текущем виде нет элементов для экспорта в SVG');
+    return;
+  }
+  const svgDoc = `<?xml version="1.0" encoding="UTF-8"?>\n${svg}`;
   const blob = new Blob([svgDoc], { type: 'image/svg+xml;charset=utf-8' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
