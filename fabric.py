@@ -64,6 +64,11 @@ class TestPc:
         if not reply or not json.loads(reply).get('ready'):
             raise RuntimeError('Не удалось запустить сетевой интерфейс ПК. Проверьте журнал run/.')
 
+    def attach(self, cancelled=False):
+        if cancelled and self.process:
+            self.process.terminate()
+        return self.process
+
     def execute(self, command):
         if not self.lock.acquire(blocking=False):
             raise ValueError('Дождитесь завершения команды на этом ПК.')

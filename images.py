@@ -786,6 +786,21 @@ class ImageManager:
             raise RuntimeError(state['error'] or f'Не удалось скачать CHR {version}')
         return self.get_image_path(target_id), target_id
 
+    def resolve_vendor_for_boot(self, feed_id, progress_cb=None):
+        with self.lock:
+            try:
+                return self.get_image_path(feed_id), feed_id
+            except ImageError:
+                self.start_vendor_download(feed_id)
+                state = self.downloads.get(feed_id)
+        while state and not state['done'].wait(0.5):
+            if progress_cb:
+                pub = self._download_public(state)
+                progress_cb(pub['phase'] if pub['total'] <= 0 else f"Скачивание {feed_id}: {pub['percent']}%")
+        if state and state['status'] != 'done':
+            raise RuntimeError(state['error'] or f'Не удалось скачать образ {feed_id}')
+        return self.get_image_path(feed_id), feed_id
+
     def list_extra_packages(self):
         out = {}
         if not self.packages_dir.is_dir():
