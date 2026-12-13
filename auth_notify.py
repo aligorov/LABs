@@ -18,14 +18,15 @@ import urllib.request
 
 USERNAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{1,31}$')
 EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
-ROLES = ('admin', 'engineer', 'operator', 'viewer')
+ROLES = ('admin', 'engineer', 'operator', 'monitor', 'viewer')
 ROLE_LABELS = {
     'admin': 'Администратор',
     'engineer': 'Сетевой инженер',
     'operator': 'Оператор стенда',
+    'monitor': 'Мониторинг (только реальная сеть)',
     'viewer': 'Наблюдатель (только чтение)',
 }
-ROLE_RANK = {'viewer': 1, 'operator': 2, 'engineer': 3, 'admin': 4}
+ROLE_RANK = {'viewer': 1, 'monitor': 2, 'operator': 3, 'engineer': 4, 'admin': 5}
 SESSION_TTL = 12 * 3600
 MAX_AUDIT_EVENTS = 300
 DEFAULT_NOTIFY_EVENTS = {

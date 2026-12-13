@@ -77,7 +77,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/gateway' or path.startswith('/gateway/'):
             return 'engineer'
         if method == 'GET' and re.fullmatch(r'/api/real/neighbors/\d+', path):
-            return 'operator'
+            return 'monitor'
         if method == 'GET':
             if path in ('/api/credentials',) or path.endswith('/pcap') or path.endswith('/packets'):
                 return 'operator'
@@ -85,7 +85,9 @@ class Handler(BaseHTTPRequestHandler):
         # Mutating endpoints
         if path in ('/api/ai/chat', '/api/auth/password', '/api/auth/token', '/api/workspace/clone-from-shared', '/api/real/clone-to-personal') or path.startswith('/api/shares'):
             return 'viewer'
-        if path in ('/api/lab/start', '/api/lab/stop', '/api/nodes/power', '/api/lab/audit', '/api/lab/failover-test', '/api/ai/test', '/api/real/poll', '/api/real/cli', '/api/real/scan', '/api/real/snmp-inspect'):
+        if path in ('/api/real/poll', '/api/real/cli', '/api/real/scan', '/api/real/snmp-inspect'):
+            return 'monitor'
+        if path in ('/api/lab/start', '/api/lab/stop', '/api/nodes/power', '/api/lab/audit', '/api/lab/failover-test', '/api/ai/test'):
             return 'operator'
         if re.fullmatch(r'/api/nodes/\d+/(start|stop|console|terminal|credentials)', path):
             return 'operator'

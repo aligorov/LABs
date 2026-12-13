@@ -80,6 +80,12 @@ READONLY_TOOLS = {
     'real_network_topology',
     'real_snmp_inspect',
 }
+MONITOR_TOOLS = {
+    'real_network_topology',
+    'real_snmp_inspect',
+    'real_routeros_cli',
+    'real_discover_network',
+}
 OPERATOR_TOOLS = READONLY_TOOLS | {
     'lab_node_power',
     'lab_pc_command',
@@ -218,6 +224,8 @@ class AiAssistant:
             return {t['name'] for t in MCP_TOOLS}
         if user_role == 'operator':
             return OPERATOR_TOOLS
+        if user_role == 'monitor':
+            return MONITOR_TOOLS
         return READONLY_TOOLS
 
     def _openai_tools_for_role(self, user_role):

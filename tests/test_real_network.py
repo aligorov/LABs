@@ -8,7 +8,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from auth_notify import NotificationManager
+from auth_notify import AuthManager, NotificationManager
+from http_handler import Handler
 from lab_store import LabStore
 from real_discovery import extract_phys_port, match_device_model
 from real_network import RealNetworkManager, _ber_oid, _decode_oid, _snmp_packet
@@ -263,6 +264,18 @@ class RealNetworkTests(unittest.TestCase):
         self.assertTrue(any('ether2' in t for t in titles))
         self.assertFalse(any('ether4' in t for t in titles))
         self.assertTrue(any('CPU' in t for t in titles))
+
+    def test_monitor_role_rbac_boundaries(self):
+        auth = AuthManager(self.store)
+        auth.setup_initial_admin('admin1', 'AdminPass123')
+        mon = auth.create_user({'username': 'noc_mon', 'password': 'MonitorPass123', 'role': 'monitor'})
+        self.assertEqual(mon['role'], 'monitor')
+        self.assertTrue(auth.has_min_role(mon, Handler._required_role('/api/real/poll', 'POST')))
+        self.assertTrue(auth.has_min_role(mon, Handler._required_role('/api/real/snmp-inspect', 'POST')))
+        self.assertTrue(auth.has_min_role(mon, Handler._required_role('/api/real/cli', 'POST')))
+        self.assertFalse(auth.has_min_role(mon, Handler._required_role('/api/lab/start', 'POST')))
+        self.assertFalse(auth.has_min_role(mon, Handler._required_role('/api/credentials', 'GET')))
+        self.assertFalse(auth.has_min_role(mon, Handler._required_role('/api/nodes', 'POST')))
 
 
 if __name__ == '__main__':

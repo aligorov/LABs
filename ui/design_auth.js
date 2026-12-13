@@ -401,13 +401,18 @@ function showAuthScreen() {
 
 function applyAuthUi() {
   const user = authState.user;
-  document.body.classList.remove('role-admin', 'role-engineer', 'role-operator', 'role-viewer');
+  document.body.classList.remove('role-admin', 'role-engineer', 'role-operator', 'role-monitor', 'role-viewer');
   if (user) {
     document.body.classList.add(`role-${user.role}`);
     $('#auth-screen').hidden = true;
     $('#account-button').hidden = false;
     $('#account-btn-label').textContent = `${user.username} · ${user.role}`;
     $('#workspace-switch').hidden = false;
+    const isMonitor = user.role === 'monitor';
+    const wsShared = $('#ws-shared-btn');
+    if (wsShared) wsShared.hidden = isMonitor;
+    const modeSw = document.querySelector('.mode-switch[aria-label="Режим работы"]');
+    if (modeSw) modeSw.hidden = isMonitor;
     const isAdmin = user.role === 'admin';
     for (const tab of document.querySelectorAll('.admin-only-tab')) tab.hidden = !isAdmin;
   } else {
@@ -444,6 +449,15 @@ $('#auth-form')?.addEventListener('submit', async (event) => {
 });
 
 async function startAuthenticatedSession() {
+  if (authState.user?.role === 'monitor') {
+    workspaceScope = 'real';
+    uiMode = 'design';
+    document.body.classList.add('is-real-scope');
+    syncUiModeClasses();
+    for (const b of $('#workspace-switch').querySelectorAll('.mode-btn')) {
+      b.classList.toggle('is-active', b.dataset.wsScope === 'real');
+    }
+  }
   await Promise.all([
     refreshModels().catch(() => {}),
     refreshImages(false).catch(() => {}),
