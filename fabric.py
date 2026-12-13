@@ -720,6 +720,9 @@ class Fabric:
             if cap['active'] or cap['frames']
         }
 
+    async def snapshot_status(self):
+        return (await self.nat_status(), await self.capture_status(), await self.link_stats_status())
+
     async def link_stats_status(self):
         now_m = time.monotonic()
         out = {}

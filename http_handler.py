@@ -551,6 +551,10 @@ class Handler(BaseHTTPRequestHandler):
                     strip = not lab.auth.has_min_role(current_user, 'engineer')
                     self.json_reply(lab.real.snapshot(strip_access=strip))
                     return
+                if method == 'PATCH' and path == '/api/lab/mode':
+                    data = self.read_json()
+                    self.json_reply(lab.real.set_ui_mode(data.get('uiMode')))
+                    return
                 if method == 'GET' and path == '/api/design/audit':
                     self.json_reply(run_design_audit(lab.real.get_graph()))
                     return
@@ -610,6 +614,15 @@ class Handler(BaseHTTPRequestHandler):
                     grp, snap = lab.real.add_group(self.read_json())
                     self.json_reply({'group': grp, **snap})
                     return
+                rgrp = re.fullmatch(r'/api/groups/([A-Za-z0-9_-]+)', path)
+                if rgrp and method == 'PATCH':
+                    self.json_reply(lab.real.edit_group(rgrp[1], self.read_json()))
+                    return
+                if rgrp and method == 'DELETE':
+                    self.json_reply(lab.real.delete_group(rgrp[1]))
+                    return
+                if path.startswith(('/api/lab/', '/api/nodes', '/api/links', '/api/notes', '/api/groups')):
+                    raise AuthError('Операция недоступна для реальной сети', 400)
 
             if path == '/api/workspace/clone-from-shared' and method == 'POST':
                 self.read_json(allow_empty=True)
@@ -797,7 +810,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if method == 'GET':
                 if path == '/api/lab':
-                    self.json_reply(lab.snapshot())
+                    inc_scripts = (qs_map.get('scripts') or [''])[0] == '1'
+                    self.json_reply(lab.snapshot(include_scripts=inc_scripts))
+                    return
+                scr_match = re.fullmatch(r'/api/nodes/(\d+)/script', path)
+                if scr_match:
+                    self.json_reply({'script': lab.lookup(int(scr_match[1])).get('script', '')})
                     return
                 if path == '/api/lab/audit':
                     self.json_reply(run_network_audit(lab))
@@ -913,7 +931,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise RequestError(str(exc), 400) from exc
                 return
             elif method == 'POST' and path == '/api/notes':
-                self.json_reply({'note': lab.add_note(data), **lab.snapshot()})
+                self.json_reply({'note': lab.add_note(data), **lab.snapshot(include_scripts=False)})
                 return
             elif method == 'PATCH' and note_m:
                 lab.edit_note(note_m[1], data)
@@ -1028,7 +1046,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise RequestError('Операция не найдена', 404)
             else:
                 raise RequestError('Операция не найдена', 404)
-            self.json_reply(lab.snapshot())
+            self.json_reply(lab.snapshot(include_scripts=False))
         except AuthError as exc:
             self.json_reply({'error': str(exc)}, exc.status)
         except RequestError as exc:

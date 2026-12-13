@@ -1,20 +1,19 @@
 'use strict';
 
 // ======================== NetForge Design Mode & CAD Tools ========================
-$('#mode-lab-btn')?.addEventListener('click', () => {
-  uiMode = 'lab';
+function switchUiModeFast(nextMode) {
+  if (uiMode === nextMode) return;
+  uiMode = nextMode;
+  if (lab) lab.uiMode = nextMode;
   uiModeLockUntil = Date.now() + 4000;
   syncUiModeClasses();
-  render();
-  void change('/api/lab/mode', 'PATCH', { uiMode: 'lab' }, false).catch(() => {});
-});
-$('#mode-design-btn')?.addEventListener('click', () => {
-  uiMode = 'design';
-  uiModeLockUntil = Date.now() + 4000;
-  syncUiModeClasses();
-  render();
-  void change('/api/lab/mode', 'PATCH', { uiMode: 'design' }, false).catch(() => {});
-});
+  renderCanvas();
+  renderDetails();
+  version += 1;
+  void api('/api/lab/mode', 'PATCH', { uiMode: nextMode }).catch(() => {});
+}
+$('#mode-lab-btn')?.addEventListener('click', () => switchUiModeFast('lab'));
+$('#mode-design-btn')?.addEventListener('click', () => switchUiModeFast('design'));
 
 $('#layer-switch')?.addEventListener('click', (event) => {
   const btn = event.target.closest('[data-layer]');
@@ -464,7 +463,9 @@ $('#workspace-switch')?.addEventListener('click', async (event) => {
   if (!btn) return;
   const nextScope = btn.dataset.wsScope;
   if (nextScope === workspaceScope) return;
+  version += 1;
   workspaceScope = nextScope;
+  const reqScope = nextScope;
   document.body.classList.toggle('is-real-scope', workspaceScope === 'real');
   if (workspaceScope === 'real' && uiMode !== 'design') {
     uiMode = 'design';
@@ -480,15 +481,20 @@ $('#workspace-switch')?.addEventListener('click', async (event) => {
   selected = null;
   nodeSelection.clear();
   hasLoaded = false;
+  lastStructuralJson = '';
   autoFit = true;
+  const cached = workspaceCache.get(workspaceScope);
+  if (cached) {
+    apply(cached);
+  } else {
+    apply({ nodes: [], links: [], groups: [], notes: [], uiMode, scope: workspaceScope, captures: {}, linkStats: {} });
+    hasLoaded = false;
+  }
   try {
     const snap = await api('/api/lab');
-    apply(snap);
-    const msg = workspaceScope === 'real' ? 'Открыта реальная сеть (мониторинг портов и доступы)'
-      : (workspaceScope === 'personal' ? 'Открыт ваш личный граф' : 'Открыт общий командный стенд');
-    notify(msg);
+    if (reqScope === workspaceScope) apply(snap);
   } catch (err) {
-    notify(err.message);
+    if (reqScope === workspaceScope) notify(err.message);
   }
 });
 

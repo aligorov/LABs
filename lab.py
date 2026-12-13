@@ -1048,10 +1048,11 @@ class Lab:
             return 'stopped'
         return run.status
 
-    def snapshot(self):
+    def snapshot(self, include_scripts=True):
         with self.lock:
             nodes = []
-            nat = self.fabric.call(self.fabric.nat_status())
+            nat, captures, link_stats = self.fabric.call(self.fabric.snapshot_status())
+            default_img = self.images.default_image_id()
             for node in self.graph['nodes']:
                 slot = node['id']
                 kind = node.get('kind', 'router')
@@ -1075,6 +1076,8 @@ class Lab:
                 run = self.runs.get(slot)
                 status = self.status(slot)
                 result = {**node, 'status': status}
+                if not include_scripts and 'script' in result:
+                    result['hasScript'] = bool(result.pop('script'))
                 if status == 'starting':
                     result['phase'] = run.phase
                 if status == 'error':
@@ -1090,7 +1093,7 @@ class Lab:
                 if status == 'running' and kind == 'qemu':
                     result.update(console=True, **self.public_ports(slot))
                 if kind in ('router', 'qemu'):
-                    result['hasDisk'] = self.path(slot, 'qcow2').is_file()
+                    result['hasDisk'] = bool(run and run.status == 'running') or self.path(slot, 'qcow2').is_file()
                     model_id = result.get('model') or ('CHR' if kind == 'router' else 'generic-qcow2')
                     result['model'] = model_id
                     m = MIKROTIK_MODELS.get(model_id) or VENDOR_MODELS.get(model_id)
@@ -1106,12 +1109,9 @@ class Lab:
                             **({'wifiRadios': m['wifiRadios']} if m.get('wifiRadios') else {}),
                         }
                     result['ram'], result['cpus'] = router_resources(node)
-                    if kind == 'router' and not result.get('image'):
-                        if default_img := self.images.default_image_id():
-                            result['effectiveImage'] = default_img
+                    if kind == 'router' and not result.get('image') and default_img:
+                        result['effectiveImage'] = default_img
                 nodes.append(result)
-            captures = self.fabric.call(self.fabric.capture_status())
-            link_stats = self.fabric.call(self.fabric.link_stats_status())
             return {'nodes': nodes, 'links': self.graph['links'], 'groups': list(self.graph.get('groups', [])),
                     'notes': list(self.graph.get('notes', [])), 'uiMode': self.graph.get('uiMode', 'lab'),
                     'captures': captures, 'linkStats': link_stats}

@@ -474,6 +474,45 @@ class RealNetworkManager:
             self._save_locked()
         return self.snapshot()
 
+    def set_ui_mode(self, mode):
+        with self.lock:
+            self.graph['uiMode'] = mode if mode in ('lab', 'design') else 'design'
+            self._save_locked()
+        return self.snapshot()
+
+    def edit_group(self, gid, data):
+        with self.lock:
+            grp = next((g for g in self.graph.get('groups', []) if g['id'] == gid), None)
+            if not grp:
+                raise AuthError('Подкарта не найдена', 404)
+            if 'name' in data and str(data['name']).strip():
+                grp['name'] = str(data['name']).strip()[:48]
+            if 'comment' in data:
+                grp['comment'] = str(data['comment'] or '').strip()[:500]
+            if 'x' in data and 'y' in data:
+                grp['x'] = max(0, min(16384, int(data['x'])))
+                grp['y'] = max(0, min(16384, int(data['y'])))
+            if 'expanded' in data:
+                grp['expanded'] = bool(data['expanded'])
+            self._save_locked()
+        return self.snapshot()
+
+    def delete_group(self, gid):
+        with self.lock:
+            grp = next((g for g in self.graph.get('groups', []) if g['id'] == gid), None)
+            if not grp:
+                raise AuthError('Подкарта не найдена', 404)
+            parent = grp.get('parentId')
+            self.graph['groups'] = [g for g in self.graph.get('groups', []) if g['id'] != gid]
+            for n in self.graph.get('nodes', []):
+                if n.get('groupId') == gid:
+                    if parent:
+                        n['groupId'] = parent
+                    else:
+                        n.pop('groupId', None)
+            self._save_locked()
+        return self.snapshot()
+
     def add_group(self, data):
         with self.lock:
             name = str(data.get('name') or '').strip()[:48]

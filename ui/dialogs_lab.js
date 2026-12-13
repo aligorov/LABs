@@ -1086,6 +1086,15 @@ async function openSettings(id, mode) {
   if ($('#settings-resources')) $('#settings-resources').hidden = mode !== 'resources';
   $('#settings-error').hidden = true;
   $('#script-content').value = node.script || '';
+  if (mode === 'script' && node.script === undefined && workspaceScope === 'shared') {
+    $('#script-content').value = 'Загрузка…';
+    api(`/api/nodes/${id}/script`).then((res) => {
+      node.script = res.script || '';
+      if ($('#device-settings').open && Number($('#device-settings').dataset.id) === id) {
+        $('#script-content').value = node.script;
+      }
+    }).catch(() => { $('#script-content').value = ''; });
+  }
   if (mode === 'ports') {
     const portMax = Math.max(27, ...(node.ports || [1]), 54);
     $('#port-choices').innerHTML = Array.from({ length: portMax }, (_, index) => {

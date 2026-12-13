@@ -161,8 +161,24 @@ function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} МиБ`;
 }
 
-const nodeById = (id) => lab.nodes.find((node) => node.id === id);
-const groupById = (gid) => (lab.groups || []).find((g) => g.id === gid);
+let nodeIndex = new Map();
+let groupIndex = new Map();
+let endpointLinkIndex = new Map();
+const workspaceCache = new Map();
+let portOffsetCache = null;
+
+function rebuildGraphIndexes() {
+  nodeIndex = new Map((lab.nodes || []).map((n) => [n.id, n]));
+  groupIndex = new Map((lab.groups || []).map((g) => [g.id, g]));
+  endpointLinkIndex = new Map();
+  for (const link of (lab.links || [])) {
+    endpointLinkIndex.set(`${link.a[0]}:${link.a[1]}`, link);
+    endpointLinkIndex.set(`${link.b[0]}:${link.b[1]}`, link);
+  }
+}
+
+const nodeById = (id) => nodeIndex.get(id) || lab.nodes.find((node) => node.id === id);
+const groupById = (gid) => groupIndex.get(gid) || (lab.groups || []).find((g) => g.id === gid);
 const groupChain = (gid) => {
   const chain = [];
   const seen = new Set();
@@ -228,7 +244,7 @@ function enterGroup(gid) {
   render();
 }
 const samePort = (a, b) => a && b && a[0] === b[0] && a[1] === b[1];
-const linkAt = (endpoint) => lab.links.find((link) => samePort(link.a, endpoint) || samePort(link.b, endpoint));
+const linkAt = (endpoint) => (endpoint ? endpointLinkIndex.get(`${endpoint[0]}:${endpoint[1]}`) : undefined);
 const farPort = (link, endpoint) => samePort(link.a, endpoint) ? link.b : link.a;
 const portName = (node, port) => (node?.portNames && node.portNames[String(port)]) || `ether${port}`;
 const portLabel = (endpoint) => {
@@ -273,11 +289,15 @@ async function api(path, method = 'GET', body = null, timeout = 8000) {
 let lastStructuralJson = '';
 
 function apply(snapshot) {
+  const snapScope = snapshot.scope || workspaceScope;
+  if (snapScope !== workspaceScope) return;
   const { linkStats: _ls, ...structural } = snapshot;
   const structJson = JSON.stringify(structural);
   const changed = !hasLoaded || structJson !== lastStructuralJson;
   const statsChanged = !changed && JSON.stringify(snapshot.linkStats) !== JSON.stringify(lab.linkStats);
   lab = snapshot;
+  rebuildGraphIndexes();
+  workspaceCache.set(workspaceScope, snapshot);
   lastStructuralJson = structJson;
   if (snapshot.uiMode && snapshot.uiMode !== uiMode && Date.now() > uiModeLockUntil) {
     uiMode = snapshot.uiMode;
@@ -297,17 +317,24 @@ function apply(snapshot) {
 
 async function poll() {
   if (guestShareToken || !authState.authenticated) return;
+  if (document.hidden) {
+    window.setTimeout(poll, 2500);
+    return;
+  }
   const pendingVersion = version;
+  const reqScope = workspaceScope;
   if (!writes) {
     try {
       const snapshot = await api('/api/lab');
-      status.textContent = workspaceScope === 'personal' ? 'Личный граф · подключено' : 'Сервер подключён';
-      if (pendingVersion === version && !gesture) apply(snapshot);
+      if (reqScope === workspaceScope) {
+        status.textContent = workspaceScope === 'personal' ? 'Личный граф · подключено' : 'Сервер подключён';
+        if (pendingVersion === version && !gesture) apply(snapshot);
+      }
     } catch (error) {
-      status.textContent = 'Связь с сервером потеряна';
+      if (reqScope === workspaceScope) status.textContent = 'Связь с сервером потеряна';
     }
   }
-  window.setTimeout(poll, 1200);
+  window.setTimeout(poll, 1800);
 }
 
 async function change(path, method = 'POST', data = {}, report = true) {
@@ -670,8 +697,14 @@ function anchor(endpoint, peer) {
   }
   const location = displayPosition(node);
   const side = portSide(endpoint, peer);
-  const btn = devices.querySelector(`.port[data-id="${node.id}"][data-port="${endpoint[1]}"]`);
-  const yOffset = btn ? (btn.offsetTop + 11.5) : (64 + Math.max(0, visiblePortsForView(node, location.ghostPorts).indexOf(endpoint[1])) * 23);
+  const key = `${node.id}:${endpoint[1]}`;
+  let yOffset;
+  if (portOffsetCache && portOffsetCache.has(key)) {
+    yOffset = portOffsetCache.get(key);
+  } else {
+    const btn = devices.querySelector(`.port[data-id="${node.id}"][data-port="${endpoint[1]}"]`);
+    yOffset = btn ? (btn.offsetTop + 11.5) : (64 + Math.max(0, visiblePortsForView(node, location.ghostPorts).indexOf(endpoint[1])) * 23);
+  }
   return { x: location.x + (side === 'right' ? 172 : 0), y: location.y + yOffset, direction: side === 'right' ? 1 : -1 };
 }
 
@@ -726,6 +759,10 @@ function applyTopologyHighlight(nodeId = hoveredNodeId) {
 }
 
 function renderCables() {
+  portOffsetCache = new Map();
+  for (const btn of devices.querySelectorAll('.port')) {
+    portOffsetCache.set(`${btn.dataset.id}:${btn.dataset.port}`, btn.offsetTop + 11.5);
+  }
   const { directIds, ghosts } = viewItems();
   const ghostIds = new Set(ghosts.map((g) => g.node.id));
   const visSet = new Set([...directIds, ...ghostIds]);
@@ -872,7 +909,8 @@ function renderCables() {
   }).join('');
 
   cables.innerHTML = singleSvg + bundleSvg;
-  applyTopologyHighlight(hoveredNodeId);
+  portOffsetCache = null;
+  if (hoveredNodeId !== null) applyTopologyHighlight(hoveredNodeId);
 }
 
 function formatBps(bps) {

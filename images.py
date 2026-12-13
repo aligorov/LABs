@@ -238,12 +238,19 @@ class ImageManager:
             return result
 
     def default_image_id(self):
+        now = time.monotonic()
+        cached = getattr(self, '_default_id_cache', None)
+        if cached and now - cached[0] < 4.0:
+            return cached[1]
         with self.lock:
             default_id = self._read_settings().get('default')
             if default_id and self._image_path(default_id).is_file():
-                return default_id
-            images = [i for i in self.list_images() if i.get('vendor', 'chr') == 'chr']
-            return images[0]['id'] if images else None
+                val = default_id
+            else:
+                images = [i for i in self.list_images() if i.get('vendor', 'chr') == 'chr']
+                val = images[0]['id'] if images else None
+            self._default_id_cache = (now, val)
+            return val
 
     def set_default(self, image_id):
         if not isinstance(image_id, str) or not IMAGE_ID_RE.fullmatch(image_id):
@@ -254,6 +261,7 @@ class ImageManager:
             settings = self._read_settings()
             settings['default'] = image_id
             self._write_settings(settings)
+            self._default_id_cache = (time.monotonic(), image_id)
             return image_id
 
     def get_image_path(self, image_id):
