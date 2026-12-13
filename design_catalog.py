@@ -323,6 +323,14 @@ DESIGN_MODELS = {
         rack_units=0, psu_count=1, power_watts=9, poe_draw=9, switching_gbps=2,
         features=['Wi-Fi 5', 'PoE'],
     ),
+    'unifi-uap-ac-pro': _design(
+        'unifi-uap-ac-pro', 'unifi', 'UniFi UAP-AC-Pro (Wi-Fi 5 · 2×1G PoE)', 'UAP-PRO-',
+        'Ubiquiti UniFi · Wi-Fi', 'ap', 'Wi-Fi 5',
+        [_port_spec('eth0', 'rj45', 1000), _port_spec('eth1', 'rj45', 1000)],
+        'Двухдиапазонная точка доступа Ubiquiti UniFi AC Pro Gen2 (3×3 MIMO, Main + Secondary 1G RJ45, 802.3af/at).',
+        rack_units=0, psu_count=1, power_watts=9, poe_draw=9, switching_gbps=3,
+        features=['Wi-Fi 5', '3×3 MIMO', '2×1G', 'PoE'],
+    ),
 
     # ======================== TP-LINK OMADA / JETSTREAM ========================
     'tplink-er605': _design(

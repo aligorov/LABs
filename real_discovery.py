@@ -103,6 +103,7 @@ def match_device_model(board='', platform='', sys_descr='', mac='', caps='', rem
     design_aliases = [
         (('u6pro', 'u6lr', 'u6lite', 'u6mesh', 'u6+'), 'unifi-u6-pro'),
         (('u7pro', 'u7'), 'unifi-u7-pro'),
+        (('uapacpro',), 'unifi-uap-ac-pro'),
         (('uapac', 'uapnano', 'uaphd', 'uap'), 'unifi-uap-ac-lr'),
         (('udmse',), 'unifi-udm-se'),
         (('udmpro', 'udm'), 'unifi-udm-pro'),
@@ -558,6 +559,47 @@ def scan_real_network(real_mgr, options=None):
     for ip, op in open_map.items():
         _upsert_cand(ip=ip, open_ports=op, via='scan')
 
+    # Step 2b: Fast parallel SNMP v2c probe (UDP 161) on all candidate IPs
+    from real_network import snmp_v2_get
+    snmp_comms = list(dict.fromkeys([c for c in (extra_comm, 'public') if c]))
+    snmp_probe_ips = [ip for ip in ips_to_probe if ip][:256]
+    snmp_map = {}
+
+    def _probe_snmp_one(target_ip):
+        for cm in snmp_comms:
+            try:
+                res = snmp_v2_get(target_ip, 161, cm, ['1.3.6.1.2.1.1.1.0', '1.3.6.1.2.1.1.2.0', '1.3.6.1.2.1.1.5.0'], timeout=0.65)
+                if res:
+                    return (cm, res)
+            except Exception:
+                pass
+        return None
+
+    if snmp_probe_ips:
+        with ThreadPoolExecutor(max_workers=min(48, len(snmp_probe_ips))) as pool:
+            futs = {pool.submit(_probe_snmp_one, ip): ip for ip in snmp_probe_ips}
+            for fut in as_completed(futs):
+                ip = futs[fut]
+                try:
+                    hit = fut.result()
+                except Exception:
+                    hit = None
+                if hit:
+                    snmp_map[ip] = hit
+                    cm_hit, sdata = hit
+                    soid = str(sdata.get('1.3.6.1.2.1.1.2.0') or '')
+                    plat = 'Ubiquiti UniFi' if soid.startswith('1.3.6.1.4.1.41112') else (
+                        'MikroTik' if soid.startswith('1.3.6.1.4.1.14988') else (
+                            'Eltex' if soid.startswith('1.3.6.1.4.1.35265') else (
+                                'TP-Link' if soid.startswith('1.3.6.1.4.1.11863') else '')))
+                    _upsert_cand(
+                        ip=ip,
+                        identity=str(sdata.get('1.3.6.1.2.1.1.5.0') or ''),
+                        platform=plat,
+                        sys_descr=str(sdata.get('1.3.6.1.2.1.1.1.0') or ''),
+                        via='snmp',
+                    )
+
     # Step 3: Fingerprint each candidate, test credentials if MikroTik API/SNMP open, and filter client noise
     results = []
     for cand in by_key.values():
@@ -577,7 +619,22 @@ def scan_real_network(real_mgr, options=None):
         matched_port = op[0] if op else 80
         matched_user = extra_user or 'admin'
         matched_pass = ''
+        matched_comm = extra_comm
         live_verified = False
+
+        if ip in snmp_map:
+            matched_comm, sdata = snmp_map[ip]
+            matched_proto = 'snmp-v2c'
+            matched_port = 161
+            live_verified = True
+            if sdata.get('1.3.6.1.2.1.1.1.0') and not cand['sysDescr']:
+                cand['sysDescr'] = str(sdata['1.3.6.1.2.1.1.1.0'])
+                kind, model_id, ports, port_names, role, vendor = match_device_model(
+                    board=cand['board'], platform=cand['platform'], sys_descr=cand['sysDescr'],
+                    mac=cand['mac'], caps=cand['caps'],
+                    remote_if=cand['uplinks'][0]['remoteIf'] if cand['uplinks'] else '',
+                    open_ports=op,
+                )
 
         # Try MikroTik Binary API credential ring if 8728/8729 open
         if ip and (8728 in op or 8729 in op) and cred_ring:
@@ -623,7 +680,7 @@ def scan_real_network(real_mgr, options=None):
         )
         # Filter out pure client devices (phones/PCs with no mgmt ports and no LLDP)
         if infra_only:
-            has_mgmt = any(p in op for p in (8728, 8729, 8291, 8006, 22, 443))
+            has_mgmt = any(p in op for p in (8728, 8729, 8291, 8006, 22, 443)) or (ip in snmp_map)
             has_lldp = cand['via'] not in ('arp+fdb', 'scan')
             if not has_lldp and not has_mgmt and not cand['existingId']:
                 continue
@@ -658,7 +715,7 @@ def scan_real_network(real_mgr, options=None):
             'username': matched_user,
             'hasMatchedPassword': bool(matched_pass),
             '_matchedPassword': matched_pass,
-            'snmpCommunity': extra_comm,
+            'snmpCommunity': matched_comm,
             'liveVerified': live_verified,
             'uplinks': cand['uplinks'],
         })
@@ -745,8 +802,8 @@ def apply_discovered_topology(real_mgr, selected_items):
                     }
                 graph['nodes'].append(node)
             else:
-                # Upgrade placeholder node's model & ports if it had no model or wrong port count!
-                if model_id and not node.get('model'):
+                # Upgrade placeholder node's model, ports, or tcp-ping -> verified SNMP/API protocol
+                if model_id and (not node.get('model') or (node.get('model') == 'unifi-uap-ac-lr' and model_id != 'unifi-uap-ac-lr')):
                     node['model'] = model_id
                     node['kind'] = kind
                     node['ports'] = ports
@@ -754,6 +811,13 @@ def apply_discovered_topology(real_mgr, selected_items):
                 elif not node.get('model') and item.get('portNames'):
                     node['ports'] = ports
                     node['portNames'] = pnames
+                if item.get('liveVerified') and item.get('protocol') in ('snmp-v2c', 'mikrotik-api'):
+                    cur_acc = node.setdefault('realAccess', {'host': item.get('ip', ''), 'pollEnabled': True})
+                    if cur_acc.get('protocol') in (None, 'tcp-ping') or not (real_mgr.live.get(node['id']) or {}).get('online'):
+                        cur_acc['protocol'] = item['protocol']
+                        cur_acc['port'] = int(item.get('port') or (161 if item['protocol'] == 'snmp-v2c' else 8728))
+                        if item.get('snmpCommunity'):
+                            cur_acc['snmpCommunity'] = item['snmpCommunity']
                 if item.get('mac') and not node.get('mac'):
                     node['mac'] = item['mac']
 

@@ -242,6 +242,56 @@ TOOLS = [
             'additionalProperties': False,
         },
     },
+    {
+        'name': 'real_network_topology',
+        'description': 'Get the physical production Real Network topology graph, models, port links, and live telemetry (SNMP/API/Wi-Fi clients/SSIDs/VLANs/traffic).',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'refresh': {'type': 'boolean', 'default': False, 'description': 'Poll all real devices before returning'},
+            },
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'real_snmp_inspect',
+        'description': 'Perform deep SNMP v2c inspection (system MIB, Enterprise OID, Ubiquiti UniFi Wi-Fi radios/SSIDs/clients, VLANs, interfaces, LLDP, or custom OID walk) on a real device.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'slot': {'type': 'integer', 'description': 'Device ID (slot) in Real Network'},
+                'host': {'type': 'string', 'description': 'Target IP/hostname if not querying by slot'},
+                'community': {'type': 'string', 'description': 'Optional SNMP community (defaults to saved or public)'},
+                'oid': {'type': 'string', 'description': 'Optional custom OID subtree to walk (e.g. 1.3.6.1.4.1.41112)'},
+            },
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'real_routeros_cli',
+        'description': 'Execute a RouterOS CLI / API diagnostic command (e.g. /ip/neighbor/print, /interface/vlan/print) on a physical MikroTik in Real Network.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'slot': {'type': 'integer', 'description': 'Real Network MikroTik device slot ID'},
+                'command': {'type': 'string', 'description': 'RouterOS command path, e.g. /ip/neighbor/print'},
+            },
+            'required': ['slot', 'command'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'real_discover_network',
+        'description': 'Run smart L2/L3 + SNMP discovery on Real Network (LLDP/MNDP, Bridge FDB, ARP, SNMP v2c, management ports) to identify device vendors, Wi-Fi APs, models, and physical port uplinks.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'cidrs': {'type': 'string', 'description': 'Optional comma-separated subnets to scan'},
+                'infra_only': {'type': 'boolean', 'default': True},
+            },
+            'additionalProperties': False,
+        },
+    },
 ]
 
 
@@ -754,6 +804,31 @@ class McpServer:
                 if isinstance(logs, list):
                     logs = logs[-max(1, min(500, limit)):]
                 return self._text_result({'router': node['name'], 'count': len(logs), 'logs': logs})
+
+            if name == 'real_network_topology':
+                if args.get('refresh'):
+                    self.lab.real.poll_now()
+                return self._text_result(self.lab.real.snapshot(strip_access=True))
+
+            if name == 'real_snmp_inspect':
+                res = self.lab.real.inspect_snmp_deep(
+                    slot=args.get('slot'),
+                    host=args.get('host'),
+                    community=args.get('community'),
+                    custom_oid=args.get('oid'),
+                )
+                return self._text_result(res)
+
+            if name == 'real_routeros_cli':
+                out = self.lab.real.run_cli(int(args['slot']), str(args.get('command') or ''))
+                return self._text_result({'slot': int(args['slot']), 'output': out})
+
+            if name == 'real_discover_network':
+                res = self.lab.real.scan_network({
+                    'cidrs': args.get('cidrs') or '',
+                    'infraOnly': bool(args.get('infra_only', True)),
+                })
+                return self._text_result(res)
 
             raise McpError(-32601, f'Unknown tool: {name}')
         except McpError:

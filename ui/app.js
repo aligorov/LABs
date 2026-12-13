@@ -59,10 +59,12 @@ let linkSnifferLoading = new Set();
 
 function tierOf(node) {
   const kind = kindOf(node);
+  const info = modelById(node.model);
+  const hwRole = node.modelInfo?.hardware?.role || info?.hardware?.role;
+  if (hwRole === 'ap' || node.liveMonitor?.wifi || /^(?:UNIFI-U\d|UNIFI-UAP|ELTEX-WEP|TPLINK-EAP)/i.test(node.model || '')) return 'wifi';
   if (kind !== 'router') return kind;
   const model = (node.model || '').toUpperCase();
   const name = (node.name || '').toUpperCase();
-  const info = modelById(node.model);
   if (info?.wifiRadios?.length || /(?:^|-)(?:HAP|CAP|WAP|AX2|AX3|CHATEAU|AUDIENCE)/.test(model)) return 'wifi';
   if (model.startsWith('CRS520') || name.includes('CRS520')) return 'core';
   if (model.startsWith('CCR') || name.includes('CCR')) return 'transit';
@@ -77,11 +79,11 @@ const inventoryGroups = [
   { id: 'transit', label: 'Транзит (CCR)', symbol: 'router', match: (n) => tierOf(n) === 'transit' },
   { id: 'zone', label: 'Зоны (CRS510)', symbol: 'router', match: (n) => tierOf(n) === 'zone' },
   { id: 'rack', label: 'Коммутаторы (CRS)', symbol: 'router', match: (n) => tierOf(n) === 'rack' },
-  { id: 'wifi', label: 'Wi-Fi / CAP (ax)', symbol: 'wifi', match: (n) => tierOf(n) === 'wifi' },
+  { id: 'wifi', label: 'Wi-Fi точки (UniFi / CAP)', symbol: 'wifi', match: (n) => tierOf(n) === 'wifi' },
   { id: 'isp', label: 'Провайдеры (ISP)', symbol: 'router', match: (n) => tierOf(n) === 'isp' },
-  { id: 'router', label: 'Другие CHR', symbol: 'router', match: (n) => kindOf(n) === 'router' && tierOf(n) === 'router' },
+  { id: 'router', label: 'Маршрутизаторы', symbol: 'router', match: (n) => kindOf(n) === 'router' && tierOf(n) === 'router' },
   { id: 'qemu', label: 'Сторонние ОС (QEMU)', symbol: 'router', match: (n) => kindOf(n) === 'qemu' },
-  { id: 'device', label: 'ELTEX / UniFi / TP-Link / СКС', symbol: 'switch', match: (n) => kindOf(n) === 'device' },
+  { id: 'device', label: 'ELTEX / UniFi / TP-Link / СКС', symbol: 'switch', match: (n) => kindOf(n) === 'device' && tierOf(n) !== 'wifi' },
   { id: 'switch', label: 'Коммутаторы', symbol: 'switch', match: (n) => kindOf(n) === 'switch' },
   { id: 'nat', label: 'Облака NAT', symbol: 'nat', match: (n) => kindOf(n) === 'nat' },
   { id: 'pc', label: 'Тестовые ПК', symbol: 'pc', match: (n) => kindOf(n) === 'pc' },
@@ -527,7 +529,7 @@ function renderInventory() {
           const issue = hasIssue(node);
           return `<li class="device-row ${nodeSelection.has(node.id) ? 'is-selected' : ''}">
             <button type="button" class="device-select" data-node="${node.id}" aria-haspopup="menu" aria-pressed="${nodeSelection.has(node.id)}">
-              <span class="node-icon ${kind} tier-${tier} ${node.role === 'Клиент' ? 'client' : ''}">${icon(kind)}</span>
+              <span class="node-icon ${kind} tier-${tier} ${node.role === 'Клиент' ? 'client' : ''}">${icon(tier === 'wifi' ? 'wifi' : kind)}</span>
               <span class="label"><strong>${escapeText(node.name)}</strong>${subtitle
                 ? `<small class="device-comment">${escapeText(subtitle)}</small>` : ''}</span>
               <i class="status-dot ${issue && node.status === 'running' ? 'warn' : node.status}" title="${escapeText(node.managementError || node.error || labels[node.status])}"></i>
@@ -983,9 +985,12 @@ function renderCardHtml(node, opts = {}) {
       : (isGhost ? `Все порты (${node.ports.length}п)` : `+${hiddenCount} свободных (${node.ports.length}п)`)}</button>`
     : '';
   const pos = displayPosition(node);
+  const wf = node.liveMonitor?.wifi;
   const realBadge = (workspaceScope === 'real' && node.liveMonitor)
     ? (node.liveMonitor.online
-      ? `🟢 ${node.liveMonitor.rttMs ?? 0}ms${node.liveMonitor.cpuLoad !== undefined ? ` · CPU ${node.liveMonitor.cpuLoad}%` : ''}${node.liveMonitor.temperature ? ` · ${node.liveMonitor.temperature}°C` : ''}`
+      ? (wf
+        ? `🟢 ${node.liveMonitor.rttMs ?? 0}ms · 📶 ${wf.clients ?? 0} кл.${wf.ssids?.[0] ? ` · ${wf.ssids[0]}` : ''}`
+        : `🟢 ${node.liveMonitor.rttMs ?? 0}ms${node.liveMonitor.cpuLoad !== undefined ? ` · CPU ${node.liveMonitor.cpuLoad}%` : ''}${node.liveMonitor.temperature ? ` · ${node.liveMonitor.temperature}°C` : ''}`)
       : '🔴 Offline')
     : (workspaceScope === 'real' ? (node.realAccess?.host ? `🔌 ${node.realAccess.host}` : '⚪ Без IP') : '');
   const l3Badge = realBadge || ((uiMode === 'design' && activeLayer === 'l3')
@@ -1313,6 +1318,10 @@ function renderRealAccessSection(node) {
       <button type="button" class="button confirm" data-save-real-access="${node.id}">Сохранить и опросить</button>
       ${['mikrotik-api', 'mikrotik-rest'].includes(proto) ? `<button type="button" class="button light" data-real-neighbors="${node.id}">📡 Соседи</button>` : ''}
     </div>
+    ${acc.host ? `<div class="action-pair" style="margin-top:6px">
+      <button type="button" class="button light" data-real-snmp-inspect="${node.id}" title="Глубокий опрос SNMP MIB (UniFi Wi-Fi, MikroTik, VLAN, порты)">🔍 SNMP-паспорт</button>
+      <button type="button" class="button light" data-real-ai-snmp="${node.id}" title="Запустить ИИ-разбор устройства по SNMP и телеметрии">🤖 ИИ-анализ SNMP</button>
+    </div>` : ''}
     <div id="real-neighbors-box" style="margin-top:6px"></div>
     <button type="button" class="button light details-action" data-clone-real-personal="${node.id}" style="margin-top:6px">Клонировать всю сеть в Мой граф</button>
   </div>`;
@@ -1347,8 +1356,15 @@ function renderRealDeviceDetails(root, node) {
   });
   const cli = cliState.get(node.id) || { cmd: '/ip/address/print', output: '', busy: false };
   const canCli = !!host && ['mikrotik-api', 'mikrotik-rest', 'mikrotik-ssh'].includes(proto);
+  const wf = mon?.wifi;
+  const wifiSection = wf ? `<div class="detail-section">
+    <h4>📡 Wi-Fi радио и SSID (${escapeText(wf.vendor || 'SNMP')})</h4>
+    <p class="form-note" style="color:#065f46;font-weight:600">📶 Клиентов: ${wf.clients ?? 0}${wf.ssids?.length ? ` · SSID: ${escapeText(wf.ssids.join(', '))}` : ''}${wf.channels?.length ? ` · Каналы: ${wf.channels.join(', ')}` : ''}</p>
+    ${mon.vlans?.length ? `<p class="form-note">Тегированные VLAN на точке: <code>${mon.vlans.join(', ')}</code></p>` : ''}
+    ${wf.radios?.length ? `<ul class="port-list" style="margin-top:4px">${wf.radios.map((r) => `<li><code>${escapeText(r.name)} (${escapeText(r.band)})</code><span>${r.clients} кл. · эфир ${r.cuPct}%</span></li>`).join('')}</ul>` : ''}
+  </div>` : (mon?.vlans?.length ? `<div class="detail-section"><h4>Активные VLAN (SNMP)</h4><p class="form-note"><code>${mon.vlans.join(', ')}</code></p></div>` : '');
   root.innerHTML = `<div class="details-banner">
-      <span class="detail-icon ${kindOf(node)}">${icon(kindOf(node) === 'device' ? (node.modelInfo?.hardware?.role === 'ap' ? 'wifi' : 'switch') : 'router')}</span>
+      <span class="detail-icon ${kindOf(node)}">${icon(tierOf(node) === 'wifi' ? 'wifi' : (kindOf(node) === 'device' ? 'switch' : 'router'))}</span>
       <div><h3>${escapeText(node.name)}</h3><p class="device-comment">${escapeText(subtitleOf(node))}</p></div>
     </div>
     <div class="details-status">
@@ -1361,6 +1377,7 @@ function renderRealDeviceDetails(root, node) {
       <button type="button" class="button light" data-real-copy="${escapeText(host)}">WinBox IP</button>
       <button type="button" class="button light" data-real-copy="ssh ${escapeText(acc.username || 'admin')}@${escapeText(host)}">SSH</button>
     </div>` : ''}
+    ${wifiSection}
     ${renderRealAccessSection(node)}
     ${canCli ? `<div class="detail-section">
       <h4>🖥 CLI-диагностика на железе</h4>

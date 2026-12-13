@@ -85,7 +85,7 @@ class Handler(BaseHTTPRequestHandler):
         # Mutating endpoints
         if path in ('/api/ai/chat', '/api/auth/password', '/api/auth/token', '/api/workspace/clone-from-shared', '/api/real/clone-to-personal') or path.startswith('/api/shares'):
             return 'viewer'
-        if path in ('/api/lab/start', '/api/lab/stop', '/api/nodes/power', '/api/lab/audit', '/api/lab/failover-test', '/api/ai/test', '/api/real/poll', '/api/real/cli', '/api/real/scan'):
+        if path in ('/api/lab/start', '/api/lab/stop', '/api/nodes/power', '/api/lab/audit', '/api/lab/failover-test', '/api/ai/test', '/api/real/poll', '/api/real/cli', '/api/real/scan', '/api/real/snmp-inspect'):
             return 'operator'
         if re.fullmatch(r'/api/nodes/\d+/(start|stop|console|terminal|credentials)', path):
             return 'operator'
@@ -539,6 +539,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/real/scan' and method == 'POST':
                 data = self.read_json(allow_empty=True)
                 self.json_reply(lab.real.scan_network(data))
+                return
+            if path == '/api/real/snmp-inspect' and method == 'POST':
+                data = self.read_json()
+                self.json_reply(lab.real.inspect_snmp_deep(
+                    slot=data.get('slot'), host=data.get('host'),
+                    community=data.get('community'), custom_oid=data.get('oid'),
+                ))
                 return
             if path == '/api/real/scan/apply' and method == 'POST':
                 data = self.read_json()

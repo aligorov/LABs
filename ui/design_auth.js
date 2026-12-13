@@ -570,6 +570,41 @@ $('#inspector')?.addEventListener('click', async (event) => {
     }
     return;
   }
+  const snmpInspBtn = event.target.closest('[data-real-snmp-inspect]');
+  if (snmpInspBtn) {
+    const slot = Number(snmpInspBtn.dataset.realSnmpInspect);
+    const box = $('#real-neighbors-box');
+    box.innerHTML = '<p class="form-note">⏳ Глубокий опрос SNMP v2c (System, Enterprise MIB, Wi-Fi, VLAN, порты)…</p>';
+    try {
+      const res = await api('/api/real/snmp-inspect', 'POST', { slot }, 15000);
+      if (!res.online) {
+        box.innerHTML = `<p class="failure">SNMP недоступен: ${escapeText(res.error || 'нет ответа UDP 161')}</p>`;
+        return;
+      }
+      const wfTxt = res.wifi ? `<div>📶 <strong>${escapeText(res.wifi.vendor)}</strong>: ${res.wifi.clients} кл.${res.wifi.ssids?.length ? ` · SSID: ${escapeText(res.wifi.ssids.join(', '))}` : ''}${res.wifi.channels?.length ? ` · Ch ${res.wifi.channels.join('/')}` : ''}</div>` : '';
+      const vlTxt = res.vlans?.length ? `<div>🏷 VLAN: <code>${res.vlans.join(', ')}</code></div>` : '';
+      box.innerHTML = `<div class="specs-box" style="display:block;line-height:1.5;font-size:11.5px">
+        <div><strong>Вендор (OID):</strong> ${escapeText(res.vendor)} <code>${escapeText(res.sysObjectId || '')}</code></div>
+        <div><strong>Описание:</strong> ${escapeText(res.sysDescr || '—')}</div>
+        <div><strong>Роль / Модель:</strong> ${escapeText(res.inferredRole)} → <code>${escapeText(res.recommendedModel || 'generic')}</code></div>
+        ${wfTxt}${vlTxt}
+      </div>`;
+    } catch (err) {
+      box.innerHTML = `<p class="failure">${escapeText(err.message)}</p>`;
+    }
+    return;
+  }
+  const aiSnmpBtn = event.target.closest('[data-real-ai-snmp]');
+  if (aiSnmpBtn) {
+    const slot = Number(aiSnmpBtn.dataset.realAiSnmp);
+    const nd = nodeById(slot);
+    $('#mcp-button')?.click();
+    const aiTab = $('#mcp-ai-tabs')?.querySelector('[data-mcp-tab="ai"]');
+    aiTab?.click();
+    const prompt = `Проанализируй по SNMP реальное устройство "${nd?.name || slot}" (slot=${slot}, IP=${nd?.realAccess?.host || ''}) через инструмент real_snmp_inspect: определи вендора, точную модель и роль (например Wi-Fi точка доступа UniFi), активные радиомодули, SSID, количество клиентов, тегированные VLAN, состояние портов и дай краткое инженерное резюме.`;
+    void sendAiPrompt(prompt);
+    return;
+  }
   const nbBtn = event.target.closest('[data-real-neighbors]');
   if (nbBtn) {
     const slot = Number(nbBtn.dataset.realNeighbors);

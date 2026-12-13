@@ -172,7 +172,10 @@ def snmp_v2_walk(host, port, community, base_oid, max_rows=64, timeout=2.0):
         for _ in range(max_rows):
             req_id += 1
             sock.sendto(_snmp_packet(community, 0xA1, req_id, [cur]), (host, port))
-            resp, _ = sock.recvfrom(8192)
+            try:
+                resp, _ = sock.recvfrom(8192)
+            except OSError:
+                break
             pairs = _snmp_parse_response(resp)
             if not pairs:
                 break
@@ -373,9 +376,9 @@ class RealNetworkManager:
                 else:
                     old = node.get('realAccess') or {}
                     acc = self._sanitize_access(data['realAccess'])
-                    if acc['password'] in (None, '********'):
+                    if acc['password'] in (None, '', '********'):
                         acc['password'] = old.get('password', '')
-                    if data['realAccess'].get('snmpCommunity') in (None, '********') and old.get('snmpCommunity'):
+                    if data['realAccess'].get('snmpCommunity') in (None, '', '********') and old.get('snmpCommunity'):
                         acc['snmpCommunity'] = old['snmpCommunity']
                     node['realAccess'] = acc
             try:
@@ -827,36 +830,51 @@ class RealNetworkManager:
             elif proto == 'snmp-v2c':
                 comm = acc.get('snmpCommunity') or 'public'
                 t0 = time.monotonic()
-                sys_info = snmp_v2_get(host, port, comm, ['1.3.6.1.2.1.1.5.0', '1.3.6.1.2.1.1.3.0', '1.3.6.1.2.1.1.1.0'], timeout=2.5)
+                sys_info = snmp_v2_get(
+                    host, port, comm,
+                    ['1.3.6.1.2.1.1.5.0', '1.3.6.1.2.1.1.3.0', '1.3.6.1.2.1.1.1.0', '1.3.6.1.2.1.1.2.0'],
+                    timeout=2.2,
+                )
                 out['rttMs'] = out['rttMs'] or round((time.monotonic() - t0) * 1000, 1)
                 if not sys_info:
                     raise RuntimeError('Нет ответа SNMP v2c (проверьте IP, UDP 161 и community)')
+                sys_oid = str(sys_info.get('1.3.6.1.2.1.1.2.0') or '')
+                sys_descr = str(sys_info.get('1.3.6.1.2.1.1.1.0') or '')
+                out['sysObjectId'] = sys_oid
                 ticks = sys_info.get('1.3.6.1.2.1.1.3.0')
                 if isinstance(ticks, int):
                     secs = ticks // 100
                     out['uptime'] = f'{secs // 86400}d {(secs % 86400) // 3600}h {(secs % 3600) // 60}m'
-                if sys_info.get('1.3.6.1.2.1.1.1.0'):
-                    out['boardName'] = str(sys_info['1.3.6.1.2.1.1.1.0'])[:80]
-                cpus = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.25.3.3.1.2', max_rows=16, timeout=1.5)
+                if sys_descr:
+                    parts_d = sys_descr.split()
+                    out['boardName'] = parts_d[0] if sys_oid.startswith('1.3.6.1.4.1.41112') and parts_d else sys_descr[:80]
+                    if sys_oid.startswith('1.3.6.1.4.1.41112') and len(parts_d) >= 2:
+                        out['version'] = parts_d[1]
+                cpus = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.25.3.3.1.2', max_rows=12, timeout=0.9)
                 cpu_vals = [v for v in cpus.values() if isinstance(v, int)]
                 if cpu_vals:
                     out['cpuLoad'] = round(sum(cpu_vals) / len(cpu_vals))
-                descrs = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.2', max_rows=64)
-                admins = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.7', max_rows=64)
-                opers = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.8', max_rows=64)
-                speeds = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.5', max_rows=64)
-                in_oct = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.10', max_rows=64)
-                out_oct = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.16', max_rows=64)
-                aliases = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.31.1.1.1.18', max_rows=64, timeout=1.5)
+                descrs = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.2', max_rows=48, timeout=1.2)
+                admins = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.7', max_rows=48, timeout=1.0)
+                opers = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.8', max_rows=48, timeout=1.0)
+                speeds = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.5', max_rows=48, timeout=1.0)
+                in_oct = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.10', max_rows=48, timeout=1.0)
+                out_oct = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.16', max_rows=48, timeout=1.0)
+                aliases = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.31.1.1.1.18', max_rows=32, timeout=0.8)
+                detected_vlans = set()
                 for idx, name in descrs.items():
                     if not name:
                         continue
+                    sname = str(name)
+                    m_vlan = re.search(r'\.(\d{1,4})$', sname)
+                    if m_vlan and 1 <= int(m_vlan.group(1)) <= 4094:
+                        detected_vlans.add(int(m_vlan.group(1)))
                     op = opers.get(idx)
                     adm = admins.get(idx)
                     sp = speeds.get(idx)
                     rx_b = in_oct.get(idx)
                     tx_b = out_oct.get(idx)
-                    out['ports'][str(name)] = {
+                    out['ports'][sname] = {
                         'up': op == 1,
                         'disabled': adm == 2,
                         'speedMbps': int(sp // 1000000) if isinstance(sp, int) and sp > 0 else None,
@@ -864,6 +882,40 @@ class RealNetworkManager:
                         'txBytes': int(tx_b) if isinstance(tx_b, int) else None,
                         'comment': str(aliases.get(idx) or ''),
                     }
+                if detected_vlans:
+                    out['vlans'] = sorted(detected_vlans)
+                # Ubiquiti UniFi Wi-Fi Radio & VAP SNMP MIB (1.3.6.1.4.1.41112.1.6.1)
+                if sys_oid.startswith('1.3.6.1.4.1.41112'):
+                    ubnt = snmp_v2_walk(host, port, comm, '1.3.6.1.4.1.41112.1.6.1', max_rows=80, timeout=1.0)
+                    if ubnt:
+                        radios = []
+                        for r_idx in ('1', '2', '3'):
+                            rname = ubnt.get(f'1.1.2.{r_idx}')
+                            if not rname:
+                                continue
+                            rmode = str(ubnt.get(f'1.1.3.{r_idx}') or '')
+                            band = '2.4 GHz' if 'g' in rmode else ('6 GHz' if '6' in rmode else '5 GHz')
+                            radios.append({
+                                'name': str(rname),
+                                'band': band,
+                                'cuPct': int(ubnt.get(f'1.1.6.{r_idx}') or 0),
+                                'clients': int(ubnt.get(f'1.1.9.{r_idx}') or 0),
+                            })
+                        ssids = []
+                        channels = []
+                        for k, v in ubnt.items():
+                            if k.startswith('2.1.6.') and isinstance(v, str) and v and not v.startswith('element-'):
+                                if v not in ssids:
+                                    ssids.append(v)
+                            elif k.startswith('2.1.4.') and isinstance(v, int) and v > 0 and v not in channels:
+                                channels.append(v)
+                        out['wifi'] = {
+                            'vendor': 'Ubiquiti UniFi',
+                            'clients': sum(r['clients'] for r in radios),
+                            'ssids': ssids,
+                            'channels': channels,
+                            'radios': radios,
+                        }
                 out['online'] = True
             else:
                 t0 = time.monotonic()
@@ -973,14 +1025,21 @@ class RealNetworkManager:
                 new_acc = None
                 if addr and HOST_RE.fullmatch(addr):
                     use_mt = vendor == 'mikrotik'
+                    def_comm = src_acc.get('snmpCommunity') or 'public'
+                    snmp_ok = False
+                    if not use_mt:
+                        try:
+                            snmp_ok = bool(snmp_v2_get(addr, 161, def_comm, ['1.3.6.1.2.1.1.2.0'], timeout=0.7))
+                        except Exception:
+                            snmp_ok = False
                     new_acc = {
-                        'protocol': src_acc.get('protocol', 'mikrotik-api') if use_mt else 'tcp-ping',
+                        'protocol': src_acc.get('protocol', 'mikrotik-api') if use_mt else ('snmp-v2c' if snmp_ok else 'tcp-ping'),
                         'host': addr,
-                        'port': src_acc.get('port', 8728) if use_mt else 80,
+                        'port': src_acc.get('port', 8728) if use_mt else (161 if snmp_ok else 80),
                         'useHttps': bool(src_acc.get('useHttps', False)) if use_mt else False,
                         'username': src_acc.get('username', 'admin'),
                         'password': src_acc.get('password', '') if use_mt else '',
-                        'snmpCommunity': src_acc.get('snmpCommunity', 'public'),
+                        'snmpCommunity': def_comm,
                         'pollEnabled': True,
                     }
                 slot = int(self.graph.get('next_id', 1))
@@ -1062,6 +1121,75 @@ class RealNetworkManager:
 
     def apply_discovered(self, items):
         return apply_discovered_topology(self, items)
+
+    def inspect_snmp_deep(self, slot=None, host=None, community=None, port=161, custom_oid=None):
+        """Deep SNMP v2c analysis of a real device (system, vendor MIBs, UniFi Wi-Fi, VLANs, interfaces, LLDP, custom OID)."""
+        target_host = (host or '').strip()
+        target_comm = (community or '').strip()
+        target_port = int(port or 161)
+        node_name = ''
+        if slot is not None:
+            with self.lock:
+                nd = next((n for n in self.graph['nodes'] if n['id'] == int(slot)), None)
+                if not nd:
+                    raise AuthError('Устройство не найдено в Реальной сети', 404)
+                node_name = nd['name']
+                acc = nd.get('realAccess') or {}
+                target_host = target_host or (acc.get('host') or '').strip()
+                target_comm = target_comm or (acc.get('snmpCommunity') or 'public')
+                if acc.get('protocol') == 'snmp-v2c' and acc.get('port'):
+                    target_port = int(acc['port'])
+        if not target_host:
+            raise AuthError('Укажите slot или IP-адрес (host) для SNMP-анализа')
+        target_comm = target_comm or 'public'
+
+        if custom_oid:
+            clean_oid = str(custom_oid).strip().strip('.')
+            walked = snmp_v2_walk(target_host, target_port, target_comm, clean_oid, max_rows=80, timeout=1.5)
+            if not walked:
+                walked = snmp_v2_get(target_host, target_port, target_comm, [clean_oid], timeout=1.5)
+            return {'host': target_host, 'node': node_name, 'oid': clean_oid, 'results': walked}
+
+        fake_node = {
+            'id': int(slot or 0),
+            'name': node_name or target_host,
+            'realAccess': {'protocol': 'snmp-v2c', 'host': target_host, 'port': target_port, 'snmpCommunity': target_comm},
+        }
+        probe = self._probe_device(fake_node)
+        sys_walk = snmp_v2_walk(target_host, target_port, target_comm, '1.3.6.1.2.1.1', max_rows=12, timeout=1.2)
+        sys_oid = str(sys_walk.get('2.0') or probe.get('sysObjectId') or '')
+        sys_descr = str(sys_walk.get('1.0') or probe.get('boardName') or '')
+        sys_name = str(sys_walk.get('5.0') or '')
+        enterprise_map = {
+            '1.3.6.1.4.1.41112': 'Ubiquiti UniFi',
+            '1.3.6.1.4.1.14988': 'MikroTik RouterOS',
+            '1.3.6.1.4.1.35265': 'Eltex',
+            '1.3.6.1.4.1.11863': 'TP-Link Omada / JetStream',
+            '1.3.6.1.4.1.9': 'Cisco',
+            '1.3.6.1.4.1.8072': 'Linux / Net-SNMP',
+        }
+        vendor_label = next((lbl for pref, lbl in enterprise_map.items() if sys_oid.startswith(pref)), 'Unknown / Generic')
+        kind, rec_model, _, _, rec_role, _ = match_device_model(sys_descr=sys_descr, platform=vendor_label)
+        lldp_rem = snmp_v2_walk(target_host, target_port, target_comm, '1.0.8802.1.1.2.1.4.1.1.9', max_rows=20, timeout=0.9)
+        return {
+            'host': target_host,
+            'node': node_name or sys_name or target_host,
+            'online': probe.get('online', False),
+            'error': probe.get('error'),
+            'sysName': sys_name,
+            'sysDescr': sys_descr,
+            'sysObjectId': sys_oid,
+            'vendor': vendor_label,
+            'inferredRole': rec_role,
+            'recommendedKind': kind,
+            'recommendedModel': rec_model,
+            'uptime': probe.get('uptime'),
+            'cpuLoad': probe.get('cpuLoad'),
+            'vlans': probe.get('vlans', []),
+            'wifi': probe.get('wifi'),
+            'lldpNeighbors': list(lldp_rem.values()) if lldp_rem else [],
+            'interfaces': probe.get('ports', {}),
+        }
 
     def _poll_loop(self):
         while not self._stop.wait(20):

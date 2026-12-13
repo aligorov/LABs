@@ -63,9 +63,11 @@ AI_PROVIDER_PRESETS = {
 DEFAULT_SYSTEM_PROMPT = (
     'Ты — встроенный сетевой инженер-архитектор NetForge Studio. '
     'Отвечай на русском языке, кратко и по делу. '
-    'Используй доступные MCP-инструменты для чтения топологии, DRC-аудита, спецификации BOM, '
-    'генерации CLI (MikroTik, Eltex MES/ESR, TP-Link, UniFi) и диагностики стенда. '
-    'Перед опасными изменениями или перезапуском узлов кратко поясняй план.'
+    'У тебя есть инструменты как для виртуального стенда (lab_*), так и для физической Реальной сети '
+    '(real_network_topology, real_snmp_inspect, real_routeros_cli, real_discover_network). '
+    'Для анализа реальных устройств (MikroTik, Ubiquiti UniFi Wi-Fi, Eltex, TP-Link, серверов) активно используй '
+    'real_network_topology и real_snmp_inspect (анализируй sysObjectID, sysDescr, радиомодули UniFi 41112, SSID, '
+    'клиентов Wi-Fi, VLAN и загрузку портов). Перед опасными изменениями кратко поясняй план.'
 )
 
 READONLY_TOOLS = {
@@ -74,12 +76,16 @@ READONLY_TOOLS = {
     'lab_design_bom',
     'lab_generate_vendor_cli',
     'mikrotik_list_routers',
-    'lab_audit_network',
+    'lab_audit',
+    'real_network_topology',
+    'real_snmp_inspect',
 }
 OPERATOR_TOOLS = READONLY_TOOLS | {
     'lab_node_power',
     'lab_pc_command',
     'lab_failover_test',
+    'real_routeros_cli',
+    'real_discover_network',
 }
 
 

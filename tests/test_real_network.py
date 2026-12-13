@@ -177,6 +177,47 @@ class RealNetworkTests(unittest.TestCase):
         lte_node = next(n for n in snap['nodes'] if n['name'] == 'MikroTik_lte')
         self.assertEqual(len(lte_node['ports']), 1)
 
+    def test_unifi_snmp_wifi_telemetry_and_deep_inspect(self):
+        self.real.add_node({
+            'name': 'Dom25',
+            'kind': 'device',
+            'model': 'unifi-u6-pro',
+            'realAccess': {'protocol': 'snmp-v2c', 'host': '192.168.254.110', 'port': 161, 'snmpCommunity': 'public', 'pollEnabled': False},
+        })
+        fake_get = {
+            '1.3.6.1.2.1.1.5.0': 'Dom25',
+            '1.3.6.1.2.1.1.3.0': 9690900,
+            '1.3.6.1.2.1.1.1.0': 'U6-Pro 8.8.16.20189',
+            '1.3.6.1.2.1.1.2.0': '1.3.6.1.4.1.41112',
+        }
+
+        def fake_walk(_h, _p, _c, base_oid, **_kw):
+            if base_oid == '1.3.6.1.2.1.1':
+                return {'1.0': 'U6-Pro 8.8.16.20189', '2.0': '1.3.6.1.4.1.41112', '5.0': 'Dom25'}
+            if base_oid == '1.3.6.1.2.1.2.2.1.2':
+                return {'2': 'eth0', '23': 'eth0.100'}
+            if base_oid == '1.3.6.1.2.1.2.2.1.8':
+                return {'2': 1, '23': 1}
+            if base_oid == '1.3.6.1.4.1.41112.1.6.1':
+                return {
+                    '1.1.2.1': 'wifi0', '1.1.3.1': 'ng', '1.1.6.1': 22, '1.1.9.1': 5,
+                    '1.1.2.2': 'wifi1', '1.1.3.2': 'na', '1.1.6.2': 13, '1.1.9.2': 3,
+                    '2.1.4.1': 11, '2.1.4.4': 36, '2.1.6.1': 'Dom25', '2.1.6.2': 'element-mesh',
+                }
+            return {}
+
+        with mock.patch.object(self.real, '_ping_rtt', return_value=(True, 0.8)), \
+             mock.patch('real_network.snmp_v2_get', return_value=fake_get), \
+             mock.patch('real_network.snmp_v2_walk', side_effect=fake_walk):
+            info = self.real.inspect_snmp_deep(slot=1)
+        self.assertTrue(info['online'])
+        self.assertEqual(info['vendor'], 'Ubiquiti UniFi')
+        self.assertEqual(info['inferredRole'], 'ap')
+        self.assertEqual(info['recommendedModel'], 'unifi-u6-pro')
+        self.assertEqual(info['vlans'], [100])
+        self.assertEqual(info['wifi']['clients'], 8)
+        self.assertEqual(info['wifi']['ssids'], ['Dom25'])
+
 
 if __name__ == '__main__':
     unittest.main()
