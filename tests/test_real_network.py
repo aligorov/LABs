@@ -220,21 +220,24 @@ class RealNetworkTests(unittest.TestCase):
         self.assertEqual(info['wifi']['ssids'], ['Dom25'])
 
     def test_camera_nas_ups_server_fingerprinting(self):
-        _, mid_cam, _, _, role_cam, _ = match_device_model(open_ports=[554, 80], mac='C0:56:E3:11:22:33')
+        _, mid_cam, ports_cam, _, role_cam, _ = match_device_model(open_ports=[554, 80], mac='C0:56:E3:11:22:33')
         self.assertEqual(mid_cam, 'infra-ipcam-poe')
         self.assertEqual(role_cam, 'camera')
+        self.assertEqual(len(ports_cam), 1)
 
-        _, mid_nas, _, _, role_nas, _ = match_device_model(open_ports=[5000, 445], mac='00:11:32:AA:BB:CC')
-        self.assertEqual(mid_nas, 'infra-nas-2u')
+        _, mid_nas, ports_nas, pnames_nas, role_nas, _ = match_device_model(open_ports=[5000, 445], mac='00:11:32:AA:BB:CC')
+        self.assertIsNone(mid_nas)
         self.assertEqual(role_nas, 'storage')
+        self.assertEqual(pnames_nas, {'1': 'eth0'})
 
         _, mid_ups, _, _, role_ups, _ = match_device_model(open_ports=[3493], sys_descr='APC Smart-UPS 3000')
         self.assertEqual(mid_ups, 'infra-ups-3000')
         self.assertEqual(role_ups, 'ups')
 
-        _, mid_pve, _, _, role_pve, _ = match_device_model(open_ports=[8006, 22])
-        self.assertEqual(mid_pve, 'infra-server-1u')
+        _, mid_pve, ports_pve, pnames_pve, role_pve, _ = match_device_model(open_ports=[8006, 22])
+        self.assertIsNone(mid_pve)
         self.assertEqual(role_pve, 'server')
+        self.assertEqual(pnames_pve, {'1': 'eth0'})
 
     def test_per_device_port_and_cpu_alerts(self):
         self.real.add_node({

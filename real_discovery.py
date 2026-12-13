@@ -142,24 +142,22 @@ def match_device_model(board='', platform='', sys_descr='', mac='', caps='', rem
             hw = prof.get('hardware') or {}
             return ('device', dmid, list(range(1, prof['ports'] + 1)), dict(prof['portNames']), hw.get('role', 'switch'), prof.get('vendor', 'infra'))
 
+    rif = extract_phys_port(remote_if) or 'eth0'
     if 8006 in open_ports or 'proxmox' in b_low or 'pve' in b_low:
-        prof = DESIGN_MODELS['infra-server-1u']
-        return ('device', 'infra-server-1u', list(range(1, prof['ports'] + 1)), dict(prof['portNames']), 'server', 'proxmox')
+        return ('device', None, [1], {'1': rif}, 'server', 'proxmox')
 
     if any(p in open_ports for p in (554, 8000, 37777)) or oui_vendor in ('hikvision', 'dahua', 'axis', 'reolink') or any(k in b_low for k in ('hikvision', 'dahua', 'onvif', 'ipcam', 'camera', 'reolink', 'axis', 'nvr')):
         prof = DESIGN_MODELS['infra-ipcam-poe']
         return ('device', 'infra-ipcam-poe', list(range(1, prof['ports'] + 1)), dict(prof['portNames']), 'camera', oui_vendor or 'onvif')
 
     if 5000 in open_ports or oui_vendor in ('synology', 'qnap') or any(k in b_low for k in ('synology', 'qnap', 'truenas', 'nas')):
-        prof = DESIGN_MODELS['infra-nas-2u']
-        return ('device', 'infra-nas-2u', list(range(1, prof['ports'] + 1)), dict(prof['portNames']), 'storage', oui_vendor or 'nas')
+        return ('device', None, [1], {'1': rif}, 'storage', oui_vendor or 'nas')
 
     if 3493 in open_ports or any(k in b_low for k in ('apc', 'eaton', 'cyberpower', 'ups', 'nut ')):
         prof = DESIGN_MODELS['infra-ups-3000']
         return ('device', 'infra-ups-3000', list(range(1, prof['ports'] + 1)), dict(prof['portNames']), 'ups', oui_vendor or 'ups')
 
-    # 3. Role-based smart fallback (never 8 fake ports for single-port APs/CPEs!)
-    rif = extract_phys_port(remote_if) or 'eth0'
+    # 3. Role-based smart fallback (never fake IPMI/SFP/8-port placeholders!)
     caps_low = (caps or '').lower()
     if 'wlan-ap' in caps_low or oui_vendor == 'unifi':
         dmid = 'unifi-uap-ac-lr'
@@ -171,8 +169,8 @@ def match_device_model(board='', platform='', sys_descr='', mac='', caps='', rem
         return ('router', 'RBLHGGR' if rif == 'ether1' and 'router' in caps_low and not board else 'hEX-RB750Gr3',
                 [1, 2, 3, 4, 5], {str(i): f'ether{i}' for i in range(1, 6)}, 'router', 'mikrotik')
     if oui_vendor in ('proxmox', 'kvm', 'raspberrypi') or 22 in open_ports or 445 in open_ports or 8123 in open_ports or 8080 in open_ports:
-        return ('device', 'infra-server-1u', [1, 2], {'1': rif or 'eth0', '2': 'eth1'}, 'server', oui_vendor or 'linux')
-    return ('device', None, [1, 2], {'1': rif or 'eth0', '2': 'eth1'}, 'host', oui_vendor or 'infra')
+        return ('device', None, [1], {'1': rif}, 'server', oui_vendor or 'linux')
+    return ('device', None, [1], {'1': rif}, 'host', oui_vendor or 'infra')
 
 
 def sync_node_ports_from_live_ifaces(node, live_ports_dict):
