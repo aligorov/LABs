@@ -418,6 +418,7 @@ function render() {
   }
 
   renderConfigurationControls();
+  if (typeof refreshVlanXraySelect === 'function') refreshVlanXraySelect();
   renderInventory();
   renderCanvas();
   renderDetails();
@@ -744,9 +745,43 @@ function renderCables() {
   const xrayClass = (lid) => {
     if (!vlanXrayId) return '';
     const hit = xrayMap.get(lid);
-    if (!hit) return 'vlan-dim';
-    if (hit.mismatch) return 'audit-error';
-    return (hit.aMode === 'tagged' || hit.bMode === 'tagged') ? 'vlan-tagged' : 'vlan-untagged';
+    if (hit) {
+      if (hit.mismatch) return 'audit-error';
+      return (hit.aMode === 'tagged' || hit.bMode === 'tagged') ? 'vlan-tagged' : 'vlan-untagged';
+    }
+    const lnk = lab.links.find((l) => l.id === lid);
+    if (lnk) {
+      const vid = Number(vlanXrayId);
+      const na = nodeById(lnk.a[0]), nb = nodeById(lnk.b[0]);
+      const matchSpec = (s) => String(s || '').split(',').some((p) => Number(p.trim()) === vid);
+      const pa = na?.portPlan?.[String(lnk.a[1])], pb = nb?.portPlan?.[String(lnk.b[1])];
+      const inPort = (pe) => pe && (Number(pe.pvid) === vid || (pe.vlans || []).map(Number).includes(vid));
+      const inCmt = (n) => new RegExp(`VLAN\\s+${vid}\\b`, 'i').test(n?.comment || '');
+      if (matchSpec(lnk.vlans) || inPort(pa) || inPort(pb) || inCmt(na) || inCmt(nb)) return 'vlan-tagged';
+    }
+    return 'vlan-dim';
+  };
+
+  const inferSpeedTag = (link) => {
+    if (link.speedMbps) return link.speedMbps >= 1000 ? `${link.speedMbps / 1000}G` : `${link.speedMbps}M`;
+    const pa = portName(nodeById(link.a[0]), link.a[1]).toLowerCase();
+    const pb = portName(nodeById(link.b[0]), link.b[1]).toLowerCase();
+    const pair = `${pa} ${pb}`;
+    if (pair.includes('qsfp28')) return '100G';
+    if (pair.includes('qsfp') || pair.includes('fo1/')) return '40G';
+    if (pair.includes('sfp28')) return '25G';
+    if (pair.includes('sfp-sfpplus') || pair.includes('sfp+') || pair.includes('te1/')) return '10G';
+    return '';
+  };
+
+  const inferMediaCls = (link, spTag) => {
+    if (uiMode !== 'design') return '';
+    if (activeLayer === 'l2') return link.lag ? 'media-dac' : (link.vlans ? 'media-fiber-sm' : '');
+    if (activeLayer === 'l3') return '';
+    if (link.media && link.media !== 'auto') return `media-${link.media}`;
+    if (spTag === '100G' || spTag === '40G') return 'media-dac';
+    if (spTag === '25G' || spTag === '10G') return 'media-fiber-sm';
+    return 'media-copper';
   };
 
   const singleSvg = singleLinks.map((link) => {
@@ -757,7 +792,8 @@ function renderCables() {
     const imp = (link.delayMs || link.jitterMs || link.lossPct) ? 'impaired' : '';
     const aud = auditMismatchLinkIds.has(link.id) ? 'audit-error' : '';
     const xcls = xrayClass(link.id);
-    const mediaCls = (uiMode === 'design' && link.media && link.media !== 'auto') ? `media-${link.media}` : '';
+    const spTag = inferSpeedTag(link);
+    const mediaCls = inferMediaCls(link, spTag);
     const pathCls = pathTrace?.linkIds?.has(link.id) ? 'path-hit' : '';
     const stateCls = link.disabled ? 'disabled' : (linkUp(link) ? 'running' : '');
     let cadLabel = '';
@@ -766,8 +802,7 @@ function renderCables() {
     if (uiMode === 'design') {
       let txt = '';
       if (activeLayer === 'l1') {
-        const sp = link.speedMbps ? (link.speedMbps >= 1000 ? `${link.speedMbps / 1000}G` : `${link.speedMbps}M`) : '';
-        txt = [link.label, sp, link.lengthM ? `${link.lengthM}м` : ''].filter(Boolean).join('·');
+        txt = [link.label, spTag, link.lengthM ? `${link.lengthM}м` : ''].filter(Boolean).join('·');
       } else if (activeLayer === 'l2') {
         txt = [link.lag, link.vlans ? `V:${link.vlans}` : ''].filter(Boolean).join('·');
       }
@@ -798,17 +833,22 @@ function renderCables() {
     const allDisabled = list.every((l) => l.disabled);
     const anyImpaired = list.some((l) => l.delayMs || l.jitterMs || l.lossPct);
     const anyAuditErr = list.some((l) => auditMismatchLinkIds.has(l.id));
-    const xcls = vlanXrayId ? (list.some((l) => xrayMap.has(l.id)) ? 'vlan-tagged' : 'vlan-dim') : '';
+    const xcls = vlanXrayId ? (list.some((l) => xrayClass(l.id) !== 'vlan-dim') ? 'vlan-tagged' : 'vlan-dim') : '';
+    const spTag = inferSpeedTag(rep);
+    const mediaCls = inferMediaCls(rep, spTag);
     const stateCls = allDisabled ? 'disabled' : (anyUp ? 'running' : '');
     const idsStr = list.map((l) => l.id).join(',');
     const midX = Math.round((aPt.x + bPt.x) / 2);
     const midY = Math.round((aPt.y + bPt.y) / 2);
-    const badge = list.length > 1
-      ? `<g class="cable-bundle-badge" transform="translate(${midX},${midY})"><rect x="-15" y="-9" width="30" height="18"></rect><text>×${list.length}</text></g>`
+    const badgeTxt = uiMode === 'design' && activeLayer === 'l2' && list.length > 1
+      ? `LAG×${list.length}`
+      : (uiMode === 'design' && activeLayer === 'l1' && spTag && list.length > 1 ? `${spTag}×${list.length}` : (list.length > 1 ? `×${list.length}` : ''));
+    const badge = badgeTxt
+      ? `<g class="cable-bundle-badge" transform="translate(${midX},${midY})"><rect x="${-Math.max(15, badgeTxt.length * 4 + 6)}" y="-9" width="${Math.max(30, badgeTxt.length * 8 + 12)}" height="18"></rect><text>${escapeText(badgeTxt)}</text></g>`
       : '';
     return `<path class="cable" data-link="${rep.id}" d="${path}" tabindex="0" role="button"
              aria-label="Связка (${list.length})"></path>
-      <path class="cable-visible bundle ${list.some((l) => selectionIs('link', l.id)) ? 'selected' : ''} ${stateCls} ${anyImpaired ? 'impaired' : ''} ${anyAuditErr ? 'audit-error' : ''} ${xcls}"
+      <path class="cable-visible bundle ${list.some((l) => selectionIs('link', l.id)) ? 'selected' : ''} ${stateCls} ${mediaCls} ${anyImpaired ? 'impaired' : ''} ${anyAuditErr ? 'audit-error' : ''} ${xcls}"
             data-link-visible="${rep.id}" data-bundle-links="${idsStr}" d="${path}" aria-hidden="true"></path>${badge}`;
   }).join('');
 
@@ -856,14 +896,18 @@ function renderCardHtml(node, opts = {}) {
       : (isGhost ? `Все порты (${node.ports.length}п)` : `+${hiddenCount} свободных (${node.ports.length}п)`)}</button>`
     : '';
   const pos = displayPosition(node);
-  return `<article class="card ${isGhost ? 'ghost' : ''} ${client} tier-${tier} kind-${kind} ${issue ? 'has-issue' : ''} ${nodeSelection.has(node.id) ? 'selected' : ''} ${pathTrace?.nodeIds?.has(node.id) ? 'path-hit' : ''}" data-card="${node.id}"
+  const l3Badge = (uiMode === 'design' && activeLayer === 'l3')
+    ? (node.mgmtIp || node.gateway || node.network?.address || (tier === 'core' ? 'L3 Core / VRRP' : ''))
+    : '';
+  const l3Dim = (uiMode === 'design' && activeLayer === 'l3' && kind === 'switch') ? 'is-dimmed' : '';
+  return `<article class="card ${isGhost ? 'ghost' : ''} ${client} tier-${tier} kind-${kind} ${issue ? 'has-issue' : ''} ${l3Dim} ${nodeSelection.has(node.id) ? 'selected' : ''} ${pathTrace?.nodeIds?.has(node.id) ? 'path-hit' : ''}" data-card="${node.id}"
                   style="top:${pos.y}px;left:${pos.x}px">
     ${quickBar}
     <button class="card-head" data-id="${node.id}" aria-label="${escapeText(node.name)}, ${labels[node.status]}" aria-haspopup="menu" aria-pressed="${nodeSelection.has(node.id)}">
       <span class="node-icon ${kind} tier-${tier} ${client}">${icon(cardIconName)}</span>
       <span class="card-title-wrap">
         <span class="title">${escapeText(node.name)}</span>
-        <span class="model-badge">${escapeText(modelLabel)}</span>
+        <span class="model-badge">${escapeText(l3Badge || modelLabel)}</span>
       </span>
       <i class="status-dot ${issue && node.status === 'running' ? 'warn' : node.status}" title="${escapeText(node.managementError || node.error || labels[node.status])}"></i>
     </button>

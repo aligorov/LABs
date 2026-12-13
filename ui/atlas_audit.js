@@ -763,12 +763,48 @@ $('#audit-body')?.addEventListener('click', async (event) => {
 
 // ==================== VLAN X-Ray, Audit Auto-Fix, Snapshots, Config Diff, Notes & Undo ====================
 
+function collectKnownVlans() {
+  const vids = new Set(Object.keys(auditReport?.vlanXray || {}).map(Number).filter(Boolean));
+  const addSpec = (spec) => {
+    for (const part of String(spec || '').split(',')) {
+      const s = part.trim();
+      if (/^\d+$/.test(s)) {
+        const n = Number(s);
+        if (n >= 1 && n <= 4094) vids.add(n);
+      } else {
+        const m = s.match(/^(\d+)-(\d+)$/);
+        if (m) {
+          const lo = Number(m[1]), hi = Number(m[2]);
+          if (lo >= 1 && hi <= 4094 && hi - lo <= 32) {
+            for (let k = lo; k <= hi; k += 1) vids.add(k);
+          }
+        }
+      }
+    }
+  };
+  for (const l of (lab.links || [])) if (l.vlans) addSpec(l.vlans);
+  for (const n of (lab.nodes || [])) {
+    if (n.mgmtVlan) vids.add(Number(n.mgmtVlan));
+    for (const v of (n.vlans || [])) if (v.id) vids.add(Number(v.id));
+    for (const pe of Object.values(n.portPlan || {})) {
+      if (pe?.pvid) vids.add(Number(pe.pvid));
+      if (pe?.vlans) addSpec(pe.vlans);
+    }
+    const cm = String(n.comment || '').matchAll(/VLAN\s+(\d{1,4})/gi);
+    for (const match of cm) {
+      const v = Number(match[1]);
+      if (v >= 1 && v <= 4094) vids.add(v);
+    }
+  }
+  return [...vids].sort((a, b) => a - b).map(String);
+}
+
 function refreshVlanXraySelect() {
   const sel = $('#vlan-xray-select');
   if (!sel) return;
   const cur = sel.value;
-  const vlans = Object.keys(auditReport?.vlanXray || {}).sort((a, b) => Number(a) - Number(b));
-  sel.innerHTML = `<option value="">VLAN: все</option>` +
+  const vlans = collectKnownVlans();
+  sel.innerHTML = `<option value="">VLAN: все (${vlans.length})</option>` +
     vlans.map((v) => `<option value="${escapeText(v)}" ${cur === v ? 'selected' : ''}>VLAN ${escapeText(v)}</option>`).join('');
   sel.classList.toggle('is-active', Boolean(sel.value));
 }
