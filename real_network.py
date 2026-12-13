@@ -22,6 +22,15 @@ from design_engine import (
     validate_design_node_fields,
 )
 from models_catalog import MIKROTIK_MODELS, VENDOR_MODELS
+from real_discovery import (
+    apply_discovered_topology,
+    connect_exact_ports,
+    extract_phys_port,
+    find_matching_node,
+    match_device_model,
+    scan_real_network,
+    sync_node_ports_from_live_ifaces,
+)
 
 ACCESS_PROTOCOLS = ('mikrotik-api', 'mikrotik-rest', 'mikrotik-ssh', 'snmp-v2c', 'tcp-ping')
 HOST_RE = re.compile(r'^[A-Za-z0-9._:-]{1,128}$')
@@ -940,68 +949,80 @@ class RealNetworkManager:
         return json.dumps(res, ensure_ascii=False, indent=2)[:12000]
 
     def add_neighbor_node(self, src_slot, nb):
+        new_slot_to_poll = None
         with self.lock:
             src = next((n for n in self.graph['nodes'] if n['id'] == src_slot), None)
             if not src:
                 raise AuthError('Исходное устройство не найдено', 404)
             addr = str(nb.get('address') or '').strip()
+            mac = str(nb.get('mac') or '').strip().upper()
             ident = str(nb.get('identity') or addr or 'NEIGHBOR').strip()[:32]
             board = str(nb.get('board') or '')
-            local_if = str(nb.get('interface') or '').strip()
-            remote_if = str(nb.get('interfaceName') or '').strip()
-            existing = next((n for n in self.graph['nodes'] if (addr and (n.get('realAccess') or {}).get('host') == addr) or n.get('name') == ident), None)
+            platform = str(nb.get('platform') or '')
+            sys_descr = str(nb.get('sysDescr') or '')
+            caps = str(nb.get('caps') or '')
+            local_if = extract_phys_port(nb.get('localPhysPort') or nb.get('interface') or '')
+            remote_if = extract_phys_port(nb.get('remotePhysPort') or nb.get('interfaceName') or '')
+
+            kind, model_id, ports, pnames, _role, vendor = match_device_model(
+                board=board, platform=platform, sys_descr=sys_descr, mac=mac, caps=caps, remote_if=remote_if,
+            )
+            existing = find_matching_node(self.graph, self.live, address=addr, mac=mac, identity=ident)
             if not existing:
-                model_id = next((mid for mid in MIKROTIK_MODELS if mid != 'CHR' and mid.lower() in board.lower()), None)
                 src_acc = src.get('realAccess') or {}
                 new_acc = None
                 if addr and HOST_RE.fullmatch(addr):
+                    use_mt = vendor == 'mikrotik'
                     new_acc = {
-                        'protocol': src_acc.get('protocol', 'mikrotik-api'),
+                        'protocol': src_acc.get('protocol', 'mikrotik-api') if use_mt else 'tcp-ping',
                         'host': addr,
-                        'port': src_acc.get('port', 8728),
-                        'useHttps': bool(src_acc.get('useHttps', False)),
+                        'port': src_acc.get('port', 8728) if use_mt else 80,
+                        'useHttps': bool(src_acc.get('useHttps', False)) if use_mt else False,
                         'username': src_acc.get('username', 'admin'),
-                        'password': src_acc.get('password', ''),
+                        'password': src_acc.get('password', '') if use_mt else '',
                         'snmpCommunity': src_acc.get('snmpCommunity', 'public'),
                         'pollEnabled': True,
                     }
-                prof = MIKROTIK_MODELS.get(model_id)
-                ports_cnt = prof['ports'] if prof else 8
                 slot = int(self.graph.get('next_id', 1))
                 while any(n['id'] == slot for n in self.graph['nodes']):
                     slot += 1
                 existing = {
                     'id': slot,
                     'name': ident,
-                    'kind': 'router' if model_id else 'device',
-                    'ports': list(range(1, ports_cnt + 1)),
-                    'x': min(16000, int(src.get('x', 200)) + 280),
-                    'y': min(16000, int(src.get('y', 200)) + (len(self.graph['nodes']) % 4) * 110),
+                    'kind': kind,
+                    'ports': ports,
+                    'portNames': pnames,
+                    'x': min(16000, int(src.get('x', 200)) + 320),
+                    'y': min(16000, int(src.get('y', 200)) + (len(self.graph['nodes']) % 5) * 115),
                 }
                 if model_id:
                     existing['model'] = model_id
-                    if prof.get('portNames'):
-                        existing['portNames'] = dict(prof['portNames'])
+                if mac:
+                    existing['mac'] = mac
                 if new_acc:
                     existing['realAccess'] = new_acc
+                    new_slot_to_poll = slot
                 self.graph['nodes'].append(existing)
                 self.graph['next_id'] = slot + 1
-            # Auto-link if ports can be matched and are free
-            def _find_free_port(nd, hint_name):
-                pnames = nd.get('portNames') or {}
-                used = {l['a'][1] for l in self.graph['links'] if l['a'][0] == nd['id']} | {l['b'][1] for l in self.graph['links'] if l['b'][0] == nd['id']}
-                if hint_name:
-                    for p in nd.get('ports', []):
-                        pn = pnames.get(str(p), f'ether{p}')
-                        if pn == hint_name and p not in used:
-                            return p
-                return next((p for p in nd.get('ports', []) if p not in used), None)
+            else:
+                if model_id and not existing.get('model'):
+                    existing['model'] = model_id
+                    existing['kind'] = kind
+                    existing['ports'] = ports
+                    existing['portNames'] = pnames
+                if mac and not existing.get('mac'):
+                    existing['mac'] = mac
 
-            pa = _find_free_port(src, local_if)
-            pb = _find_free_port(existing, remote_if)
-            if pa and pb and src['id'] != existing['id']:
-                self.graph['links'].append({'id': secrets.token_hex(6), 'a': [src['id'], pa], 'b': [existing['id'], pb]})
+            connect_exact_ports(self.graph, src, existing, local_if, remote_if)
             self._save_locked()
+        if new_slot_to_poll is not None:
+            self.poll_now(new_slot_to_poll)
+            with self.lock:
+                nd = next((n for n in self.graph['nodes'] if n['id'] == new_slot_to_poll), None)
+                mon = self.live.get(new_slot_to_poll)
+                if nd and mon and mon.get('online') and mon.get('ports') and not nd.get('model'):
+                    if sync_node_ports_from_live_ifaces(nd, mon['ports']):
+                        self._save_locked()
         return self.snapshot()
 
     def discover_neighbors(self, slot):
@@ -1022,15 +1043,25 @@ class RealNetworkManager:
         return [
             {
                 'identity': item.get('identity', ''),
-                'address': item.get('address', ''),
+                'address': item.get('address4') or item.get('address', ''),
                 'interface': item.get('interface', ''),
+                'localPhysPort': extract_phys_port(item.get('interface', '')),
                 'interfaceName': item.get('interface-name', ''),
+                'remotePhysPort': extract_phys_port(item.get('interface-name', '')),
                 'platform': item.get('platform', ''),
                 'board': item.get('board', ''),
+                'sysDescr': item.get('system-description', ''),
+                'caps': item.get('system-caps-enabled') or item.get('system-caps', ''),
                 'mac': item.get('mac-address', ''),
             }
             for item in raw
         ]
+
+    def scan_network(self, options=None):
+        return scan_real_network(self, options)
+
+    def apply_discovered(self, items):
+        return apply_discovered_topology(self, items)
 
     def _poll_loop(self):
         while not self._stop.wait(20):

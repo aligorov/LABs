@@ -10,6 +10,7 @@ if str(ROOT) not in sys.path:
 
 from auth_notify import NotificationManager
 from lab_store import LabStore
+from real_discovery import extract_phys_port, match_device_model
 from real_network import RealNetworkManager, _ber_oid, _decode_oid, _snmp_packet
 
 
@@ -132,6 +133,49 @@ class RealNetworkTests(unittest.TestCase):
         self.assertEqual(len(snap_nb['nodes']), 2)
         self.assertEqual(len(snap_nb['links']), 1)
         self.assertEqual(snap_nb['nodes'][1]['realAccess']['host'], '10.10.10.2')
+
+    def test_exact_port_parsing_models_and_shared_l2_port_hub(self):
+        self.assertEqual(extract_phys_port('ether3,bridge'), 'ether3')
+        self.assertEqual(extract_phys_port('bridge1/ether1'), 'ether1')
+        self.assertEqual(extract_phys_port('vlan20,sfp-sfpplus1,br-core'), 'sfp-sfpplus1')
+
+        _, mid_lhg, ports_lhg, _, _, _ = match_device_model(board='RBLHGGR', platform='MikroTik')
+        self.assertEqual(mid_lhg, 'RBLHGGR')
+        self.assertEqual(len(ports_lhg), 1)
+
+        _, mid_u6, ports_u6, _, _, _ = match_device_model(platform='U6-Pro,', remote_if='eth0')
+        self.assertEqual(mid_u6, 'unifi-u6-pro')
+        self.assertEqual(len(ports_u6), 1)
+
+        self.real.add_node({
+            'name': 'RB5009-1',
+            'kind': 'router',
+            'model': 'RB5009UG+S+',
+            'realAccess': {'protocol': 'tcp-ping', 'host': '192.168.254.2', 'pollEnabled': False},
+        })
+        with mock.patch.object(self.real, 'poll_now', side_effect=lambda *a, **k: self.real.snapshot()):
+            self.real.add_neighbor_node(1, {
+                'identity': 'MikroTik_lte',
+                'address': '192.168.254.1',
+                'interface': 'ether3,bridge',
+                'interfaceName': 'ether1',
+                'board': 'RBLHGGR',
+                'platform': 'MikroTik',
+            })
+            snap = self.real.add_neighbor_node(1, {
+                'identity': 'Dom25',
+                'address': '192.168.254.110',
+                'interface': 'ether3,bridge',
+                'interfaceName': 'eth0',
+                'platform': 'U6-Pro,',
+            })
+        rb5009_links = [l for l in snap['links'] if l['a'][0] == 1 or l['b'][0] == 1]
+        self.assertEqual(len(rb5009_links), 1)
+        ep = rb5009_links[0]['a'] if rb5009_links[0]['a'][0] == 1 else rb5009_links[0]['b']
+        # Port 3 (ether3) must be used on RB5009-1 — NOT port 1 (ether1)!
+        self.assertEqual(ep[1], 3)
+        lte_node = next(n for n in snap['nodes'] if n['name'] == 'MikroTik_lte')
+        self.assertEqual(len(lte_node['ports']), 1)
 
 
 if __name__ == '__main__':

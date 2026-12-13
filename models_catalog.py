@@ -379,6 +379,41 @@ MIKROTIK_MODELS = {
         default_ram=128,
         wifi_radios=['wifi1 (2.4GHz)', 'wifi2 (5GHz)', 'wifi3 (5GHz backhaul)'],
     ),
+    'RB960PGS': _model(
+        'RB960PGS',
+        'hEX PoE (RB960PGS · 5×1G PoE + SFP)',
+        'hEX-PoE-',
+        ['ether1', 'ether2', 'ether3', 'ether4', 'ether5', 'sfp1'],
+        '6 портов: ether1 (PoE-in 1G) + ether2..5 (PoE-out 1G) + sfp1 (1G SFP). Компактный PoE-роутер/коммутатор.',
+        {'realPorts': '5×1G (4×PoE-out) + 1×SFP', 'switchChip': 'QCA8337', 'l3hw': False, 'mlag': False},
+    ),
+    'RBLHGGR': _model(
+        'RBLHGGR',
+        'LHG LTE / RBLHGGR (Уличный LTE-модем · 1п)',
+        'LHG-LTE-',
+        ['ether1'],
+        '1 порт ether1 (1G PoE-in) + встроенный LTE-модем и направленная антенна 17 dBi.',
+        {'realPorts': '1×1G + LTE', 'switchChip': 'CPU Direct', 'l3hw': False, 'mlag': False},
+    ),
+    'RB3011UiAS': _model(
+        'RB3011UiAS',
+        'RB3011UiAS-RM (Маршрутизатор · 10×1G + SFP)',
+        'RB3011-',
+        [*[f'ether{i}' for i in range(1, 11)], 'sfp1'],
+        '11 портов: 10×1G (2×QCA8337) + 1×SFP (1G).',
+        {'realPorts': '10×1G + 1×SFP', 'switchChip': '2×QCA8337', 'l3hw': False, 'mlag': False},
+    ),
+    'cAP-ac': _model(
+        'cAP-ac',
+        'cAP ac (Точка доступа · 2×1G)',
+        'cAP-ac-',
+        ['ether1', 'ether2'],
+        '2 порта (ether1 PoE-in + ether2 PoE-out) + Dual-Band Wi-Fi 5.',
+        {'realPorts': '2×1G + Wi-Fi 5', 'switchChip': 'IPQ-4018', 'l3hw': False, 'mlag': False, 'wifi': 'ac'},
+        category='Wi-Fi 6 / 5G (CAPsMAN)',
+        default_ram=128,
+        wifi_radios=['wlan1 (2.4GHz)', 'wlan2 (5GHz)'],
+    ),
 
     # --- Arbitrary Virtual CHR ---
     'CHR': {

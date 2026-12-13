@@ -65,6 +65,7 @@
       <span id="lab-health-pill" class="health-pill" title="Состояние стенда"></span>
     </div>
     <div class="top-actions">
+      <button id="real-scan-btn" class="button secondary real-only" title="Авто-обнаружение устройств и построение точной L2/L3 карты портов (LLDP/MNDP, Bridge MAC, ARP, CIDR)"><svg><use href="#i-network"></use></svg>Сканировать сеть</button>
       <button id="real-poll-btn" class="button primary real-only" title="Опросить реальные устройства (RouterOS API / REST / SSH / SNMP / Ping)"><svg><use href="#i-play"></use></svg>Опросить сеть</button>
       <button id="drc-button" class="button secondary design-only" title="Статический инженерный аудит проекта: порты, PoE, юниты 42U, VLAN и SPOF"><svg><use href="#i-check"></use></svg>DRC-аудит</button>
       <button id="bom-button" class="button secondary design-only" title="Спецификация оборудования (BOM), трансиверы/DAC, кабельный журнал (CSV) и IP-план"><svg><use href="#i-archive"></use></svg>Спецификация</button>
@@ -948,6 +949,38 @@
       </div>
     </header>
     <div class="modal-scroll" id="guest-comments-body"></div>
+  </dialog>
+
+  <dialog id="real-scan-dialog" class="wide-dialog" aria-labelledby="real-scan-title">
+    <header class="configuration-header">
+      <h2 id="real-scan-title">🔍 Сканирование сети и авто-построение топологии портов</h2>
+      <div class="configuration-actions">
+        <button id="apply-real-scan-btn" type="button" class="button confirm" hidden>Импортировать и связать</button>
+        <form method="dialog"><button class="button light">Закрыть</button></form>
+      </div>
+    </header>
+    <div class="modal-scroll" style="padding:14px 18px">
+      <form id="real-scan-form" style="display:grid;grid-template-columns:2fr 1fr 1fr 1fr auto;gap:10px;align-items:end;margin-bottom:12px">
+        <label style="font-size:12px">Подсети CIDR (необязательно — LLDP/ARP работает сразу)
+          <input id="scan-cidrs" placeholder="Например: 192.168.254.0/24" autocomplete="off">
+        </label>
+        <label style="font-size:12px">Логин API/SSH
+          <input id="scan-user" placeholder="авто с карты" autocomplete="off">
+        </label>
+        <label style="font-size:12px">Пароль
+          <input id="scan-pass" type="password" placeholder="авто с карты" autocomplete="new-password">
+        </label>
+        <label style="font-size:12px">SNMP Community
+          <input id="scan-comm" value="public" autocomplete="off">
+        </label>
+        <button id="run-real-scan-btn" type="submit" class="button primary">Сканировать</button>
+      </form>
+      <label class="port-choice" style="margin-bottom:12px;display:inline-flex">
+        <input id="scan-infra-only" type="checkbox" checked>
+        <span>Скрывать клиентские телефоны/ПК (показывать только роутеры, коммутаторы, точки доступа и серверы)</span>
+      </label>
+      <div id="real-scan-results"><p class="form-note">Нажмите «Сканировать»: система обойдёт таблицы LLDP/MNDP, Bridge MAC (FDB) и ARP всех онлайн-роутеров, проверит порты управления (MikroTik 8728/8291, Proxmox 8006, SNMP, SSH/HTTPS), определит точные модели и физические порты подключений.</p></div>
+    </div>
   </dialog>
 </body>
 </html>

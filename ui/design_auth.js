@@ -580,7 +580,12 @@ $('#inspector')?.addEventListener('click', async (event) => {
       const list = res.neighbors || [];
       window.__lastRealNeighbors = { slot, list };
       box.innerHTML = list.length
-        ? `<ul class="port-list">${list.map((n, idx) => `<li><code>${escapeText(n.interface || n.interfaceName)}</code><span class="port-row-peer"><span>${escapeText(n.identity || n.mac)} <small>${escapeText(n.address || '')}</small></span><button type="button" class="button-link" data-real-add-neighbor="${idx}" title="Добавить на карту и соединить">+ На карту</button></span></li>`).join('')}</ul>`
+        ? `<ul class="port-list">${list.map((n, idx) => {
+          const pLoc = n.localPhysPort || n.interface || '?';
+          const pRem = n.remotePhysPort || n.interfaceName || '';
+          const hwTxt = (n.board || n.platform || '').replace(/,+$/, '');
+          return `<li><code>${escapeText(pLoc)}${pRem ? `→${escapeText(pRem)}` : ''}</code><span class="port-row-peer"><span>${escapeText(n.identity || n.mac)} <small>${escapeText([n.address, hwTxt].filter(Boolean).join(' · '))}</small></span><button type="button" class="button-link" data-real-add-neighbor="${idx}" title="Добавить на карту с точными портами">+ На карту</button></span></li>`;
+        }).join('')}</ul>`
         : '<p class="form-note">Соседей по LLDP/MNDP не обнаружено.</p>';
     } catch (err) {
       box.innerHTML = `<p class="failure">${escapeText(err.message)}</p>`;
@@ -627,6 +632,119 @@ $('#inspector')?.addEventListener('submit', async (event) => {
     cliState.set(slot, { cmd, output: `Ошибка: ${err.message}`, busy: false });
   }
   renderDetails();
+});
+
+// ======================== Smart Real Network Discovery Dialog ========================
+let lastScanCandidates = [];
+
+$('#real-scan-btn')?.addEventListener('click', () => {
+  $('#real-scan-dialog').showModal();
+});
+
+function buildScanModelOptions(selectedModel) {
+  const opts = ['<option value="">Авто (по реальным портам)</option>'];
+  for (const m of (modelCatalog || [])) {
+    if (m.id === 'CHR') continue;
+    opts.push(`<option value="${escapeText(m.id)}" ${m.id === selectedModel ? 'selected' : ''}>MikroTik ${escapeText(m.id)} (${m.ports}п)</option>`);
+  }
+  for (const m of (designModelCatalog || [])) {
+    opts.push(`<option value="${escapeText(m.id)}" ${m.id === selectedModel ? 'selected' : ''}>${escapeText(m.label)} (${m.ports}п)</option>`);
+  }
+  return opts.join('');
+}
+
+$('#real-scan-form')?.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const btn = $('#run-real-scan-btn');
+  const applyBtn = $('#apply-real-scan-btn');
+  const box = $('#real-scan-results');
+  btn.disabled = true;
+  applyBtn.hidden = true;
+  box.innerHTML = '<p class="form-note">⏳ Идёт обход LLDP/MNDP, Bridge MAC (FDB), ARP и проверка портов управления…</p>';
+  try {
+    if (!modelCatalog.length) await refreshModels();
+    const res = await api('/api/real/scan', 'POST', {
+      cidrs: $('#scan-cidrs').value.trim(),
+      username: $('#scan-user').value.trim(),
+      password: $('#scan-pass').value,
+      snmpCommunity: $('#scan-comm').value.trim() || 'public',
+      infraOnly: $('#scan-infra-only').checked,
+    }, 45000);
+    if (res.detectedCidrs?.length && !$('#scan-cidrs').value.trim()) {
+      $('#scan-cidrs').placeholder = `Подсети роутеров: ${res.detectedCidrs.join(', ')}`;
+    }
+    lastScanCandidates = res.candidates || [];
+    if (!lastScanCandidates.length) {
+      box.innerHTML = '<p class="form-note">Новых сетевых устройств не найдено. Убедитесь, что хотя бы один опорный MikroTik онлайн по API/REST или укажите подсеть CIDR выше.</p>';
+      return;
+    }
+    applyBtn.hidden = false;
+    box.innerHTML = `<table class="bom-table" style="width:100%;font-size:12px">
+      <thead><tr>
+        <th style="width:28px"><input type="checkbox" id="scan-check-all" checked></th>
+        <th>Имя / Статус</th>
+        <th>IP / MAC</th>
+        <th>Модель и порты</th>
+        <th>Мониторинг</th>
+        <th>Точные физические связи</th>
+      </tr></thead>
+      <tbody>
+        ${lastScanCandidates.map((c, idx) => {
+          const ulTxt = (c.uplinks || []).map((u) => `${u.srcName}:${u.localIf} ↔ ${u.remoteIf || 'eth0'}`).join(', ') || '—';
+          const stBadge = c.existingId ? '<span class="badge">Уже на карте (обновить порты/связи)</span>' : '<span class="badge live">Новое</span>';
+          const protoTxt = c.liveVerified ? `🟢 ${c.protocol}:${c.port} ✓` : `${c.protocol}:${c.port}${c.openPorts?.length ? ` [${c.openPorts.join(',')}]` : ''}`;
+          return `<tr data-scan-idx="${idx}">
+            <td><input type="checkbox" class="scan-row-chk" value="${idx}" checked></td>
+            <td><input class="scan-row-name" value="${escapeText(c.name)}" style="width:130px;padding:3px 6px;font-size:12px"><div style="margin-top:2px">${stBadge} <small>${escapeText(c.via)}</small></div></td>
+            <td><code>${escapeText(c.ip || '—')}</code><br><small style="color:#668092">${escapeText(c.mac || '')}</small></td>
+            <td><select class="scan-row-model" style="max-width:220px;font-size:12px">${buildScanModelOptions(c.model)}</select><br><small style="color:#668092">${escapeText(c.board || c.vendor || '')} · ${c.portsCount} физ.п.</small></td>
+            <td><code>${escapeText(protoTxt)}</code></td>
+            <td><code>${escapeText(ulTxt)}</code></td>
+          </tr>`;
+        }).join('')}
+      </tbody>
+    </table>`;
+    $('#scan-check-all')?.addEventListener('change', (ev) => {
+      for (const ch of box.querySelectorAll('.scan-row-chk')) ch.checked = ev.target.checked;
+    });
+  } catch (err) {
+    box.innerHTML = `<p class="failure">${escapeText(err.message)}</p>`;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('#apply-real-scan-btn')?.addEventListener('click', async () => {
+  const btn = $('#apply-real-scan-btn');
+  const box = $('#real-scan-results');
+  const items = [];
+  for (const row of box.querySelectorAll('tr[data-scan-idx]')) {
+    const chk = row.querySelector('.scan-row-chk');
+    if (!chk?.checked) continue;
+    const idx = Number(row.dataset.scanIdx);
+    const base = lastScanCandidates[idx];
+    if (!base) continue;
+    items.push({
+      ...base,
+      name: row.querySelector('.scan-row-name')?.value.trim() || base.name,
+      model: row.querySelector('.scan-row-model')?.value || '',
+    });
+  }
+  if (!items.length) {
+    notify('Выберите хотя бы одно устройство');
+    return;
+  }
+  btn.disabled = true;
+  try {
+    const snap = await api('/api/real/scan/apply', 'POST', { items }, 35000);
+    apply(snap);
+    $('#real-scan-dialog').close();
+    notify(`Импортировано/обновлено устройств: ${items.length}`);
+  } catch (err) {
+    notify(err.message);
+  } finally {
+    btn.disabled = false;
+  }
 });
 
 // Account / Users / Notifications / Audit Dialog
