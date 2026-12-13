@@ -804,7 +804,10 @@ function renderCables() {
       if (activeLayer === 'l1') {
         txt = [link.label, spTag, link.lengthM ? `${link.lengthM}м` : ''].filter(Boolean).join('·');
       } else if (activeLayer === 'l2') {
-        txt = [link.lag, link.vlans ? `V:${link.vlans}` : ''].filter(Boolean).join('·');
+        const vTxt = link.vlans && typeof vlanDisplayLabel === 'function' && /^\d+$/.test(String(link.vlans).trim())
+          ? vlanDisplayLabel(link.vlans.trim())
+          : (link.vlans ? `V:${link.vlans}` : '');
+        txt = [link.lag, vTxt].filter(Boolean).join('·');
       }
       if (txt) {
         const w = Math.max(28, txt.length * 6.5 + 10);

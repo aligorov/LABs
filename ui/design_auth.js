@@ -166,13 +166,13 @@ function renderBomTab() {
   } else {
     const rows = bomData.ipVlanPlan || [];
     body.innerHTML = headerBar + (rows.length
-      ? `<table class="design-table"><thead><tr><th>Устройство</th><th>Шкаф / Подкарта</th><th>Mgmt IP</th><th>Mgmt VLAN</th><th>VLANs</th></tr></thead>
+      ? `<table class="design-table"><thead><tr><th>Устройство</th><th>Шкаф / Подкарта</th><th>Mgmt IP</th><th>Mgmt VLAN</th><th>VLANs (имя · комментарий · подсеть)</th></tr></thead>
          <tbody>${rows.map((r) => `<tr>
            <td><strong>${escapeText(r.name)}</strong></td>
            <td>${escapeText(r.group)}</td>
            <td><code>${escapeText(r.mgmtIp || '—')}</code></td>
            <td>${r.mgmtVlan || '—'}</td>
-           <td>${escapeText((r.vlans || []).map((v) => `${v.id}${v.name ? ` (${v.name})` : ''}`).join(', ') || '—')}</td>
+           <td>${escapeText((r.vlans || []).map((v) => `VLAN ${v.id}${v.name && v.name !== `VLAN${v.id}` ? ` (${v.name})` : ''}${v.comment ? ` — ${v.comment}` : ''}${v.subnet ? ` [${v.subnet}]` : ''}`).join('; ') || '—')}</td>
          </tr>`).join('')}</tbody></table>`
       : '<p class="form-note">Заполните Mgmt IP или VLAN в паспорте устройств, чтобы сформировать IP/VLAN план.</p>');
   }

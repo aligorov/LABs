@@ -160,13 +160,17 @@ def validate_design_node_fields(data, valid_ports):
                 if not isinstance(item, dict) or type(item.get('id')) is not int or not 1 <= item['id'] <= 4094:
                     raise ValueError('Каждый VLAN должен иметь целочисленный id (1..4094)')
                 vname = str(item.get('name') or f"VLAN{item['id']}").strip()[:32]
+                vcomment = str(item.get('comment') or '').strip()[:80]
                 subnet = str(item.get('subnet') or '').strip()
                 if subnet:
                     try:
                         ipaddress.ip_network(subnet, strict=False)
                     except ValueError as exc:
                         raise ValueError(f'Некорректная подсеть VLAN {item["id"]}: {subnet}') from exc
-                cleaned_v.append({'id': item['id'], 'name': vname, 'subnet': subnet})
+                v_entry = {'id': item['id'], 'name': vname, 'subnet': subnet}
+                if vcomment:
+                    v_entry['comment'] = vcomment
+                cleaned_v.append(v_entry)
             out['vlans'] = cleaned_v
     return out
 

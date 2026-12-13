@@ -764,39 +764,56 @@ $('#audit-body')?.addEventListener('click', async (event) => {
 // ==================== VLAN X-Ray, Audit Auto-Fix, Snapshots, Config Diff, Notes & Undo ====================
 
 function collectKnownVlans() {
-  const vids = new Set(Object.keys(auditReport?.vlanXray || {}).map(Number).filter(Boolean));
-  const addSpec = (spec) => {
+  const labels = new Map();
+  const put = (vid, label = '') => {
+    const n = Number(vid);
+    if (!Number.isInteger(n) || n < 1 || n > 4094) return;
+    const prev = labels.get(n) || '';
+    const clean = String(label || '').trim();
+    if (!labels.has(n) || (clean && !prev)) labels.set(n, clean);
+  };
+  for (const k of Object.keys(auditReport?.vlanXray || {})) put(k);
+  const addSpec = (spec, hint = '') => {
     for (const part of String(spec || '').split(',')) {
       const s = part.trim();
-      if (/^\d+$/.test(s)) {
-        const n = Number(s);
-        if (n >= 1 && n <= 4094) vids.add(n);
-      } else {
+      if (/^\d+$/.test(s)) put(s, hint);
+      else {
         const m = s.match(/^(\d+)-(\d+)$/);
         if (m) {
           const lo = Number(m[1]), hi = Number(m[2]);
           if (lo >= 1 && hi <= 4094 && hi - lo <= 32) {
-            for (let k = lo; k <= hi; k += 1) vids.add(k);
+            for (let k = lo; k <= hi; k += 1) put(k, hint);
           }
         }
       }
     }
   };
-  for (const l of (lab.links || [])) if (l.vlans) addSpec(l.vlans);
+  for (const l of (lab.links || [])) if (l.vlans) addSpec(l.vlans, l.label || '');
   for (const n of (lab.nodes || [])) {
-    if (n.mgmtVlan) vids.add(Number(n.mgmtVlan));
-    for (const v of (n.vlans || [])) if (v.id) vids.add(Number(v.id));
-    for (const pe of Object.values(n.portPlan || {})) {
-      if (pe?.pvid) vids.add(Number(pe.pvid));
-      if (pe?.vlans) addSpec(pe.vlans);
+    if (n.mgmtVlan) put(n.mgmtVlan, 'MGMT');
+    for (const v of (n.vlans || [])) {
+      const lbl = [v.name && v.name !== `VLAN${v.id}` ? v.name : '', v.comment || '', v.subnet || ''].filter(Boolean).join(' · ');
+      put(v.id, lbl);
     }
-    const cm = String(n.comment || '').matchAll(/VLAN\s+(\d{1,4})/gi);
-    for (const match of cm) {
-      const v = Number(match[1]);
-      if (v >= 1 && v <= 4094) vids.add(v);
+    for (const pe of Object.values(n.portPlan || {})) {
+      if (pe?.pvid) put(pe.pvid, pe.desc || '');
+      if (pe?.vlans) addSpec(pe.vlans, pe.desc || '');
+    }
+    const cmt = String(n.comment || '').trim();
+    for (const match of cmt.matchAll(/VLAN\s*(\d{1,4})/gi)) {
+      const vid = Number(match[1]);
+      const cleaned = cmt.replace(/VLAN\s*\d{1,4}/gi, '').replace(/[(),]/g, ' ').replace(/\s+/g, ' ').trim();
+      put(vid, cleaned || n.name);
     }
   }
-  return [...vids].sort((a, b) => a - b).map(String);
+  return [...labels.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([id, label]) => ({ id: String(id), label }));
+}
+
+function vlanDisplayLabel(vid) {
+  const item = collectKnownVlans().find((v) => v.id === String(vid));
+  return item?.label ? `VLAN ${vid} · ${item.label}` : `VLAN ${vid}`;
 }
 
 function refreshVlanXraySelect() {
@@ -805,7 +822,7 @@ function refreshVlanXraySelect() {
   const cur = sel.value;
   const vlans = collectKnownVlans();
   sel.innerHTML = `<option value="">VLAN: все (${vlans.length})</option>` +
-    vlans.map((v) => `<option value="${escapeText(v)}" ${cur === v ? 'selected' : ''}>VLAN ${escapeText(v)}</option>`).join('');
+    vlans.map((v) => `<option value="${escapeText(v.id)}" ${cur === v.id ? 'selected' : ''}>${escapeText(v.label ? `VLAN ${v.id} — ${v.label}` : `VLAN ${v.id}`)}</option>`).join('');
   sel.classList.toggle('is-active', Boolean(sel.value));
 }
 
