@@ -1,7 +1,9 @@
 """Physical production network topology, encrypted-at-rest device access profiles, and live port/SNMP/REST monitoring."""
 
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+import hashlib
 import json
 import re
 import secrets
@@ -183,6 +185,7 @@ class RealNetworkManager:
         self.lock = threading.RLock()
         self.graph = self.store.seed('real_graph', self._default_graph)
         self.live = {}  # slot -> latest live monitor dict
+        self._prev_counters = {}  # (slot, ifname) -> (monotonic_ts, rx_bytes, tx_bytes)
         self._stop = threading.Event()
         self._bg = threading.Thread(target=self._poll_loop, daemon=True)
         self._bg.start()
@@ -592,7 +595,12 @@ class RealNetworkManager:
         sock.settimeout(4)
         try:
             write_sentence(sock, ['/login', f"=name={acc.get('username', 'admin')}", f"=password={acc.get('password') or ''}"])
-            read_reply(sock)
+            login_rows = read_reply(sock)
+            if login_rows and login_rows[0].get('ret'):
+                chal = bytes.fromhex(login_rows[0]['ret'])
+                digest = hashlib.md5(b'\x00' + (acc.get('password') or '').encode('utf-8') + chal).hexdigest()
+                write_sentence(sock, ['/login', f"=name={acc.get('username', 'admin')}", f'=response=00{digest}'])
+                read_reply(sock)
             results = []
             for cmd in commands:
                 write_sentence(sock, cmd)
@@ -610,14 +618,46 @@ class RealNetworkManager:
         argv = [
             'sshpass', '-e', 'ssh',
             '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
+            '-o', 'PubkeyAuthentication=no', '-o', 'PreferredAuthentications=password',
             '-o', 'ConnectTimeout=4', '-p', str(int(acc.get('port') or 22)),
             f"{acc.get('username', 'admin')}@{acc['host']}", cmd,
         ]
         env = {'PATH': '/usr/bin:/bin:/usr/local/bin', 'SSHPASS': pw}
-        res = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=7)
+        try:
+            res = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=8)
+        except FileNotFoundError as exc:
+            raise RuntimeError('Пакет sshpass не установлен на сервере') from exc
         if res.returncode != 0:
             raise RuntimeError((res.stderr or res.stdout).decode('utf-8', errors='replace').strip() or f'SSH code {res.returncode}')
         return res.stdout.decode('utf-8', errors='replace')
+
+    @staticmethod
+    def _parse_mem_pct(total_raw, free_raw):
+        try:
+            tot = int(total_raw or 0)
+            free = int(free_raw or 0)
+            if tot > 0:
+                return round((tot - free) * 100 / tot)
+        except (TypeError, ValueError):
+            pass
+        return None
+
+    def _apply_rate_deltas(self, slot, ports_dict):
+        now_ts = time.monotonic()
+        with self.lock:
+            for nm, pdata in ports_dict.items():
+                rx = pdata.get('rxBytes')
+                tx = pdata.get('txBytes')
+                if rx is None or tx is None:
+                    continue
+                key = (slot, nm)
+                prev = self._prev_counters.get(key)
+                self._prev_counters[key] = (now_ts, rx, tx)
+                if prev:
+                    dt = now_ts - prev[0]
+                    if dt >= 0.5 and rx >= prev[1] and tx >= prev[2]:
+                        pdata['rxBps'] = int((rx - prev[1]) * 8 / dt)
+                        pdata['txBps'] = int((tx - prev[2]) * 8 / dt)
 
     def _probe_device(self, node):
         acc = node.get('realAccess') or {}
@@ -644,12 +684,31 @@ class RealNetworkManager:
                     out['cpuLoad'] = int(r0.get('cpu-load', 0))
                     out['uptime'] = r0.get('uptime', '')
                     out['version'] = r0.get('version', '')
+                    out['boardName'] = r0.get('board-name', '')
+                    mem_pct = self._parse_mem_pct(r0.get('total-memory'), r0.get('free-memory'))
+                    if mem_pct is not None:
+                        out['memPct'] = mem_pct
+                try:
+                    (h_rows,) = self._ros_api_exec(acc, [['/system/health/print']])
+                    for hr in h_rows:
+                        nm_h = (hr.get('name') or '').lower()
+                        val_h = hr.get('value') or hr.get('temperature') or hr.get('voltage')
+                        if val_h is not None:
+                            if 'temp' in nm_h or 'temperature' in hr:
+                                out.setdefault('temperature', str(val_h))
+                            elif 'volt' in nm_h or 'voltage' in hr:
+                                out.setdefault('voltage', str(val_h))
+                except Exception:
+                    pass
                 for iface in if_rows:
                     nm = iface.get('name') or iface.get('default-name')
                     if nm:
                         out['ports'][nm] = {
                             'up': iface.get('running') == 'true',
                             'disabled': iface.get('disabled') == 'true',
+                            'defaultName': iface.get('default-name', ''),
+                            'mac': iface.get('mac-address', ''),
+                            'type': iface.get('type', ''),
                             'rxBytes': int(iface.get('rx-byte') or 0),
                             'txBytes': int(iface.get('tx-byte') or 0),
                             'comment': iface.get('comment', ''),
@@ -657,13 +716,26 @@ class RealNetworkManager:
                 out['online'] = True
             elif proto == 'mikrotik-ssh':
                 t0 = time.monotonic()
-                raw = self._mikrotik_ssh(acc, ':put "OK"; /interface print terse without-paging')
+                raw = self._mikrotik_ssh(acc, ':put "===RES==="; /system resource print without-paging; :put "===IF==="; /interface print terse without-paging')
                 out['rttMs'] = out['rttMs'] or round((time.monotonic() - t0) * 1000, 1)
-                for line in raw.splitlines():
+                res_part, _, if_part = raw.partition('===IF===')
+                for label, key in (('uptime:', 'uptime'), ('version:', 'version'), ('board-name:', 'boardName')):
+                    m = re.search(rf'{label}\s*(.+)', res_part)
+                    if m:
+                        out[key] = m.group(1).strip()
+                m_cpu = re.search(r'cpu-load:\s*(\d+)%', res_part)
+                if m_cpu:
+                    out['cpuLoad'] = int(m_cpu.group(1))
+                for line in if_part.splitlines():
                     m_name = re.search(r'name=(\S+)', line)
                     if m_name:
+                        m_def = re.search(r'default-name=(\S+)', line)
                         flags = line[:6]
-                        out['ports'][m_name.group(1)] = {'up': 'R' in flags, 'disabled': 'X' in flags}
+                        out['ports'][m_name.group(1)] = {
+                            'up': 'R' in flags,
+                            'disabled': 'X' in flags,
+                            'defaultName': m_def.group(1) if m_def else '',
+                        }
                 out['online'] = True
             elif proto == 'mikrotik-rest':
                 t0 = time.monotonic()
@@ -673,6 +745,21 @@ class RealNetworkManager:
                     out['cpuLoad'] = int(res_sys.get('cpu-load', 0))
                     out['uptime'] = res_sys.get('uptime', '')
                     out['version'] = res_sys.get('version', '')
+                    out['boardName'] = res_sys.get('board-name', '')
+                    mem_pct = self._parse_mem_pct(res_sys.get('total-memory'), res_sys.get('free-memory'))
+                    if mem_pct is not None:
+                        out['memPct'] = mem_pct
+                try:
+                    h_list = self._mikrotik_rest(acc, 'system/health')
+                    if isinstance(h_list, list):
+                        for hr in h_list:
+                            nm_h = str(hr.get('name') or '').lower()
+                            if 'temp' in nm_h and hr.get('value') is not None:
+                                out.setdefault('temperature', str(hr['value']))
+                            elif 'volt' in nm_h and hr.get('value') is not None:
+                                out.setdefault('voltage', str(hr['value']))
+                except Exception:
+                    pass
                 ifaces = self._mikrotik_rest(acc, 'interface')
                 if isinstance(ifaces, list):
                     for iface in ifaces:
@@ -681,6 +768,9 @@ class RealNetworkManager:
                             out['ports'][nm] = {
                                 'up': str(iface.get('running', '')).lower() == 'true',
                                 'disabled': str(iface.get('disabled', '')).lower() == 'true',
+                                'defaultName': iface.get('default-name', ''),
+                                'mac': iface.get('mac-address', ''),
+                                'type': iface.get('type', ''),
                                 'rxBytes': int(iface.get('rx-byte') or 0),
                                 'txBytes': int(iface.get('tx-byte') or 0),
                                 'comment': iface.get('comment', ''),
@@ -689,25 +779,42 @@ class RealNetworkManager:
             elif proto == 'snmp-v2c':
                 comm = acc.get('snmpCommunity') or 'public'
                 t0 = time.monotonic()
-                sys_info = snmp_v2_get(host, port, comm, ['1.3.6.1.2.1.1.5.0', '1.3.6.1.2.1.1.3.0'], timeout=2.5)
+                sys_info = snmp_v2_get(host, port, comm, ['1.3.6.1.2.1.1.5.0', '1.3.6.1.2.1.1.3.0', '1.3.6.1.2.1.1.1.0'], timeout=2.5)
                 out['rttMs'] = out['rttMs'] or round((time.monotonic() - t0) * 1000, 1)
                 if not sys_info:
-                    raise RuntimeError('Нет ответа SNMP v2c')
+                    raise RuntimeError('Нет ответа SNMP v2c (проверьте IP, UDP 161 и community)')
                 ticks = sys_info.get('1.3.6.1.2.1.1.3.0')
                 if isinstance(ticks, int):
                     secs = ticks // 100
-                    out['uptime'] = f'{secs // 86400}d {(secs % 86400) // 3600}h'
-                descrs = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.2', max_rows=60)
-                opers = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.8', max_rows=60)
-                speeds = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.5', max_rows=60)
+                    out['uptime'] = f'{secs // 86400}d {(secs % 86400) // 3600}h {(secs % 3600) // 60}m'
+                if sys_info.get('1.3.6.1.2.1.1.1.0'):
+                    out['boardName'] = str(sys_info['1.3.6.1.2.1.1.1.0'])[:80]
+                cpus = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.25.3.3.1.2', max_rows=16, timeout=1.5)
+                cpu_vals = [v for v in cpus.values() if isinstance(v, int)]
+                if cpu_vals:
+                    out['cpuLoad'] = round(sum(cpu_vals) / len(cpu_vals))
+                descrs = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.2', max_rows=64)
+                admins = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.7', max_rows=64)
+                opers = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.8', max_rows=64)
+                speeds = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.5', max_rows=64)
+                in_oct = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.10', max_rows=64)
+                out_oct = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.16', max_rows=64)
+                aliases = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.31.1.1.1.18', max_rows=64, timeout=1.5)
                 for idx, name in descrs.items():
                     if not name:
                         continue
                     op = opers.get(idx)
+                    adm = admins.get(idx)
                     sp = speeds.get(idx)
+                    rx_b = in_oct.get(idx)
+                    tx_b = out_oct.get(idx)
                     out['ports'][str(name)] = {
                         'up': op == 1,
+                        'disabled': adm == 2,
                         'speedMbps': int(sp // 1000000) if isinstance(sp, int) and sp > 0 else None,
+                        'rxBytes': int(rx_b) if isinstance(rx_b, int) else None,
+                        'txBytes': int(tx_b) if isinstance(tx_b, int) else None,
+                        'comment': str(aliases.get(idx) or ''),
                     }
                 out['online'] = True
             else:
@@ -725,6 +832,8 @@ class RealNetworkManager:
         except Exception as exc:
             out['online'] = False
             out['error'] = str(exc)[:200]
+        if out.get('online') and out.get('ports'):
+            self._apply_rate_deltas(node['id'], out['ports'])
         return out
 
     def poll_now(self, slot=None):
@@ -734,21 +843,126 @@ class RealNetworkManager:
                 for n in self.graph.get('nodes', [])
                 if (slot is None or n['id'] == slot) and (n.get('realAccess') or {}).get('host')
             ]
-        for n in targets:
-            res = self._probe_device(n)
-            if not res:
-                continue
-            with self.lock:
-                prev = self.live.get(n['id'])
-                self.live[n['id']] = res
+        if not targets:
+            return self.snapshot()
+        results = {}
+        with ThreadPoolExecutor(max_workers=min(10, len(targets))) as pool:
+            futs = {pool.submit(self._probe_device, n): n for n in targets}
+            for fut in as_completed(futs):
+                n = futs[fut]
+                try:
+                    res = fut.result()
+                except Exception as exc:
+                    res = {'online': False, 'error': str(exc)[:200], 'ports': {}, 'checkedAt': _now_iso()}
+                if res:
+                    results[n['id']] = (n, res)
+        with self.lock:
+            for nid, (n, res) in results.items():
+                prev = self.live.get(nid)
+                self.live[nid] = res
                 if self.notifier and prev and prev.get('online') and not res.get('online'):
                     self.notifier.emit(
                         'node_error',
                         f'Потеряна связь с реальным устройством {n["name"]}',
                         f'Хост: {(n.get("realAccess") or {}).get("host")}\nОшибка: {res.get("error") or "таймаут"}',
-                        dedup_key=f'real_down:{n["id"]}',
+                        dedup_key=f'real_down:{nid}',
                         cooldown_sec=180,
                     )
+        return self.snapshot()
+
+    def run_cli(self, slot, cmd):
+        cmd_s = str(cmd or '').strip()
+        if not cmd_s:
+            raise AuthError('Введите команду')
+        with self.lock:
+            node = next((n for n in self.graph['nodes'] if n['id'] == slot), None)
+            if not node:
+                raise AuthError('Устройство не найдено', 404)
+            acc = node.get('realAccess')
+            if not acc or not acc.get('host'):
+                raise AuthError('Не задан IP-адрес устройства')
+            proto = acc.get('protocol', 'tcp-ping')
+            if proto not in ('mikrotik-api', 'mikrotik-rest', 'mikrotik-ssh'):
+                raise AuthError('CLI-диагностика доступна для MikroTik API, REST или SSH')
+            acc_copy = dict(acc)
+        if proto == 'mikrotik-ssh':
+            return self._mikrotik_ssh(acc_copy, cmd_s)
+        parts = cmd_s.split()
+        api_path = '/' + '/'.join(p for p in parts[0].strip('/').split('/') if p)
+        if proto == 'mikrotik-api':
+            (rows,) = self._ros_api_exec(acc_copy, [[api_path] + parts[1:]])
+            if not rows:
+                return '(пусто)'
+            return '\n'.join('  '.join(f'{k}={v}' for k, v in r.items()) for r in rows[:80])
+        rest_path = api_path.lstrip('/')
+        if rest_path.endswith('/print'):
+            rest_path = rest_path[:-6]
+        res = self._mikrotik_rest(acc_copy, rest_path)
+        return json.dumps(res, ensure_ascii=False, indent=2)[:12000]
+
+    def add_neighbor_node(self, src_slot, nb):
+        with self.lock:
+            src = next((n for n in self.graph['nodes'] if n['id'] == src_slot), None)
+            if not src:
+                raise AuthError('Исходное устройство не найдено', 404)
+            addr = str(nb.get('address') or '').strip()
+            ident = str(nb.get('identity') or addr or 'NEIGHBOR').strip()[:32]
+            board = str(nb.get('board') or '')
+            local_if = str(nb.get('interface') or '').strip()
+            remote_if = str(nb.get('interfaceName') or '').strip()
+            existing = next((n for n in self.graph['nodes'] if (addr and (n.get('realAccess') or {}).get('host') == addr) or n.get('name') == ident), None)
+            if not existing:
+                model_id = next((mid for mid in MIKROTIK_MODELS if mid != 'CHR' and mid.lower() in board.lower()), None)
+                src_acc = src.get('realAccess') or {}
+                new_acc = None
+                if addr and HOST_RE.fullmatch(addr):
+                    new_acc = {
+                        'protocol': src_acc.get('protocol', 'mikrotik-api'),
+                        'host': addr,
+                        'port': src_acc.get('port', 8728),
+                        'useHttps': bool(src_acc.get('useHttps', False)),
+                        'username': src_acc.get('username', 'admin'),
+                        'password': src_acc.get('password', ''),
+                        'snmpCommunity': src_acc.get('snmpCommunity', 'public'),
+                        'pollEnabled': True,
+                    }
+                prof = MIKROTIK_MODELS.get(model_id)
+                ports_cnt = prof['ports'] if prof else 8
+                slot = int(self.graph.get('next_id', 1))
+                while any(n['id'] == slot for n in self.graph['nodes']):
+                    slot += 1
+                existing = {
+                    'id': slot,
+                    'name': ident,
+                    'kind': 'router' if model_id else 'device',
+                    'ports': list(range(1, ports_cnt + 1)),
+                    'x': min(16000, int(src.get('x', 200)) + 280),
+                    'y': min(16000, int(src.get('y', 200)) + (len(self.graph['nodes']) % 4) * 110),
+                }
+                if model_id:
+                    existing['model'] = model_id
+                    if prof.get('portNames'):
+                        existing['portNames'] = dict(prof['portNames'])
+                if new_acc:
+                    existing['realAccess'] = new_acc
+                self.graph['nodes'].append(existing)
+                self.graph['next_id'] = slot + 1
+            # Auto-link if ports can be matched and are free
+            def _find_free_port(nd, hint_name):
+                pnames = nd.get('portNames') or {}
+                used = {l['a'][1] for l in self.graph['links'] if l['a'][0] == nd['id']} | {l['b'][1] for l in self.graph['links'] if l['b'][0] == nd['id']}
+                if hint_name:
+                    for p in nd.get('ports', []):
+                        pn = pnames.get(str(p), f'ether{p}')
+                        if pn == hint_name and p not in used:
+                            return p
+                return next((p for p in nd.get('ports', []) if p not in used), None)
+
+            pa = _find_free_port(src, local_if)
+            pb = _find_free_port(existing, remote_if)
+            if pa and pb and src['id'] != existing['id']:
+                self.graph['links'].append({'id': secrets.token_hex(6), 'a': [src['id'], pa], 'b': [existing['id'], pb]})
+            self._save_locked()
         return self.snapshot()
 
     def discover_neighbors(self, slot):

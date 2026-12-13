@@ -96,6 +96,43 @@ class RealNetworkTests(unittest.TestCase):
         self.assertTrue(mon['ports']['ether1']['up'])
         self.assertEqual(snap['nodes'][0]['status'], 'running')
 
+    def test_rate_delta_cli_and_add_neighbor(self):
+        self.real.add_node({
+            'name': 'CORE-REAL',
+            'kind': 'router',
+            'model': 'RB5009UG+S+',
+            'realAccess': {
+                'protocol': 'mikrotik-api',
+                'host': '10.10.10.1',
+                'port': 8728,
+                'username': 'admin',
+                'password': 'pw',
+                'pollEnabled': False,
+            },
+        })
+        ports1 = {'ether1': {'up': True, 'rxBytes': 1000, 'txBytes': 2000}}
+        self.real._apply_rate_deltas(1, ports1)
+        self.real._prev_counters[(1, 'ether1')] = (self.real._prev_counters[(1, 'ether1')][0] - 2.0, 1000, 2000)
+        ports2 = {'ether1': {'up': True, 'rxBytes': 3000, 'txBytes': 6000}}
+        self.real._apply_rate_deltas(1, ports2)
+        self.assertGreater(ports2['ether1']['rxBps'], 7000)
+        self.assertGreater(ports2['ether1']['txBps'], 14000)
+
+        with mock.patch.object(self.real, '_ros_api_exec', return_value=[[{'address': '10.10.10.1/24'}]]):
+            out = self.real.run_cli(1, '/ip/address/print')
+            self.assertIn('10.10.10.1/24', out)
+
+        snap_nb = self.real.add_neighbor_node(1, {
+            'identity': 'SW-ACCESS-1',
+            'address': '10.10.10.2',
+            'interface': 'ether2',
+            'interfaceName': 'sfp-sfpplus1',
+            'board': 'CRS326-24G-2S+',
+        })
+        self.assertEqual(len(snap_nb['nodes']), 2)
+        self.assertEqual(len(snap_nb['links']), 1)
+        self.assertEqual(snap_nb['nodes'][1]['realAccess']['host'], '10.10.10.2')
+
 
 if __name__ == '__main__':
     unittest.main()

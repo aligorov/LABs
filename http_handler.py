@@ -85,7 +85,7 @@ class Handler(BaseHTTPRequestHandler):
         # Mutating endpoints
         if path in ('/api/ai/chat', '/api/auth/password', '/api/auth/token', '/api/workspace/clone-from-shared', '/api/real/clone-to-personal') or path.startswith('/api/shares'):
             return 'viewer'
-        if path in ('/api/lab/start', '/api/lab/stop', '/api/nodes/power', '/api/lab/audit', '/api/lab/failover-test', '/api/ai/test', '/api/real/poll'):
+        if path in ('/api/lab/start', '/api/lab/stop', '/api/nodes/power', '/api/lab/audit', '/api/lab/failover-test', '/api/ai/test', '/api/real/poll', '/api/real/cli'):
             return 'operator'
         if re.fullmatch(r'/api/nodes/\d+/(start|stop|console|terminal|credentials)', path):
             return 'operator'
@@ -524,6 +524,17 @@ class Handler(BaseHTTPRequestHandler):
                 data = self.read_json(allow_empty=True)
                 slot = data.get('slot') if isinstance(data.get('slot'), int) else None
                 self.json_reply(lab.real.poll_now(slot))
+                return
+            if path == '/api/real/cli' and method == 'POST':
+                data = self.read_json()
+                slot = int(data.get('slot') or 0)
+                out = lab.real.run_cli(slot, data.get('command', ''))
+                self.json_reply({'output': out})
+                return
+            if path == '/api/real/neighbors/add' and method == 'POST':
+                data = self.read_json()
+                slot = int(data.get('slot') or 0)
+                self.json_reply(lab.real.add_neighbor_node(slot, data.get('neighbor') or {}))
                 return
             rnb = re.fullmatch(r'/api/real/neighbors/(\d+)', path)
             if rnb and method == 'GET':

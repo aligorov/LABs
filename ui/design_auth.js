@@ -509,9 +509,13 @@ $('#real-poll-btn')?.addEventListener('click', async () => {
 
 $('#inspector')?.addEventListener('change', (event) => {
   if (event.target.id === 'real-acc-proto') {
-    const defaults = { 'mikrotik-api': 8728, 'mikrotik-rest': 443, 'mikrotik-ssh': 22, 'snmp-v2c': 161, 'tcp-ping': 22 };
+    const proto = event.target.value;
+    const defaults = { 'mikrotik-api': 8728, 'mikrotik-rest': 443, 'mikrotik-ssh': 22, 'snmp-v2c': 161, 'tcp-ping': 80 };
     const p = $('#real-acc-port');
-    if (p && defaults[event.target.value]) p.value = String(defaults[event.target.value]);
+    if (p && defaults[proto]) p.value = String(defaults[proto]);
+    const u = $('#real-acc-user');
+    if (u && proto === 'snmp-v2c' && u.value === 'admin') u.value = 'public';
+    if (u && proto !== 'snmp-v2c' && u.value === 'public') u.value = 'admin';
   }
 });
 
@@ -545,6 +549,21 @@ $('#inspector')?.addEventListener('click', async (event) => {
     }
     return;
   }
+  const copyBtn = event.target.closest('[data-real-copy]');
+  if (copyBtn) {
+    await copyText(copyBtn.dataset.realCopy, 'Скопировано в буфер обмена');
+    return;
+  }
+  const cliChip = event.target.closest('[data-real-cli-cmd]');
+  if (cliChip) {
+    const form = cliChip.closest('.detail-section')?.querySelector('[data-real-cli-form]');
+    const inp = form?.querySelector('.cli-input');
+    if (inp && form) {
+      inp.value = cliChip.dataset.realCliCmd;
+      form.requestSubmit();
+    }
+    return;
+  }
   const nbBtn = event.target.closest('[data-real-neighbors]');
   if (nbBtn) {
     const slot = Number(nbBtn.dataset.realNeighbors);
@@ -553,11 +572,27 @@ $('#inspector')?.addEventListener('click', async (event) => {
     try {
       const res = await api(`/api/real/neighbors/${slot}`, 'GET', null, 10000);
       const list = res.neighbors || [];
+      window.__lastRealNeighbors = { slot, list };
       box.innerHTML = list.length
-        ? `<ul class="port-list">${list.map((n) => `<li><code>${escapeText(n.interface || n.interfaceName)}</code><span>${escapeText(n.identity || n.mac)} <small>${escapeText(n.address || '')}</small></span></li>`).join('')}</ul>`
+        ? `<ul class="port-list">${list.map((n, idx) => `<li><code>${escapeText(n.interface || n.interfaceName)}</code><span class="port-row-peer"><span>${escapeText(n.identity || n.mac)} <small>${escapeText(n.address || '')}</small></span><button type="button" class="button-link" data-real-add-neighbor="${idx}" title="Добавить на карту и соединить">+ На карту</button></span></li>`).join('')}</ul>`
         : '<p class="form-note">Соседей по LLDP/MNDP не обнаружено.</p>';
     } catch (err) {
       box.innerHTML = `<p class="failure">${escapeText(err.message)}</p>`;
+    }
+    return;
+  }
+  const addNbBtn = event.target.closest('[data-real-add-neighbor]');
+  if (addNbBtn && window.__lastRealNeighbors) {
+    const idx = Number(addNbBtn.dataset.realAddNeighbor);
+    const nb = window.__lastRealNeighbors.list[idx];
+    if (nb) {
+      addNbBtn.disabled = true;
+      try {
+        const snap = await api('/api/real/neighbors/add', 'POST', { slot: window.__lastRealNeighbors.slot, neighbor: nb });
+        apply(snap);
+        notify(`Сосед «${nb.identity || nb.address}» добавлен и связан`);
+      } catch (err) { notify(err.message); }
+      finally { addNbBtn.disabled = false; }
     }
     return;
   }
@@ -568,6 +603,24 @@ $('#inspector')?.addEventListener('click', async (event) => {
       notify('Топология скопирована в «Мой граф»');
     } catch (err) { notify(err.message); }
   }
+});
+
+$('#inspector')?.addEventListener('submit', async (event) => {
+  const realCliForm = event.target.closest('[data-real-cli-form]');
+  if (!realCliForm) return;
+  event.preventDefault();
+  const slot = Number(realCliForm.dataset.realCliForm);
+  const cmd = realCliForm.querySelector('.cli-input')?.value?.trim();
+  if (!cmd) return;
+  cliState.set(slot, { cmd, output: 'Выполнение…', busy: true });
+  renderDetails();
+  try {
+    const res = await api('/api/real/cli', 'POST', { slot, command: cmd }, 15000);
+    cliState.set(slot, { cmd, output: res.output || '(пусто)', busy: false });
+  } catch (err) {
+    cliState.set(slot, { cmd, output: `Ошибка: ${err.message}`, busy: false });
+  }
+  renderDetails();
 });
 
 // Account / Users / Notifications / Audit Dialog

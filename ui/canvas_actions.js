@@ -602,6 +602,18 @@ function groupNodeActions(nodes) {
 }
 
 function singleNodeActions(node) {
+  if (workspaceScope === 'real') {
+    const hasHost = !!(node.realAccess?.host);
+    return [
+      ['real-poll', 'Опросить сейчас', 'network', hasHost],
+      ['real-copy-winbox', 'Копировать IP (WinBox)', 'copy', hasHost],
+      ['name', 'Редактировать', 'edit', true],
+      ['ports', 'Настроить порты', 'network', true],
+      ['trace-from', 'Трассировать путь отсюда', 'link', true],
+      ...(pathTraceStartId && pathTraceStartId !== node.id ? [['trace-to', 'Построить путь сюда', 'check', true]] : []),
+      ['delete', 'Удалить', 'trash', canDeleteNode(node)],
+    ];
+  }
   const kind = kindOf(node);
   const canStart = canStartNode(node);
   const running = node.status === 'running';
@@ -1125,6 +1137,19 @@ async function runRouterCli(id, command) {
 async function performDeviceAction(id, action, trigger) {
   const node = nodeById(id);
   if (!node) return;
+  if (action === 'real-poll') {
+    try {
+      const snap = await api('/api/real/poll', 'POST', { slot: id }, 15000);
+      apply(snap);
+      const updated = nodeById(id);
+      notify(updated?.liveMonitor?.online ? `${node.name}: онлайн (${updated.liveMonitor.rttMs ?? 0} мс)` : `${node.name}: ${updated?.liveMonitor?.error || 'недоступен'}`);
+    } catch (err) { notify(err.message); }
+    return;
+  }
+  if (action === 'real-copy-winbox') {
+    await copyText(node.realAccess?.host || '', 'IP-адрес скопирован для WinBox');
+    return;
+  }
   if (action === 'console') {
     void openConsole(id);
     return;

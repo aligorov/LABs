@@ -1018,7 +1018,7 @@ $('#new-device-form').addEventListener('submit', async (event) => {
     if (createdNode) {
       select('node', createdNode.id);
       if (workspaceScope === 'real' && payload.realAccess?.host) {
-        api('/api/real/poll', { method: 'POST', body: { id: createdNode.id } }).then((polled) => applySnapshot(polled)).catch(() => {});
+        api('/api/real/poll', 'POST', { slot: createdNode.id }, 15000).then((polled) => apply(polled)).catch(() => {});
       }
     }
   } catch (error) {

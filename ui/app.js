@@ -366,20 +366,35 @@ function render() {
   }
   if (selected?.type === 'link' && !lab.links.some((link) => link.id === selected.id)) selected = null;
   if (armed && (!nodeById(armed[0]) || linkAt(armed))) armed = null;
-  const devicesList = startable();
-  const running = devicesList.filter((node) => node.status === 'running').length;
+  const isReal = workspaceScope === 'real';
+  const devicesList = isReal ? lab.nodes : startable();
+  const running = isReal
+    ? lab.nodes.filter((node) => node.liveMonitor?.online).length
+    : devicesList.filter((node) => node.status === 'running').length;
   const issues = lab.nodes.filter(hasIssue);
   const activeCount = lab.nodes.filter((node) => node.status === 'running').length;
   $('#node-count').textContent = lab.nodes.length;
-  $('#running-count').textContent = `${running} из ${devicesList.length}`;
+  $('#running-count').textContent = isReal ? `${running} из ${devicesList.length} онлайн` : `${running} из ${devicesList.length}`;
   $('#link-count').textContent = `Соединений: ${lab.links.length}`;
-  $('#start-all').disabled = !devicesList.some(canStartNode);
-  $('#stop-all').disabled = !devicesList.some(canStopNode);
+  $('#start-all').disabled = isReal || !devicesList.some(canStartNode);
+  $('#stop-all').disabled = isReal || !devicesList.some(canStopNode);
   $('#configurations').disabled = false;
 
   const pill = $('#lab-health-pill');
   if (pill) {
-    if (!devicesList.length) {
+    if (isReal) {
+      const configured = lab.nodes.filter((n) => n.realAccess?.host).length;
+      if (!lab.nodes.length) {
+        pill.className = 'health-pill';
+        pill.textContent = 'Реальная сеть: 0 устройств';
+      } else if (issues.length) {
+        pill.className = 'health-pill warn';
+        pill.textContent = `Офлайн: ${issues.length} · ${running}/${configured} онлайн`;
+      } else {
+        pill.className = running && running === configured ? 'health-pill ok' : 'health-pill';
+        pill.textContent = `${running}/${configured} онлайн · ${lab.links.length} связей`;
+      }
+    } else if (!devicesList.length) {
       pill.className = 'health-pill';
       pill.textContent = `Узлов: ${lab.nodes.length}`;
     } else if (issues.length) {
@@ -860,8 +875,27 @@ function renderCables() {
   applyTopologyHighlight(hoveredNodeId);
 }
 
+function formatBps(bps) {
+  if (bps == null) return '';
+  if (bps >= 1e9) return `${(bps / 1e9).toFixed(2)} Гбит/с`;
+  if (bps >= 1e6) return `${(bps / 1e6).toFixed(1)} Мбит/с`;
+  if (bps >= 1e3) return `${(bps / 1e3).toFixed(0)} кбит/с`;
+  return `${bps} бит/с`;
+}
+
+function matchLivePort(node, label) {
+  const ports = node.liveMonitor?.ports;
+  if (!ports) return null;
+  if (ports[label]) return { name: label, data: ports[label] };
+  for (const [k, v] of Object.entries(ports)) {
+    if (v?.defaultName && v.defaultName === label) return { name: k, data: v };
+  }
+  return null;
+}
+
 function renderCardHtml(node, opts = {}) {
   const { isGhost = false, ghostPorts = null } = opts;
+  const isReal = workspaceScope === 'real';
   const kind = kindOf(node);
   const tier = tierOf(node);
   const client = node.role === 'Клиент' ? 'client' : '';
@@ -877,11 +911,17 @@ function renderCardHtml(node, opts = {}) {
     const peerGroup = peerNode && topCollapsedGroupOnCurrentView(peerNode);
     const peerText = peerGroup ? peerGroup.name : peerNode?.name;
     const label = portName(node, port);
-    const livePort = workspaceScope === 'real' ? node.liveMonitor?.ports?.[label] : null;
+    const liveMatch = isReal ? matchLivePort(node, label) : null;
+    const livePort = liveMatch?.data || null;
     const realPortCls = livePort ? (livePort.up ? 'real-up' : 'real-down') : '';
+    const rateTip = livePort && (livePort.rxBps != null || livePort.txBps != null)
+      ? ` · ↓${formatBps(livePort.rxBps || 0)} ↑${formatBps(livePort.txBps || 0)}` : '';
+    const portTip = livePort
+      ? `${liveMatch.name}: ${livePort.up ? 'UP' : 'DOWN'}${livePort.disabled ? ' (disabled)' : ''}${rateTip}${livePort.comment ? ` · ${livePort.comment}` : ''}`
+      : (peer ? portLabel(peer) : 'Свободный порт');
     return `<button class="port ${link ? 'wired' : ''} ${link && linkUp(link) ? 'live' : ''} ${realPortCls} ${samePort(armed, endpoint) ? 'armed' : ''}"
                    data-id="${node.id}" data-port="${port}" data-side="${portSide(endpoint, peer)}"
-                   aria-label="${portLabel(endpoint)}" title="${peer ? portLabel(peer) : 'Свободный порт'}">
+                   aria-label="${portLabel(endpoint)}" title="${escapeText(portTip)}">
               <span class="port-name">${escapeText(label)}</span>
               ${peerText ? `<span class="port-peer">${escapeText(peerText)}</span>` : ''}
             </button>`;
@@ -889,11 +929,14 @@ function renderCardHtml(node, opts = {}) {
   const modelLabel = isGhost ? '↗ Внешний (портал)' : (kind === 'router' ? (modelOf(node) || 'CHR') : (kind === 'device' ? (node.model || 'Оборудование') : kinds[kind].label));
   const devRole = node.modelInfo?.hardware?.role;
   const cardIconName = kind === 'device' ? (devRole === 'ap' ? 'wifi' : (devRole === 'router' ? 'router' : (devRole === 'server' ? 'pc' : 'switch'))) : kind;
-  const httpUrl = node.status === 'running' && node.ready?.includes('http') ? `${location.protocol}//${location.hostname}:${node.http}/` : null;
+  const realHost = isReal ? node.realAccess?.host : '';
+  const realWebUrl = (isReal && realHost) ? `${node.realAccess?.useHttps || node.realAccess?.port === 443 ? 'https' : 'http'}://${realHost}/` : null;
+  const httpUrl = !isReal && node.status === 'running' && node.ready?.includes('http') ? `${location.protocol}//${location.hostname}:${node.http}/` : realWebUrl;
   const quickBar = `<div class="card-quick">
-    ${node.console ? `<button type="button" data-quick="console" data-id="${node.id}" title="Консоль QEMU">${icon('terminal')}</button>` : ''}
+    ${isReal && realHost ? `<button type="button" data-quick="real-poll" data-id="${node.id}" title="Опросить устройство">${icon('network')}</button>` : ''}
+    ${!isReal && node.console ? `<button type="button" data-quick="console" data-id="${node.id}" title="Консоль QEMU">${icon('terminal')}</button>` : ''}
     ${httpUrl ? `<a href="${httpUrl}" target="_blank" rel="noopener noreferrer" title="Открыть WebFig">${icon('external')}</a>` : ''}
-    ${hasPowerControls(node) ? `<button type="button" data-quick="${canStartNode(node) ? 'start' : 'stop'}" data-id="${node.id}" title="${canStartNode(node) ? 'Запустить' : 'Остановить'}" ${node.status === 'stopping' ? 'disabled' : ''}>${icon(canStartNode(node) ? 'play' : 'stop')}</button>` : ''}
+    ${!isReal && hasPowerControls(node) ? `<button type="button" data-quick="${canStartNode(node) ? 'start' : 'stop'}" data-id="${node.id}" title="${canStartNode(node) ? 'Запустить' : 'Остановить'}" ${node.status === 'stopping' ? 'disabled' : ''}>${icon(canStartNode(node) ? 'play' : 'stop')}</button>` : ''}
     <button type="button" data-quick="menu" data-id="${node.id}" title="Действия">${icon('more')}</button>
   </div>`;
   const expandBtn = (hiddenCount > 0 || (compactPorts && isExpanded && node.ports.length > 3))
@@ -904,9 +947,9 @@ function renderCardHtml(node, opts = {}) {
   const pos = displayPosition(node);
   const realBadge = (workspaceScope === 'real' && node.liveMonitor)
     ? (node.liveMonitor.online
-      ? `🟢 ${node.liveMonitor.rttMs ?? 0}ms${node.liveMonitor.cpuLoad !== undefined ? ` · CPU ${node.liveMonitor.cpuLoad}%` : ''}`
+      ? `🟢 ${node.liveMonitor.rttMs ?? 0}ms${node.liveMonitor.cpuLoad !== undefined ? ` · CPU ${node.liveMonitor.cpuLoad}%` : ''}${node.liveMonitor.temperature ? ` · ${node.liveMonitor.temperature}°C` : ''}`
       : '🔴 Offline')
-    : '';
+    : (workspaceScope === 'real' ? (node.realAccess?.host ? `🔌 ${node.realAccess.host}` : '⚪ Без IP') : '');
   const l3Badge = realBadge || ((uiMode === 'design' && activeLayer === 'l3')
     ? (node.mgmtIp || node.gateway || node.network?.address || (tier === 'core' ? 'L3 Core / VRRP' : ''))
     : '');
@@ -1094,26 +1137,33 @@ function hint() {
 }
 
 function renderLabOverview(root) {
-  const devicesList = startable();
-  const running = devicesList.filter((n) => n.status === 'running').length;
-  const stopped = devicesList.filter((n) => n.status === 'stopped').length;
-  const starting = devicesList.filter((n) => ['starting', 'queued'].includes(n.status)).length;
+  const isReal = workspaceScope === 'real';
+  const devicesList = isReal ? lab.nodes : startable();
+  const running = isReal
+    ? lab.nodes.filter((n) => n.liveMonitor?.online).length
+    : devicesList.filter((n) => n.status === 'running').length;
+  const stopped = isReal
+    ? lab.nodes.filter((n) => !n.realAccess?.host).length
+    : devicesList.filter((n) => n.status === 'stopped').length;
+  const starting = isReal
+    ? lab.nodes.filter((n) => n.realAccess?.host && !n.liveMonitor).length
+    : devicesList.filter((n) => ['starting', 'queued'].includes(n.status)).length;
   const issues = lab.nodes.filter(hasIssue);
   const modelCounts = new Map();
   for (const n of lab.nodes) {
-    const key = kindOf(n) === 'router' ? (modelOf(n) || 'CHR') : kinds[kindOf(n)].label;
+    const key = kindOf(n) === 'router' ? (modelOf(n) || (isReal ? 'MikroTik' : 'CHR')) : kinds[kindOf(n)].label;
     modelCounts.set(key, (modelCounts.get(key) || 0) + 1);
   }
   root.innerHTML = `
     <div class="details-banner">
       <span class="detail-icon">${icon('network')}</span>
-      <div><h3>Обзор стенда</h3><p>${lab.nodes.length} устройств · ${lab.links.length} связей</p></div>
+      <div><h3>${isReal ? 'Реальная сеть' : 'Обзор стенда'}</h3><p>${lab.nodes.length} устройств · ${lab.links.length} связей</p></div>
     </div>
     <div class="overview-grid">
-      <div class="stat-card ok"><strong>${running}/${devicesList.length}</strong><span>CHR работают</span></div>
-      <div class="stat-card ${issues.length ? 'err' : ''}"><strong>${issues.length}</strong><span>С проблемами</span></div>
-      <div class="stat-card"><strong>${starting}</strong><span>Запускаются</span></div>
-      <div class="stat-card"><strong>${stopped}</strong><span>Остановлены</span></div>
+      <div class="stat-card ok"><strong>${running}/${devicesList.length}</strong><span>${isReal ? 'Онлайн' : 'CHR работают'}</span></div>
+      <div class="stat-card ${issues.length ? 'err' : ''}"><strong>${issues.length}</strong><span>${isReal ? 'Офлайн / Ошибка' : 'С проблемами'}</span></div>
+      <div class="stat-card"><strong>${starting}</strong><span>${isReal ? 'Ждут опроса' : 'Запускаются'}</span></div>
+      <div class="stat-card"><strong>${stopped}</strong><span>${isReal ? 'Без IP-доступа' : 'Остановлены'}</span></div>
     </div>
     <div class="detail-section">
       <h4>Состав по моделям</h4>
@@ -1183,12 +1233,27 @@ function renderRealAccessSection(node) {
   const acc = node.realAccess || {};
   const mon = node.liveMonitor;
   const proto = acc.protocol || 'mikrotik-api';
+  const liveParts = mon?.online
+    ? [
+        `🟢 Онлайн · RTT ${mon.rttMs ?? '—'} мс`,
+        mon.cpuLoad !== undefined ? `CPU ${mon.cpuLoad}%` : '',
+        mon.memPct !== undefined ? `RAM ${mon.memPct}%` : '',
+        mon.temperature ? `${mon.temperature}°C` : '',
+        mon.voltage ? `${mon.voltage}V` : '',
+        mon.uptime ? `Up ${escapeText(mon.uptime)}` : '',
+        mon.version ? `v${escapeText(mon.version)}` : '',
+        mon.boardName ? escapeText(mon.boardName) : '',
+      ].filter(Boolean).join(' · ')
+    : '';
   const liveInfo = mon
     ? (mon.online
-      ? `<p class="form-note" style="color:#065f46;font-weight:600">🟢 Онлайн · RTT ${mon.rttMs ?? '—'} мс${mon.cpuLoad !== undefined ? ` · CPU ${mon.cpuLoad}%` : ''}${mon.uptime ? ` · Up ${escapeText(mon.uptime)}` : ''}${mon.version ? ` · v${escapeText(mon.version)}` : ''}</p>`
+      ? `<p class="form-note" style="color:#065f46;font-weight:600">${liveParts}</p>`
       : `<p class="failure">🔴 Недоступен: ${escapeText(mon.error || 'таймаут')}</p>`)
     : '<p class="form-note">Задайте IP и протокол, затем нажмите «Сохранить и опросить».</p>';
   const livePortsCount = mon?.ports ? Object.keys(mon.ports).length : 0;
+  const userVal = proto === 'snmp-v2c'
+    ? (acc.snmpCommunity && acc.snmpCommunity !== '********' ? acc.snmpCommunity : (acc.hasCommunity ? '' : 'public'))
+    : (acc.username || 'admin');
   return `<div class="detail-section"><h4>🔌 Доступ и мониторинг</h4>
     ${liveInfo}
     ${livePortsCount ? `<p class="form-note">Опрошено портов: ${livePortsCount} (UP: ${Object.values(mon.ports).filter((p) => p.up).length})</p>` : ''}
@@ -1202,8 +1267,8 @@ function renderRealAccessSection(node) {
       </select></label>
       <label style="font-size:11px">Порт<input id="real-acc-port" type="number" min="1" max="65535" value="${acc.port || 8728}"></label>
       <label style="font-size:11px">Host / IP<input id="real-acc-host" value="${escapeText(acc.host || '')}" placeholder="192.168.88.1"></label>
-      <label style="font-size:11px">Логин / Community<input id="real-acc-user" value="${escapeText(proto === 'snmp-v2c' ? (acc.snmpCommunity || 'public') : (acc.username || 'admin'))}"></label>
-      <label style="font-size:11px">Пароль<input id="real-acc-pass" type="password" value="${escapeText(acc.password || '')}" placeholder="••••••"></label>
+      <label style="font-size:11px">${proto === 'snmp-v2c' ? 'SNMP Community' : 'Логин'}<input id="real-acc-user" value="${escapeText(userVal)}" placeholder="${proto === 'snmp-v2c' && acc.hasCommunity ? 'сохранено' : ''}"></label>
+      <label style="font-size:11px">Пароль<input id="real-acc-pass" type="password" value="" placeholder="${acc.hasPassword ? 'сохранено (оставьте пустым)' : '••••••'}"></label>
       <label class="port-choice" style="align-self:end"><input id="real-acc-poll" type="checkbox" ${acc.pollEnabled !== false ? 'checked' : ''}><span>Автоопрос</span></label>
     </div>
     <div class="action-pair" style="margin-top:8px">
@@ -1213,6 +1278,73 @@ function renderRealAccessSection(node) {
     <div id="real-neighbors-box" style="margin-top:6px"></div>
     <button type="button" class="button light details-action" data-clone-real-personal="${node.id}" style="margin-top:6px">Клонировать всю сеть в Мой граф</button>
   </div>`;
+}
+
+function renderRealDeviceDetails(root, node) {
+  const acc = node.realAccess || {};
+  const mon = node.liveMonitor;
+  const proto = acc.protocol || 'mikrotik-api';
+  const host = acc.host || '';
+  const statusCls = mon ? (mon.online ? 'running' : 'error') : 'stopped';
+  const statusTxt = mon ? (mon.online ? 'Онлайн' : 'Офлайн / Ошибка') : 'Не опрашивался';
+  const webUrl = host ? `${acc.useHttps || acc.port === 443 ? 'https' : 'http'}://${host}/` : '';
+  const livePorts = node.ports.map((port) => {
+    const endpoint = [node.id, port];
+    const cable = linkAt(endpoint);
+    const peer = cable && farPort(cable, endpoint);
+    const peerNode = peer && nodeById(peer[0]);
+    const label = portName(node, port);
+    const lm = matchLivePort(node, label);
+    const lp = lm?.data;
+    const dot = lp ? (lp.up ? '🟢' : (lp.disabled ? '⚪' : '🔴')) : '';
+    const rate = lp && (lp.rxBps != null || lp.txBps != null) ? ` ↓${formatBps(lp.rxBps || 0)} ↑${formatBps(lp.txBps || 0)}` : '';
+    const alias = lm && lm.name !== label ? ` (${lm.name})` : '';
+    const cmt = lp?.comment ? ` · ${lp.comment}` : '';
+    return `<li><code>${dot ? `${dot} ` : ''}${escapeText(label + alias)}</code>${cable
+      ? `<span class="port-row-peer">
+           <a href="#node-${peerNode.id}" data-focus-node="${peerNode.id}">${escapeText(portLabel(peer))}</a>
+           <button type="button" class="unlink-mini" data-unlink-id="${cable.id}" title="Отключить кабель">${icon('close')}</button>
+         </span>`
+      : `<span style="font-size:11px;color:#556f82">${escapeText((rate + cmt).trim() || (lp ? (lp.up ? 'UP' : 'DOWN') : 'Свободен'))}</span>`}</li>`;
+  });
+  const cli = cliState.get(node.id) || { cmd: '/ip/address/print', output: '', busy: false };
+  const canCli = !!host && ['mikrotik-api', 'mikrotik-rest', 'mikrotik-ssh'].includes(proto);
+  root.innerHTML = `<div class="details-banner">
+      <span class="detail-icon ${kindOf(node)}">${icon(kindOf(node) === 'device' ? (node.modelInfo?.hardware?.role === 'ap' ? 'wifi' : 'switch') : 'router')}</span>
+      <div><h3>${escapeText(node.name)}</h3><p class="device-comment">${escapeText(subtitleOf(node))}</p></div>
+    </div>
+    <div class="details-status">
+      <span class="details-status-left"><i class="status-dot ${statusCls}"></i>${statusTxt}</span>
+      <button type="button" class="button-link" data-action="name">Изменить</button>
+    </div>
+    ${renderGhostJumpBanner(node)}
+    ${host ? `<div class="action-pair" style="margin-bottom:8px">
+      <a class="button light" href="${escapeText(webUrl)}" target="_blank" rel="noopener noreferrer">WebFig ${icon('external')}</a>
+      <button type="button" class="button light" data-real-copy="${escapeText(host)}">WinBox IP</button>
+      <button type="button" class="button light" data-real-copy="ssh ${escapeText(acc.username || 'admin')}@${escapeText(host)}">SSH</button>
+    </div>` : ''}
+    ${renderRealAccessSection(node)}
+    ${canCli ? `<div class="detail-section">
+      <h4>🖥 CLI-диагностика на железе</h4>
+      <div class="cli-presets">
+        <button type="button" class="cli-chip" data-real-cli-cmd="/ip/address/print">IP адреса</button>
+        <button type="button" class="cli-chip" data-real-cli-cmd="/interface/print">Интерфейсы</button>
+        <button type="button" class="cli-chip" data-real-cli-cmd="/ip/neighbor/print">Соседи</button>
+        <button type="button" class="cli-chip" data-real-cli-cmd="/ip/route/print">Маршруты</button>
+        <button type="button" class="cli-chip" data-real-cli-cmd="/system/resource/print">Ресурсы</button>
+        <button type="button" class="cli-chip" data-real-cli-cmd="/log/print">Логи</button>
+      </div>
+      <form class="cli-form" data-real-cli-form="${node.id}">
+        <input class="cli-input" value="${escapeText(cli.cmd)}" placeholder="/ip/address/print" spellcheck="false" autocomplete="off">
+        <button type="submit" class="button confirm" ${cli.busy ? 'disabled' : ''}>${cli.busy ? '…' : 'Выполнить'}</button>
+      </form>
+      ${cli.output ? `<pre class="cli-output">${escapeText(cli.output)}</pre>` : ''}
+    </div>` : ''}
+    <div class="detail-section"><h4>Интерфейсы (${node.ports.length})</h4><ul class="port-list">${livePorts.join('')}</ul>
+      <button class="button light details-action" data-action="ports" style="margin-top:6px">Настроить порты</button>
+    </div>
+    ${renderNodeGroupSection(node)}
+    <div class="detail-section"><button class="button delete-action" data-action="delete">${icon('trash')}Удалить устройство</button></div>`;
 }
 
 function renderGroupDetails(root, grp) {
@@ -1371,6 +1503,10 @@ function renderDetails() {
       : '<span>Свободен</span>'}</li>`;
   });
   const kind = kindOf(node);
+  if (workspaceScope === 'real') {
+    renderRealDeviceDetails(root, node);
+    return;
+  }
   if (kind === 'pc') {
     root.innerHTML = `<div class="details-banner"><span class="detail-icon pc">${icon('pc')}</span>
       <div><h3>${escapeText(node.name)}</h3><p class="device-comment">${escapeText(subtitleOf(node))}</p></div></div>
