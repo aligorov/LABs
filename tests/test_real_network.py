@@ -336,15 +336,16 @@ class RealNetworkTests(unittest.TestCase):
         vlans2 = flab.graph['nodes'][1]['vlans']
         self.assertEqual(vlans2, [{'id': 100, 'name': 'vlan100-PROD', 'comment': 'Users', 'subnet': '10.100.0.1/24'}])
 
-        # REST failure falls back to SSH print terse
+        # REST failure falls back to SSH /export (including line continuations & DHCP network)
         with mock.patch.object(mcp, '_rest_call', side_effect=RuntimeError('REST down')), \
              mock.patch.object(mcp, '_ssh_exec', side_effect=[
-                 ' 0 R name="vlan30-DMZ" vlan-id=30 comment="DMZ"',
-                 ' 0 address=10.30.0.1/24 interface="vlan30-DMZ"',
+                 '/interface vlan\nadd interface=br-core name=vlan30-DMZ \\\n    vlan-id=30 comment="DMZ"',
+                 '/ip address\nadd address=10.30.0.1/24 interface=vlan30-DMZ',
+                 '/ip dhcp-server network\nadd address=10.30.0.0/24 gateway=10.30.0.1',
              ]):
             res_ssh = mcp._call_tool('lab_sync_from_router', {'router': 'CORE1'})
         self.assertFalse(res_ssh.get('isError'))
-        self.assertEqual(flab.graph['nodes'][0]['vlans'], [{'id': 30, 'name': 'vlan30-DMZ', 'comment': 'DMZ', 'subnet': '10.30.0.1/24'}])
+        self.assertEqual(flab.graph['nodes'][0]['vlans'], [{'id': 30, 'name': 'vlan30-DMZ', 'comment': 'DMZ', 'subnet': '10.30.0.0/24'}])
 
         res_real = mcp._call_tool('real_manage_topology', {
             'action': 'add_node',

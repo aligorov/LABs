@@ -752,17 +752,32 @@ class McpServer:
         raise McpError(-32602, f'Port not found on {node["name"]}: {port_ref}')
 
     @staticmethod
-    def _extract_vlans_from_text(vlan_text, addr_text=''):
+    def _unfold_rsc(text):
+        return re.sub(r'\\\r?\n\s*', ' ', text or '')
+
+    @classmethod
+    def _extract_vlans_from_text(cls, vlan_text, addr_text='', dhcp_net_text=''):
         addr_by_if = {}
-        for line in (addr_text or '').splitlines():
-            m_addr = re.search(r'address=(\S+)', line)
+        for line in cls._unfold_rsc(addr_text).splitlines():
+            m_addr = re.search(r'address=(?:"([^"]+)"|(\S+))', line)
             m_if = re.search(r'interface=(?:"([^"]+)"|(\S+))', line)
             if m_addr and m_if:
                 ifn = m_if.group(1) or m_if.group(2)
-                addr_by_if.setdefault(ifn, m_addr.group(1).strip('"'))
+                addr = (m_addr.group(1) or m_addr.group(2) or '').strip()
+                if addr:
+                    addr_by_if.setdefault(ifn, addr)
+        dhcp_by_gw = {}
+        for line in cls._unfold_rsc(dhcp_net_text).splitlines():
+            m_net = re.search(r'address=(?:"([^"]+)"|(\S+))', line)
+            m_gw = re.search(r'gateway=(?:"([^"]+)"|(\S+))', line)
+            if m_net and m_gw:
+                net = (m_net.group(1) or m_net.group(2) or '').strip()
+                gw = (m_gw.group(1) or m_gw.group(2) or '').strip()
+                if net and gw:
+                    dhcp_by_gw.setdefault(gw, net)
         vlans_out = []
         seen = set()
-        for line in (vlan_text or '').splitlines():
+        for line in cls._unfold_rsc(vlan_text).splitlines():
             m_vid = re.search(r'vlan-id=(\d+)', line)
             if not m_vid:
                 continue
@@ -779,7 +794,9 @@ class McpServer:
                 if cmt:
                     entry['comment'] = cmt[:160]
             if addr_by_if.get(vname):
-                entry['subnet'] = str(addr_by_if[vname])[:48]
+                iface_ip = str(addr_by_if[vname])[:48]
+                ip_only = iface_ip.split('/')[0]
+                entry['subnet'] = dhcp_by_gw.get(ip_only, iface_ip)[:48]
             vlans_out.append(entry)
         vlans_out.sort(key=lambda x: x['id'])
         return vlans_out
@@ -819,9 +836,10 @@ class McpServer:
                 vlans_out.sort(key=lambda x: x['id'])
                 source = 'rest'
             except Exception:
-                v_ssh = self._ssh_exec(node['id'], creds['username'], creds['password'], '/interface vlan print terse without-paging', timeout=15)
-                a_ssh = self._ssh_exec(node['id'], creds['username'], creds['password'], '/ip address print terse without-paging', timeout=15)
-                vlans_out = self._extract_vlans_from_text(v_ssh, a_ssh)
+                v_ssh = self._ssh_exec(node['id'], creds['username'], creds['password'], '/interface/vlan/export', timeout=15)
+                a_ssh = self._ssh_exec(node['id'], creds['username'], creds['password'], '/ip/address/export', timeout=15)
+                d_ssh = self._ssh_exec(node['id'], creds['username'], creds['password'], '/ip/dhcp-server/network/export', timeout=15)
+                vlans_out = self._extract_vlans_from_text(v_ssh, a_ssh, d_ssh)
                 source = 'ssh'
             if sync_script:
                 rsc = self._ssh_exec(node['id'], creds['username'], creds['password'], '/export', timeout=40)
@@ -830,7 +848,7 @@ class McpServer:
         else:
             raw_script = self.lab.lookup(node['id']).get('script', '')
             if raw_script.strip():
-                vlans_out = self._extract_vlans_from_text(raw_script, raw_script)
+                vlans_out = self._extract_vlans_from_text(raw_script, raw_script, raw_script)
             else:
                 vlans_out = list(node.get('vlans') or [])
                 source = 'cached'
