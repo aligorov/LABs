@@ -11,6 +11,7 @@ if str(ROOT) not in sys.path:
 from auth_notify import AuthManager, NotificationManager
 from http_handler import Handler
 from lab_store import LabStore
+from mcp_server import McpServer, tool_allowed
 from real_discovery import extract_phys_port, match_device_model
 from real_network import RealNetworkManager, _ber_oid, _decode_oid, _snmp_packet
 
@@ -281,6 +282,56 @@ class RealNetworkTests(unittest.TestCase):
         self.assertFalse(auth.has_min_role(mon, Handler._required_role('/api/lab/start', 'POST')))
         self.assertFalse(auth.has_min_role(mon, Handler._required_role('/api/credentials', 'GET')))
         self.assertFalse(auth.has_min_role(mon, Handler._required_role('/api/nodes', 'POST')))
+
+    def test_mcp_full_control_tools_and_sync_from_router(self):
+        self.assertTrue(tool_allowed('lab_manage_node', 'admin'))
+        self.assertTrue(tool_allowed('lab_sync_from_router', 'engineer'))
+        self.assertFalse(tool_allowed('lab_manage_node', 'viewer'))
+        self.assertFalse(tool_allowed('lab_manage_node', 'monitor'))
+        self.assertFalse(tool_allowed('real_manage_topology', 'monitor'))
+
+        class FakeLab:
+            def __init__(self, store, real, state_dir):
+                self.store = store
+                self.real = real
+                self.state = Path(state_dir)
+                self.graph = {
+                    'nodes': [{'id': 1, 'name': 'CORE1', 'kind': 'router', 'ports': [1, 2], 'portNames': {'1': 'ether1', '2': 'ether2'}}],
+                    'links': [],
+                    'groups': [],
+                    'notes': [],
+                }
+
+            def snapshot(self, include_scripts=True):
+                return {**self.graph, 'nodes': [{**n, 'status': 'running'} for n in self.graph['nodes']]}
+
+            def credentials(self, slot):
+                return {'username': 'admin', 'password': 'pw'}
+
+            def edit_node(self, slot, data):
+                for n in self.graph['nodes']:
+                    if n['id'] == slot:
+                        n.update(data)
+
+        flab = FakeLab(self.store, self.real, self.tmp.name)
+        mcp = McpServer(flab)
+
+        with mock.patch.object(mcp, '_rest_call', side_effect=[
+            [{'vlan-id': 10, 'name': 'vlan10-MGMT', 'comment': 'Prod MGMT'}, {'vlan-id': 20, 'name': 'vlan20-SRV'}],
+            [{'interface': 'vlan10-MGMT', 'address': '10.10.10.1/24'}],
+        ]):
+            res = mcp._call_tool('lab_sync_from_router', {'router': 'CORE1'})
+        self.assertFalse(res.get('isError'))
+        vlans = flab.graph['nodes'][0]['vlans']
+        self.assertEqual([v['id'] for v in vlans], [10, 20])
+        self.assertEqual(vlans[0]['subnet'], '10.10.10.1/24')
+
+        res_real = mcp._call_tool('real_manage_topology', {
+            'action': 'add_node',
+            'data': {'name': 'SW-PROD', 'kind': 'device', 'realAccess': {'protocol': 'snmp-v2c', 'host': '10.0.0.5'}},
+        })
+        self.assertFalse(res_real.get('isError'))
+        self.assertEqual(len(self.real.get_graph()['nodes']), 1)
 
 
 if __name__ == '__main__':

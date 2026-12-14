@@ -292,6 +292,104 @@ TOOLS = [
             'additionalProperties': False,
         },
     },
+    {
+        'name': 'lab_manage_node',
+        'description': 'Create, update, move, delete any node in the NetForge Studio project, or manage its VLANs, portPlan, CAD metadata (mgmtIp, mgmtVlan, rackUnit), and startup .rsc script so the browser UI updates immediately.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'action': {'type': 'string', 'enum': ['add', 'update', 'delete', 'get_script', 'set_script']},
+                'node': {'type': ['string', 'integer'], 'description': 'Target node name or slot ID (required except for add)'},
+                'data': {'type': 'object', 'description': 'Fields: name, kind, model, ports, comment, x, y, mgmtIp, mgmtVlan, rackUnit, vlans ([{id,name,comment,subnet}]), portPlan, groupId, script'},
+            },
+            'required': ['action'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'lab_manage_link',
+        'description': 'Create, update (vlans, label, lag, media, speedMbps, lengthM, disabled), or delete cables in the NetForge Studio project.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'action': {'type': 'string', 'enum': ['add', 'update', 'delete']},
+                'link_id': {'type': 'string', 'description': 'Cable ID for update/delete'},
+                'a': {'type': 'object', 'description': 'Endpoint A for add: {node: name_or_id, port: port_num_or_name}'},
+                'b': {'type': 'object', 'description': 'Endpoint B for add: {node: name_or_id, port: port_num_or_name}'},
+                'data': {'type': 'object', 'description': 'Link metadata: vlans, label, lag, media, speedMbps, lengthM, disabled'},
+            },
+            'required': ['action'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'lab_manage_groups_notes',
+        'description': 'Create, update, or delete submap groups/racks and sticky notes on the topology canvas.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'action': {'type': 'string', 'enum': ['add_group', 'update_group', 'delete_group', 'add_note', 'update_note', 'delete_note']},
+                'id': {'type': 'string', 'description': 'Group ID or Note ID for update/delete'},
+                'data': {'type': 'object', 'description': 'Group/note fields (name, comment, x, y, rackUnits, expanded, nodeIds, text, color)'},
+            },
+            'required': ['action'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'lab_sync_from_router',
+        'description': 'Sync live RouterOS VLANs, comments, and subnets from one or all running CHR routers directly into the NetForge Studio project UI (updates node.vlans so the VLAN filter dropdown and BOM reflect actual router configs). Optionally also saves exported .rsc to startup script.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'router': {'type': ['string', 'integer'], 'description': 'Optional router name or slot ID; omit to sync all running CHR routers'},
+                'sync_script': {'type': 'boolean', 'default': False, 'description': 'Also export running /export config into node startup script'},
+            },
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'lab_set_ui_mode',
+        'description': 'Switch NetForge Studio UI mode between "lab" (Emulation) and "design" (CAD/Blueprint).',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'ui_mode': {'type': 'string', 'enum': ['lab', 'design']},
+            },
+            'required': ['ui_mode'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'lab_configurations',
+        'description': 'List, save, or load saved project snapshots in the NetForge Studio catalog.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'action': {'type': 'string', 'enum': ['list', 'save', 'load']},
+                'name': {'type': 'string', 'description': 'Snapshot name for save'},
+                'folder': {'type': 'string', 'default': ''},
+                'id': {'type': 'string', 'description': 'Snapshot ID for load'},
+            },
+            'required': ['action'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'real_manage_topology',
+        'description': 'Create, update, or delete nodes, links, access profiles, and alert rules in the Monitoring (Real Network) workspace.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'action': {'type': 'string', 'enum': ['add_node', 'update_node', 'delete_node', 'add_link', 'update_link', 'delete_link']},
+                'slot': {'type': 'integer', 'description': 'Node slot ID in Monitoring'},
+                'link_id': {'type': 'string', 'description': 'Link ID in Monitoring'},
+                'data': {'type': 'object'},
+            },
+            'required': ['action'],
+            'additionalProperties': False,
+        },
+    },
 ]
 
 LOCAL_TOOLS = {tool['name']: tool for tool in TOOLS}
@@ -636,6 +734,60 @@ class McpServer:
             raise McpError(-32602, f'Device {matched["name"]} is {matched.get("kind", "router")}, expected {expected_kind}')
         return matched
 
+    @staticmethod
+    def _resolve_port_num(node, port_ref):
+        if isinstance(port_ref, int):
+            return port_ref
+        s = str(port_ref or '').strip()
+        if s.isdigit():
+            return int(s)
+        low = s.lower()
+        for p_str, pname in (node.get('portNames') or {}).items():
+            if str(pname).lower() == low:
+                return int(p_str)
+        m = re.fullmatch(r'ether(\d+)', low)
+        if m:
+            return int(m.group(1))
+        raise McpError(-32602, f'Port not found on {node["name"]}: {port_ref}')
+
+    def _sync_router_to_ui(self, slot, sync_script=False):
+        node = self._resolve_node(slot, expected_kind='router')
+        if node['status'] != 'running':
+            raise McpError(-32000, f'Router {node["name"]} is not running')
+        creds = self.lab.credentials(node['id'])
+        if_vlans = self._rest_call(node['id'], creds['username'], creds['password'], 'GET', 'interface/vlan')
+        ip_addrs = self._rest_call(node['id'], creds['username'], creds['password'], 'GET', 'ip/address')
+        addr_by_if = {}
+        for a in (ip_addrs if isinstance(ip_addrs, list) else []):
+            ifname = a.get('interface')
+            if ifname and a.get('address') and ifname not in addr_by_if:
+                addr_by_if[ifname] = a['address']
+        vlans_out = []
+        seen_vids = set()
+        for v in (if_vlans if isinstance(if_vlans, list) else []):
+            try:
+                vid = int(v.get('vlan-id'))
+            except (TypeError, ValueError):
+                continue
+            if not 1 <= vid <= 4094 or vid in seen_vids:
+                continue
+            seen_vids.add(vid)
+            vname = str(v.get('name') or f'VLAN{vid}')[:48]
+            entry = {'id': vid, 'name': vname}
+            if v.get('comment'):
+                entry['comment'] = str(v['comment'])[:160]
+            if addr_by_if.get(vname):
+                entry['subnet'] = str(addr_by_if[vname])[:48]
+            vlans_out.append(entry)
+        vlans_out.sort(key=lambda x: x['id'])
+        patch = {'vlans': vlans_out}
+        if sync_script:
+            rsc = self._ssh_exec(node['id'], creds['username'], creds['password'], '/export', timeout=40)
+            if rsc.strip():
+                patch['script'] = rsc
+        self.lab.edit_node(node['id'], patch)
+        return {'router': node['name'], 'slot': node['id'], 'vlans_synced': len(vlans_out), 'script_synced': bool(sync_script)}
+
     def _router_auth(self, router_ref):
         node = self._resolve_node(router_ref, expected_kind='router')
         if node['status'] != 'running':
@@ -865,6 +1017,127 @@ class McpServer:
                     'infraOnly': bool(args.get('infra_only', True)),
                 })
                 return self._text_result(res)
+
+            if name == 'lab_manage_node':
+                act = args.get('action')
+                data = args.get('data') or {}
+                if act == 'add':
+                    self.lab.add_node(data)
+                    return self._text_result({'ok': True, 'action': 'add', 'nodes_count': len(self.lab.graph['nodes'])})
+                node = self._resolve_node(args.get('node'))
+                slot = node['id']
+                if act == 'delete':
+                    self.lab.delete_nodes([slot])
+                    return self._text_result({'ok': True, 'deleted': slot, 'name': node['name']})
+                if act == 'get_script':
+                    return self._text_result({'slot': slot, 'name': node['name'], 'script': self.lab.lookup(slot).get('script', '')})
+                if act == 'set_script':
+                    self.lab.edit_node(slot, {'script': str(data.get('script') or '')})
+                    return self._text_result({'ok': True, 'slot': slot, 'name': node['name']})
+                if act == 'update':
+                    self.lab.edit_node(slot, data)
+                    return self._text_result({'ok': True, 'slot': slot, 'name': node['name']})
+                raise McpError(-32602, f'Unsupported action: {act}')
+
+            if name == 'lab_manage_link':
+                act = args.get('action')
+                data = args.get('data') or {}
+                if act == 'add':
+                    ep_a = args.get('a') or {}
+                    ep_b = args.get('b') or {}
+                    na = self._resolve_node(ep_a.get('node'))
+                    nb = self._resolve_node(ep_b.get('node'))
+                    pa = self._resolve_port_num(na, ep_a.get('port'))
+                    pb = self._resolve_port_num(nb, ep_b.get('port'))
+                    self.lab.update_link({'a': [na['id'], pa], 'b': [nb['id'], pb]})
+                    created_link = self.lab.graph['links'][-1]
+                    if data:
+                        self.lab.update_link_meta(created_link['id'], data)
+                    return self._text_result({'ok': True, 'link': created_link})
+                lid = str(args.get('link_id') or '').strip()
+                if not lid:
+                    raise McpError(-32602, 'link_id is required')
+                if act == 'delete':
+                    self.lab.update_link(lid, delete=True)
+                    return self._text_result({'ok': True, 'deleted': lid})
+                if act == 'update':
+                    if 'disabled' in data:
+                        self.lab.update_link_state(lid, {'disabled': bool(data['disabled'])})
+                    meta_fields = {k: v for k, v in data.items() if k != 'disabled'}
+                    if meta_fields:
+                        self.lab.update_link_meta(lid, meta_fields)
+                    return self._text_result({'ok': True, 'link_id': lid})
+                raise McpError(-32602, f'Unsupported action: {act}')
+
+            if name == 'lab_manage_groups_notes':
+                act = args.get('action')
+                gid = args.get('id')
+                data = args.get('data') or {}
+                if act == 'add_group':
+                    grp = self.lab.add_group(data)
+                    return self._text_result({'ok': True, 'group': grp})
+                if act == 'update_group':
+                    self.lab.edit_group(gid, data)
+                    return self._text_result({'ok': True, 'id': gid})
+                if act == 'delete_group':
+                    self.lab.delete_group(gid)
+                    return self._text_result({'ok': True, 'deleted': gid})
+                if act == 'add_note':
+                    nt = self.lab.add_note(data)
+                    return self._text_result({'ok': True, 'note': nt})
+                if act == 'update_note':
+                    self.lab.edit_note(gid, data)
+                    return self._text_result({'ok': True, 'id': gid})
+                if act == 'delete_note':
+                    self.lab.delete_note(gid)
+                    return self._text_result({'ok': True, 'deleted': gid})
+                raise McpError(-32602, f'Unsupported action: {act}')
+
+            if name == 'lab_sync_from_router':
+                sync_scr = bool(args.get('sync_script', False))
+                if args.get('router') is not None:
+                    res = self._sync_router_to_ui(args['router'], sync_script=sync_scr)
+                    return self._text_result({'synced': [res]})
+                synced = []
+                for nd in self.lab.snapshot(include_scripts=False)['nodes']:
+                    if nd.get('kind', 'router') == 'router' and nd.get('status') == 'running':
+                        try:
+                            synced.append(self._sync_router_to_ui(nd['id'], sync_script=sync_scr))
+                        except Exception as exc:
+                            synced.append({'router': nd['name'], 'slot': nd['id'], 'error': str(exc)})
+                return self._text_result({'synced': synced})
+
+            if name == 'lab_set_ui_mode':
+                self.lab.set_ui_mode(args.get('ui_mode'))
+                return self._text_result({'ok': True, 'uiMode': args.get('ui_mode')})
+
+            if name == 'lab_configurations':
+                act = args.get('action')
+                if act == 'list':
+                    return self._text_result(self.lab.list_configurations())
+                if act == 'save':
+                    return self._text_result(self.lab.save_configuration(args.get('name'), args.get('folder', '')))
+                if act == 'load':
+                    self.lab.load_configuration(args.get('id'), args.get('folder', ''))
+                    return self._text_result({'ok': True, 'loaded': args.get('id')})
+                raise McpError(-32602, f'Unsupported action: {act}')
+
+            if name == 'real_manage_topology':
+                act = args.get('action')
+                data = args.get('data') or {}
+                if act == 'add_node':
+                    return self._text_result(self.lab.real.add_node(data))
+                if act == 'update_node':
+                    return self._text_result(self.lab.real.edit_node(int(args['slot']), data))
+                if act == 'delete_node':
+                    return self._text_result(self.lab.real.delete_nodes([int(args['slot'])]))
+                if act == 'add_link':
+                    return self._text_result(self.lab.real.add_link(data))
+                if act == 'update_link':
+                    return self._text_result(self.lab.real.edit_link(str(args['link_id']), data))
+                if act == 'delete_link':
+                    return self._text_result(self.lab.real.delete_link(str(args['link_id'])))
+                raise McpError(-32602, f'Unsupported action: {act}')
 
             raise McpError(-32601, f'Unknown tool: {name}')
         except McpError:
