@@ -37,13 +37,21 @@ $('#palette-vendor-tabs')?.addEventListener('click', (event) => {
 
 // Inspector design handlers (Save CAD passport, PortPlan, CLI Generator, Link Meta)
 $('#inspector')?.addEventListener('click', (event) => {
+  const rackNode = event.target.closest('[data-open-node-rack]');
+  if (rackNode) {
+    openRackDialog({ nodeId: Number(rackNode.dataset.openNodeRack) });
+    return;
+  }
+  const rackGroup = event.target.closest('[data-open-rack-group]');
+  if (rackGroup) {
+    openRackDialog({ rackId: rackGroup.dataset.openRackGroup });
+    return;
+  }
   const saveCad = event.target.closest('[data-save-cad]');
   if (saveCad) {
     const nid = Number(saveCad.dataset.saveCad);
     const mgmtIp = $('#cad-mgmt-ip')?.value.trim() || '';
-    const ruRaw = $('#cad-rack-unit')?.value.trim() || '';
     const payload = { mgmtIp };
-    payload.rackUnit = ruRaw ? Number(ruRaw) : null;
     void change(`/api/nodes/${nid}/settings`, 'PATCH', payload).then(() => notify('Паспорт сохранён')).catch(() => {});
     return;
   }
@@ -212,81 +220,6 @@ async function openDrcDialog() {
 $('#drc-button')?.addEventListener('click', () => { void openDrcDialog(); });
 $('#drc-refresh')?.addEventListener('click', () => { void openDrcDialog(); });
 
-// Rack 42U Elevation Dialog
-function openRackDialog() {
-  const dialog = $('#rack-dialog');
-  const select = $('#rack-group-select');
-  const groups = lab.groups || [];
-  if (!groups.length) {
-    select.replaceChildren(new Option('Корень (все стоечные устройства)', '__root__'));
-  } else {
-    const opts = groups.map((g) => new Option(`${g.name} (${g.rackUnits || 42}U)`, g.id));
-    opts.push(new Option('Вне шкафов (Корень)', '__root__'));
-    select.replaceChildren(...opts);
-  }
-  renderRackCabinet();
-  if (!dialog.open) dialog.showModal();
-}
-
-function renderRackCabinet() {
-  const gid = $('#rack-group-select').value;
-  const grp = (lab.groups || []).find((g) => g.id === gid);
-  const capU = grp?.rackUnits || 42;
-  const members = lab.nodes.filter((n) => (gid === '__root__' ? !n.groupId : n.groupId === gid));
-  const slotMap = new Map();
-  const unplaced = [];
-  let nextAutoTop = capU;
-  for (const m of members) {
-    const prof = modelById(m.model) || m.modelInfo || {};
-    const hw = prof.hardware || {};
-    const u = hw.rackUnits ?? (['router', 'switch', 'device'].includes(kindOf(m)) ? 1 : 0);
-    if (u <= 0) continue;
-    let startU = m.rackUnit;
-    if (!startU) {
-      while (nextAutoTop - u + 1 >= 1 && [...Array(u)].some((_, i) => slotMap.has(nextAutoTop - i))) nextAutoTop -= 1;
-      startU = Math.max(1, nextAutoTop - u + 1);
-    }
-    if (startU < 1 || startU + u - 1 > capU) {
-      unplaced.push(m);
-      continue;
-    }
-    for (let i = 0; i < u; i += 1) {
-      slotMap.set(startU + i, { node: m, hw, isHead: i === u - 1 });
-    }
-  }
-  let usedU = 0;
-  let totalW = 0;
-  let upsW = 0;
-  for (const m of members) {
-    const hw = (modelById(m.model) || m.modelInfo || {}).hardware || {};
-    usedU += hw.rackUnits || 0;
-    const pw = hw.powerWatts || 0;
-    if (pw < 0) upsW += Math.abs(pw);
-    else totalW += pw;
-  }
-  let rowsHtml = '';
-  for (let u = capU; u >= 1; u -= 1) {
-    const item = slotMap.get(u);
-    if (item) {
-      const roleCls = item.hw.role === 'ups' ? 'is-ups' : (item.hw.role === 'patch-panel' ? 'is-patch' : 'is-filled');
-      const label = item.isHead ? `${escapeText(item.node.name)} <small style="opacity:.8">(${escapeText(item.node.model || kindOf(item.node))})</small>` : `↳ ${escapeText(item.node.name)}`;
-      const right = item.isHead ? `<small>${escapeText(item.node.mgmtIp || `${item.node.ports.length}п`)}</small>` : '';
-      rowsHtml += `<div class="rack-u-num">${u}U</div><div class="rack-u-slot ${roleCls}"><span>${label}</span>${right}</div>`;
-    } else {
-      rowsHtml += `<div class="rack-u-num">${u}U</div><div class="rack-u-slot is-empty">Свободно</div>`;
-    }
-  }
-  $('#rack-body').innerHTML = `<div class="drc-summary">
-    <span class="drc-pill">Занято: ${usedU} / ${capU}U</span>
-    <span class="drc-pill">Потребление: ${totalW} Вт</span>
-    ${upsW ? `<span class="drc-pill ok">ИБП: ${upsW} Вт</span>` : ''}
-  </div>
-  ${unplaced.length ? `<p class="form-error">Не поместились: ${escapeText(unplaced.map((n) => n.name).join(', '))}</p>` : ''}
-  <div class="rack-cabinet">${rowsHtml}</div>`;
-}
-$('#rack-button')?.addEventListener('click', () => openRackDialog());
-$('#rack-group-select')?.addEventListener('change', () => renderRackCabinet());
-
 // Port Plan Matrix Dialog
 let portPlanNodeId = null;
 async function openPortPlanDialog(nodeId) {
@@ -384,6 +317,17 @@ $('#cli-gen-apply-chr')?.addEventListener('click', async () => {
 
 // ======================== Auth, RBAC, Personal Graph, Share & AI Chat ========================
 function showAuthScreen() {
+  resetAiChat();
+  cliState.clear();
+  workspaceCache.clear();
+  lastScanCandidates = [];
+  window.__lastRealNeighbors = null;
+  const mcp = $('#mcp-dialog');
+  if (mcp?.open) mcp.close();
+  const racks = $('#rack-dialog');
+  if (racks?.open) racks.close();
+  $('#mcp-token').value = '';
+  $('#mcp-client-json').value = '';
   const scr = $('#auth-screen');
   if (!scr) return;
   scr.hidden = false;
@@ -421,6 +365,14 @@ function applyAuthUi() {
   }
 }
 
+function canEditRealGraph() {
+  return ['admin', 'engineer'].includes(authState.user?.role);
+}
+
+function canRunRealDiagnostics() {
+  return canEditRealGraph() || ['operator', 'monitor'].includes(authState.user?.role);
+}
+
 $('#auth-form')?.addEventListener('submit', async (event) => {
   event.preventDefault();
   const errEl = $('#auth-error');
@@ -437,6 +389,7 @@ $('#auth-form')?.addEventListener('submit', async (event) => {
       payload.email = $('#auth-email').value.trim();
     }
     const res = await api(endpoint, 'POST', payload);
+    resetAiChat();
     authState = { ...authState, setupRequired: false, authenticated: true, user: res.user, csrfToken: res.csrfToken };
     applyAuthUi();
     await startAuthenticatedSession();
@@ -665,7 +618,8 @@ $('#inspector')?.addEventListener('click', async (event) => {
           const pLoc = n.localPhysPort || n.interface || '?';
           const pRem = n.remotePhysPort || n.interfaceName || '';
           const hwTxt = (n.board || n.platform || '').replace(/,+$/, '');
-          return `<li><code>${escapeText(pLoc)}${pRem ? `→${escapeText(pRem)}` : ''}</code><span class="port-row-peer"><span>${escapeText(n.identity || n.mac)} <small>${escapeText([n.address, hwTxt].filter(Boolean).join(' · '))}</small></span><button type="button" class="button-link" data-real-add-neighbor="${idx}" title="Добавить на карту с точными портами">+ На карту</button></span></li>`;
+          const add = canEditRealGraph() ? `<button type="button" class="button-link" data-real-add-neighbor="${idx}" title="Добавить на карту с точными портами">+ На карту</button>` : '';
+          return `<li><code>${escapeText(pLoc)}${pRem ? `→${escapeText(pRem)}` : ''}</code><span class="port-row-peer"><span>${escapeText(n.identity || n.mac)} <small>${escapeText([n.address, hwTxt].filter(Boolean).join(' · '))}</small></span>${add}</span></li>`;
         }).join('')}</ul>`
         : '<p class="form-note">Соседей по LLDP/MNDP не обнаружено.</p>';
     } catch (err) {
@@ -719,6 +673,11 @@ $('#inspector')?.addEventListener('submit', async (event) => {
 let lastScanCandidates = [];
 
 $('#real-scan-btn')?.addEventListener('click', () => {
+  for (const id of ['scan-user', 'scan-pass', 'scan-comm']) {
+    const field = $(`#${id}`);
+    field.disabled = !canEditRealGraph();
+    if (field.disabled) field.value = id === 'scan-comm' ? 'public' : '';
+  }
   $('#real-scan-dialog').showModal();
 });
 
@@ -771,7 +730,7 @@ $('#real-scan-form')?.addEventListener('submit', async (event) => {
       camera: '📷 Камера', server: '🖥 Сервер', storage: '💾 NAS', ups: '🔋 ИБП',
       ap: '📶 Wi-Fi', router: '🌐 Роутер', switch: '🔀 Свитч', host: '🖥 Хост',
     };
-    applyBtn.hidden = false;
+    applyBtn.hidden = !canEditRealGraph();
     box.innerHTML = `<table class="bom-table" style="width:100%;font-size:12px">
       <thead><tr>
         <th style="width:28px"><input type="checkbox" id="scan-check-all" checked></th>
@@ -834,6 +793,7 @@ $('#apply-real-scan-btn')?.addEventListener('click', async () => {
     if (!base) continue;
     items.push({
       ...base,
+      detectedModel: base.model,
       name: row.querySelector('.scan-row-name')?.value.trim() || base.name,
       model: row.querySelector('.scan-row-model')?.value || '',
     });
@@ -1370,11 +1330,19 @@ $('#guest-drc-btn')?.addEventListener('click', () => {
   </div>` + (rep.findings || []).map((f) => `<div class="drc-card sev-${escapeText(f.severity)}"><strong>${escapeText(f.title)}</strong><p class="form-note">${escapeText(f.detail)}</p></div>`).join('');
   $('#drc-dialog').showModal();
 });
-$('#guest-rack-btn')?.addEventListener('click', () => openRackDialog());
-
 // Built-in AI Assistant Chat + Provider Config inside #mcp-dialog
 let aiConfigState = null;
 let aiChatHistory = [];
+let aiChatRequest = null;
+
+function resetAiChat() {
+  aiChatRequest = null;
+  aiChatHistory = [];
+  $('#ai-chat-send').disabled = false;
+  $('#ai-chat-input').disabled = false;
+  $('#ai-chat-input').value = '';
+  renderAiChatMessages();
+}
 
 $('#mcp-ai-tabs')?.addEventListener('click', (event) => {
   const btn = event.target.closest('[data-mcp-tab]');
@@ -1461,7 +1429,9 @@ function renderAiChatMessages() {
 
 async function sendAiPrompt(text) {
   const clean = (text || '').trim();
-  if (!clean) return;
+  if (!clean || !authState.authenticated || aiChatRequest) return;
+  const request = {};
+  aiChatRequest = request;
   aiChatHistory.push({ role: 'user', content: clean });
   renderAiChatMessages();
   $('#ai-chat-send').disabled = true;
@@ -1470,14 +1440,21 @@ async function sendAiPrompt(text) {
     const res = await api('/api/ai/chat', 'POST', {
       messages: aiChatHistory.map((m) => ({ role: m.role, content: m.content })),
     }, 65000);
-    aiChatHistory.push({ role: 'assistant', content: res.reply || '(пустой ответ)', toolCalls: res.toolCalls || [] });
+    if (aiChatRequest === request) {
+      aiChatHistory.push({ role: 'assistant', content: res.reply || '(пустой ответ)', toolCalls: res.toolCalls || [] });
+    }
   } catch (err) {
-    aiChatHistory.push({ role: 'assistant', content: `❌ Ошибка ИИ: ${err.message}` });
+    if (aiChatRequest === request) {
+      aiChatHistory.push({ role: 'assistant', content: `❌ Ошибка ИИ: ${err.message}` });
+    }
   } finally {
-    $('#ai-chat-send').disabled = false;
-    $('#ai-chat-input').disabled = false;
-    renderAiChatMessages();
-    $('#ai-chat-input').focus();
+    if (aiChatRequest === request) {
+      aiChatRequest = null;
+      $('#ai-chat-send').disabled = false;
+      $('#ai-chat-input').disabled = false;
+      renderAiChatMessages();
+      $('#ai-chat-input').focus();
+    }
   }
 }
 
@@ -1492,10 +1469,7 @@ $('#ai-chat-form')?.addEventListener('submit', (event) => {
 $('#mcp-pane-ai')?.addEventListener('click', (event) => {
   const qp = event.target.closest('[data-ai-prompt]');
   if (qp) { void sendAiPrompt(qp.dataset.aiPrompt); return; }
-  if (event.target.closest('#ai-clear-chat')) {
-    aiChatHistory = [];
-    renderAiChatMessages();
-  }
+  if (event.target.closest('#ai-clear-chat')) resetAiChat();
 });
 
 function renderRealAccessSection(node) {
@@ -1519,7 +1493,7 @@ function renderRealAccessSection(node) {
     ? (mon.online
       ? `<p class="form-note" style="color:#065f46;font-weight:600">${liveParts}</p>`
       : `<p class="failure">🔴 Недоступен: ${escapeText(mon.error || 'таймаут')}</p>`)
-    : '<p class="form-note">Задайте IP и протокол, затем нажмите «Сохранить и опросить».</p>';
+    : `<p class="form-note">${canEditRealGraph() ? 'Задайте IP и протокол, затем нажмите «Сохранить и опросить».' : 'Устройство ещё не опрашивалось.'}</p>`;
   const livePortsCount = mon?.ports ? Object.keys(mon.ports).length : 0;
   const userVal = proto === 'snmp-v2c'
     ? (acc.snmpCommunity && acc.snmpCommunity !== '********' ? acc.snmpCommunity : (acc.hasCommunity ? '' : 'public'))
@@ -1527,7 +1501,7 @@ function renderRealAccessSection(node) {
   return `<div class="detail-section" data-real-access-form="${node.id}"><h4>🔌 Доступ и мониторинг</h4>
     ${liveInfo}
     ${livePortsCount ? `<p class="form-note">Опрошено портов: ${livePortsCount} (UP: ${Object.values(mon.ports).filter((p) => p.up).length})</p>` : ''}
-    <div class="form-row-2" style="gap:6px;margin-top:6px">
+    ${canEditRealGraph() ? `<div class="form-row-2" style="gap:6px;margin-top:6px">
       <label style="font-size:11px">Протокол<select id="real-acc-proto">
         <option value="mikrotik-api" ${proto === 'mikrotik-api' ? 'selected' : ''}>MikroTik API (8728/8729)</option>
         <option value="mikrotik-rest" ${proto === 'mikrotik-rest' ? 'selected' : ''}>MikroTik REST (443/80)</option>
@@ -1543,9 +1517,9 @@ function renderRealAccessSection(node) {
     </div>
     <div class="action-pair" style="margin-top:8px">
       <button type="button" class="button confirm" data-save-real-access="${node.id}">Сохранить и опросить</button>
+    </div>` : ''}
+    ${acc.host && canRunRealDiagnostics() ? `<div class="action-pair" style="margin-top:6px">
       ${['mikrotik-api', 'mikrotik-rest'].includes(proto) ? `<button type="button" class="button light" data-real-neighbors="${node.id}">📡 Соседи</button>` : ''}
-    </div>
-    ${acc.host ? `<div class="action-pair" style="margin-top:6px">
       <button type="button" class="button light" data-real-snmp-inspect="${node.id}" title="Глубокий опрос SNMP MIB (UniFi Wi-Fi, MikroTik, VLAN, порты)">🔍 SNMP-паспорт</button>
       <button type="button" class="button light" data-real-ai-snmp="${node.id}" title="Запустить ИИ-разбор устройства по SNMP и телеметрии">🤖 ИИ-анализ SNMP</button>
     </div>` : ''}
@@ -1559,6 +1533,7 @@ function renderRealDeviceDetails(root, node) {
   const mon = node.liveMonitor;
   const proto = acc.protocol || 'mikrotik-api';
   const host = acc.host || '';
+  const canEdit = canEditRealGraph();
   const statusCls = mon ? (mon.online ? 'running' : 'error') : 'stopped';
   const statusTxt = mon ? (mon.online ? 'Онлайн' : 'Офлайн / Ошибка') : 'Не опрашивался';
   const webUrl = host ? `${acc.useHttps || acc.port === 443 ? 'https' : 'http'}://${host}/` : '';
@@ -1570,19 +1545,19 @@ function renderRealDeviceDetails(root, node) {
     const label = portName(node, port);
     const lm = matchLivePort(node, label);
     const lp = lm?.data;
-    const dot = lp ? (lp.up ? '🟢' : (lp.disabled ? '⚪' : '🔴')) : '';
+    const dot = lp ? (lp.up ? '🟢' : (lp.disabled || lp.up == null ? '⚪' : '🔴')) : '';
     const rate = lp && (lp.rxBps != null || lp.txBps != null) ? ` ↓${formatBps(lp.rxBps || 0)} ↑${formatBps(lp.txBps || 0)}` : '';
     const alias = lm && lm.name !== label ? ` (${lm.name})` : '';
     const cmt = lp?.comment ? ` · ${lp.comment}` : '';
     return `<li><code>${dot ? `${dot} ` : ''}${escapeText(label + alias)}</code>${cable
       ? `<span class="port-row-peer">
-           <a href="#node-${peerNode.id}" data-focus-node="${peerNode.id}">${escapeText(portLabel(peer))}</a>
-           <button type="button" class="unlink-mini" data-unlink-id="${cable.id}" title="Отключить кабель">${icon('close')}</button>
+           ${peerNode ? `<a href="#node-${peerNode.id}" data-focus-node="${peerNode.id}">${escapeText(portLabel(peer))}</a>` : 'Неизвестный порт'}
+           ${canEdit ? `<button type="button" class="unlink-mini" data-unlink-id="${cable.id}" title="Отключить кабель">${icon('close')}</button>` : ''}
          </span>`
-      : `<span style="font-size:11px;color:#556f82">${escapeText((rate + cmt).trim() || (lp ? (lp.up ? 'UP' : 'DOWN') : 'Свободен'))}</span>`}</li>`;
+      : `<span style="font-size:11px;color:#556f82">${escapeText((rate + cmt).trim() || (lp ? (lp.up == null ? 'Нет статуса' : lp.up ? 'UP' : 'DOWN') : 'Свободен'))}</span>`}</li>`;
   });
   const cli = cliState.get(node.id) || { cmd: '/ip/address/print', output: '', busy: false };
-  const canCli = !!host && ['mikrotik-api', 'mikrotik-rest', 'mikrotik-ssh'].includes(proto);
+  const canCli = canRunRealDiagnostics() && !!host && ['mikrotik-api', 'mikrotik-rest', 'mikrotik-ssh'].includes(proto);
   const wf = mon?.wifi;
   const wifiSection = wf ? `<div class="detail-section">
     <h4>📡 Wi-Fi радио и SSID (${escapeText(wf.vendor || 'SNMP')})</h4>
@@ -1591,7 +1566,7 @@ function renderRealDeviceDetails(root, node) {
     ${wf.radios?.length ? `<ul class="port-list" style="margin-top:4px">${wf.radios.map((r) => `<li><code>${escapeText(r.name)} (${escapeText(r.band)})</code><span>${r.clients} кл. · эфир ${r.cuPct}%</span></li>`).join('')}</ul>` : ''}
   </div>` : (mon?.vlans?.length ? `<div class="detail-section"><h4>Активные VLAN (SNMP)</h4><p class="form-note"><code>${mon.vlans.join(', ')}</code></p></div>` : '');
   const al = node.realAlerts || {};
-  const alertsSection = `<div class="detail-section" data-real-alerts-form="${node.id}">
+  const alertsSection = canEdit ? `<div class="detail-section" data-real-alerts-form="${node.id}">
     <h4>🔔 Уведомления (устройство и порты)</h4>
     <div style="display:flex;flex-wrap:wrap;gap:8px;font-size:12px;margin-bottom:6px">
       <label class="port-choice"><input id="real-al-down" type="checkbox" ${al.notifyDown !== false ? 'checked' : ''}><span>Падение</span></label>
@@ -1607,16 +1582,16 @@ function renderRealDeviceDetails(root, node) {
     </div>
     <div class="action-pair">
       <button type="button" class="button light" data-save-real-alerts="${node.id}">Сохранить уведомления</button>
-      <button type="button" class="button light" data-open-notify-settings title="Общие настройки каналов доставки Telegram и SMTP">⚙ Telegram / SMTP</button>
+      ${authState.user?.role === 'admin' ? '<button type="button" class="button light" data-open-notify-settings title="Общие настройки каналов доставки Telegram и SMTP">⚙ Telegram / SMTP</button>' : ''}
     </div>
-  </div>`;
+  </div>` : '';
   root.innerHTML = `<div class="details-banner">
       <span class="detail-icon ${kindOf(node)}">${icon(tierOf(node) === 'wifi' ? 'wifi' : (kindOf(node) === 'device' ? 'switch' : 'router'))}</span>
       <div><h3>${escapeText(node.name)}</h3><p class="device-comment">${escapeText(subtitleOf(node))}</p></div>
     </div>
     <div class="details-status">
       <span class="details-status-left"><i class="status-dot ${statusCls}"></i>${statusTxt}</span>
-      <button type="button" class="button-link" data-action="name">Изменить</button>
+      ${canEdit ? '<button type="button" class="button-link" data-action="name">Изменить</button>' : ''}
     </div>
     ${renderGhostJumpBanner(node)}
     ${host ? `<div class="action-pair" style="margin-bottom:8px">
@@ -1638,16 +1613,17 @@ function renderRealDeviceDetails(root, node) {
         <button type="button" class="cli-chip" data-real-cli-cmd="/log/print">Логи</button>
       </div>
       <form class="cli-form" data-real-cli-form="${node.id}">
-        <input class="cli-input" value="${escapeText(cli.cmd)}" placeholder="/ip/address/print" spellcheck="false" autocomplete="off">
+        <input class="cli-input" value="${escapeText(cli.cmd)}" placeholder="/ip/address/print" spellcheck="false" autocomplete="off" ${canEdit ? '' : 'readonly'}>
         <button type="submit" class="button confirm" ${cli.busy ? 'disabled' : ''}>${cli.busy ? '…' : 'Выполнить'}</button>
       </form>
       ${cli.output ? `<pre class="cli-output">${escapeText(cli.output)}</pre>` : ''}
     </div>` : ''}
     <div class="detail-section"><h4>Интерфейсы (${node.ports.length})</h4><ul class="port-list">${livePorts.join('')}</ul>
-      <button class="button light details-action" data-action="ports" style="margin-top:6px">Настроить порты</button>
+      ${canEdit ? '<button class="button light details-action" data-action="ports" style="margin-top:6px">Настроить порты</button>' : ''}
     </div>
-    ${renderNodeGroupSection(node)}
-    <div class="detail-section"><button class="button delete-action" data-action="delete">${icon('trash')}Удалить устройство</button></div>`;
+    ${canEdit ? `${renderNodeGroupSection(node)}
+    <div class="detail-section"><button class="button delete-action" data-action="delete">${icon('trash')}Удалить устройство</button></div>` : ''}`;
+  if (!canEdit) root.insertAdjacentHTML('beforeend', renderRackNodeSection(node));
 }
 
 // App Bootstrap

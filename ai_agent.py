@@ -6,7 +6,7 @@ import urllib.error
 import urllib.request
 
 from auth_notify import AuthError
-from mcp_server import TOOLS as MCP_TOOLS
+from mcp_server import TOOLS as MCP_TOOLS, tool_allowed
 
 AI_PROVIDER_PRESETS = {
     'ollama': {
@@ -70,29 +70,7 @@ DEFAULT_SYSTEM_PROMPT = (
     'клиентов Wi-Fi, VLAN и загрузку портов). Перед опасными изменениями кратко поясняй план.'
 )
 
-READONLY_TOOLS = {
-    'lab_topology',
-    'lab_design_audit',
-    'lab_design_bom',
-    'lab_generate_vendor_cli',
-    'mikrotik_list_routers',
-    'lab_audit',
-    'real_network_topology',
-    'real_snmp_inspect',
-}
-MONITOR_TOOLS = {
-    'real_network_topology',
-    'real_snmp_inspect',
-    'real_routeros_cli',
-    'real_discover_network',
-}
-OPERATOR_TOOLS = READONLY_TOOLS | {
-    'lab_node_power',
-    'lab_pc_command',
-    'lab_failover_test',
-    'real_routeros_cli',
-    'real_discover_network',
-}
+MAX_TOOL_CALLS_PER_STEP = 8
 
 
 def _normalize_base_url(url):
@@ -220,13 +198,7 @@ class AiAssistant:
 
     @staticmethod
     def _allowed_tool_names(user_role):
-        if user_role in ('admin', 'engineer'):
-            return {t['name'] for t in MCP_TOOLS}
-        if user_role == 'operator':
-            return OPERATOR_TOOLS
-        if user_role == 'monitor':
-            return MONITOR_TOOLS
-        return READONLY_TOOLS
+        return {tool['name'] for tool in MCP_TOOLS if tool_allowed(tool['name'], user_role)}
 
     def _openai_tools_for_role(self, user_role):
         allowed = self._allowed_tool_names(user_role)
@@ -263,7 +235,7 @@ class AiAssistant:
 
         use_tools = bool(cfg.get('useMcpTools', True))
         tools = self._openai_tools_for_role(user_role) if use_tools else []
-        allowed = self._allowed_tool_names(user_role)
+        allowed = {tool['function']['name'] for tool in tools}
         max_steps = int(cfg.get('maxSteps') or 6)
         tool_log = []
 
@@ -281,7 +253,7 @@ class AiAssistant:
             if not choices:
                 raise RuntimeError('Провайдер ИИ вернул пустой ответ (choices=[])')
             msg = choices[0].get('message') or {}
-            tcalls = msg.get('tool_calls') or []
+            tcalls = (msg.get('tool_calls') or [])[:MAX_TOOL_CALLS_PER_STEP] if tools else []
             if not tcalls:
                 return {
                     'reply': msg.get('content') or '',
@@ -295,7 +267,7 @@ class AiAssistant:
                 'content': msg.get('content') or '',
                 'tool_calls': tcalls,
             })
-            for call in tcalls[:8]:
+            for call in tcalls:
                 cid = call.get('id') or 'call'
                 fn = call.get('function') or {}
                 tname = fn.get('name') or ''
@@ -309,7 +281,8 @@ class AiAssistant:
                     tool_log.append({'name': tname, 'args': targs, 'ok': False, 'preview': res_text[:200]})
                 else:
                     try:
-                        mcp_res = self.lab.mcp._call_tool(tname, targs if isinstance(targs, dict) else {})
+                        mcp_res = self.lab.mcp._call_tool(tname, targs if isinstance(targs, dict) else {},
+                                                         user_role=user_role, use_gateway=False)
                         parts = [c.get('text', '') for c in (mcp_res.get('content') or []) if isinstance(c, dict)]
                         res_text = '\n'.join(parts) or json.dumps(mcp_res, ensure_ascii=False)
                         if len(res_text) > 12000:

@@ -14,6 +14,7 @@
   <script src="/dialogs_lab.js" defer></script>
   <script src="/atlas_audit.js" defer></script>
   <script src="/design_auth.js" defer></script>
+  <script src="/racks.js" defer></script>
 </head>
 <body>
   <svg class="icon-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -55,7 +56,7 @@
       <span>NetForge<span class="brand-divider"></span><strong>Studio</strong></span>
       <div class="mode-switch" role="group" aria-label="Режим работы">
         <button type="button" id="mode-lab-btn" class="mode-btn is-active" data-ui-mode="lab" title="Режим запуска ВМ (QEMU/KVM, консоли, трафик)">⚡ Эмуляция</button>
-        <button type="button" id="mode-design-btn" class="mode-btn" data-ui-mode="design" title="Режим проектирования сетей: L1/L2/L3 слои, Eltex/UniFi/TP-Link, стойки 42U, BOM и DRC">📐 Проектирование</button>
+        <button type="button" id="mode-design-btn" class="mode-btn" data-ui-mode="design" title="Проектирование сетей, стойки и спецификация оборудования">📐 Проектирование</button>
       </div>
       <div id="workspace-switch" class="mode-switch" role="group" aria-label="Рабочее пространство" hidden>
         <button type="button" id="ws-shared-btn" class="mode-btn is-active" data-ws-scope="shared" title="Общий командный стенд">🌐 Общий</button>
@@ -67,9 +68,9 @@
     <div class="top-actions">
       <button id="real-scan-btn" class="button secondary real-only" title="Авто-обнаружение устройств и построение точной L2/L3 карты портов (LLDP/MNDP, Bridge MAC, ARP, CIDR)"><svg><use href="#i-network"></use></svg>Сканировать сеть</button>
       <button id="real-poll-btn" class="button primary real-only" title="Опросить реальные устройства (RouterOS API / REST / SSH / SNMP / Ping)"><svg><use href="#i-play"></use></svg>Опросить сеть</button>
-      <button id="drc-button" class="button secondary design-only" title="Статический инженерный аудит проекта: порты, PoE, юниты 42U, VLAN и SPOF"><svg><use href="#i-check"></use></svg>DRC-аудит</button>
+      <button id="drc-button" class="button secondary design-only" title="Проверка портов, PoE, монтажа в стойках, VLAN и точек отказа"><svg><use href="#i-check"></use></svg>DRC-аудит</button>
       <button id="bom-button" class="button secondary design-only" title="Спецификация оборудования (BOM), трансиверы/DAC, кабельный журнал (CSV) и IP-план"><svg><use href="#i-archive"></use></svg>Спецификация</button>
-      <button id="rack-button" class="button secondary design-only" title="Визуальный фасад стоек 42U, юниты, питание и PoE по шкафам"><svg><use href="#i-layout"></use></svg>Шкафы 42U</button>
+      <button id="rack-button" class="button secondary design-only" title="Физический монтаж и бюджет питания"><svg><use href="#i-layout"></use></svg>Стойки и шкафы</button>
       <button id="audit-button" class="button secondary lab-only" title="Кросс-девайсная проверка L2 VLAN, VRRP, Bonding, BGP/OSPF и Failover-тест"><svg><use href="#i-check"></use></svg>Аудит сети</button>
       <button id="diff-button" class="button secondary lab-only" title="Сравнить конфигурации двух роутеров (.rsc Diff)"><svg><use href="#i-edit"></use></svg>Diff конфигов</button>
       <button id="capsman-button" class="button secondary lab-only"><svg><use href="#i-wifi"></use></svg>Wi-Fi / CAPsMAN</button>
@@ -88,7 +89,7 @@
       <button id="guest-comments-btn" type="button" class="button confirm">💬 Замечания (<span id="guest-comments-count">0</span>)</button>
       <button id="guest-bom-btn" type="button" class="button secondary">📋 Спецификация</button>
       <button id="guest-drc-btn" type="button" class="button secondary">🔍 DRC-аудит</button>
-      <button id="guest-rack-btn" type="button" class="button secondary">🗄 Шкафы 42U</button>
+      <button id="guest-rack-btn" type="button" class="button secondary">🗄 Стойки и шкафы</button>
       <a href="/" class="button light">Войти в систему</a>
     </div>
   </div>
@@ -268,7 +269,8 @@
           <input id="new-name" name="name" required minlength="1" maxlength="21" pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,20}" autocomplete="off">
         </label>
         <label id="new-ports-field">Портов
-          <input id="new-ports" name="ports" type="number" min="1" max="54" value="3" required>
+          <input id="new-ports" name="ports" type="number" min="1" max="54" value="3" aria-describedby="new-pc-ports-help" required>
+          <small id="new-pc-ports-help" class="form-note" hidden>От 1 до 4 Ethernet-портов</small>
         </label>
       </div>
       <label>Описание / роль
@@ -468,7 +470,7 @@
   <dialog id="pc-network-dialog" aria-labelledby="pc-network-title">
     <form id="pc-network-form">
       <h2 id="pc-network-title">Сеть тестового ПК</h2>
-      <label>Настройка IPv4
+      <label>Настройка IPv4 на eth0
         <select id="pc-network-mode"><option value="dhcp">Получать по DHCP</option><option value="static">Задать вручную</option></select>
       </label>
       <div id="pc-static-network" hidden>
@@ -476,6 +478,7 @@
         <label>Шлюз <input id="pc-network-gateway" placeholder="192.0.2.1" maxlength="15"></label>
         <label>DNS <input id="pc-network-dns" placeholder="192.0.2.53" maxlength="15"></label>
       </div>
+      <p class="form-note">Для остальных портов используйте в терминале <code>dhcp eth1</code>, <code>dhcp eth2</code> или <code>dhcp eth3</code>.</p>
       <p class="form-error" id="pc-network-error" hidden></p>
       <div class="dialog-actions">
         <button type="button" class="button light" id="cancel-pc-network">Отмена</button>
@@ -605,7 +608,7 @@
         <label class="winbox-label">SSE Endpoint (для старых клиентов)
           <span class="winbox-field"><input id="mcp-sse-url" readonly><button type="button" class="button light" data-copy-target="mcp-sse-url">Копировать</button></span>
         </label>
-        <label class="winbox-label">Bearer Token
+        <label class="winbox-label" id="mcp-token-row" hidden>Bearer Token
           <span class="winbox-field">
             <input id="mcp-token" readonly>
             <button type="button" class="button light" data-copy-target="mcp-token">Копировать</button>
@@ -798,9 +801,9 @@
 
   <dialog id="rack-dialog" class="wide-dialog" aria-labelledby="rack-title">
     <header class="configuration-header">
-      <h2 id="rack-title">Фасад стоек и шкафов (42U)</h2>
+      <h2 id="rack-title">Стойки и шкафы</h2>
       <div class="configuration-actions">
-        <select id="rack-group-select" aria-label="Выбор шкафа"></select>
+        <button id="rack-create" type="button" class="button confirm">Создать стойку</button>
         <form method="dialog"><button class="button light">Закрыть</button></form>
       </div>
     </header>
@@ -965,10 +968,10 @@
           <input id="scan-cidrs" placeholder="Например: 192.168.254.0/24" autocomplete="off">
         </label>
         <label style="font-size:12px">Логин API/SSH
-          <input id="scan-user" placeholder="авто с карты" autocomplete="off">
+          <input id="scan-user" placeholder="для выбранной подсети" autocomplete="off">
         </label>
         <label style="font-size:12px">Пароль
-          <input id="scan-pass" type="password" placeholder="авто с карты" autocomplete="new-password">
+          <input id="scan-pass" type="password" autocomplete="new-password">
         </label>
         <label style="font-size:12px">SNMP Community
           <input id="scan-comm" value="public" autocomplete="off">

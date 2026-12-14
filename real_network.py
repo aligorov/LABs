@@ -22,18 +22,29 @@ from design_engine import (
     validate_design_node_fields,
 )
 from models_catalog import MIKROTIK_MODELS, VENDOR_MODELS
+from racks import detach_rack_nodes, is_rack, mutate_racks, preserve_rack_position, rack_inventory
 from real_discovery import (
     apply_discovered_topology,
     connect_exact_ports,
     extract_phys_port,
     find_matching_node,
+    linked_ports,
     match_device_model,
     scan_real_network,
+    sync_named_ports,
     sync_node_ports_from_live_ifaces,
 )
 
 ACCESS_PROTOCOLS = ('mikrotik-api', 'mikrotik-rest', 'mikrotik-ssh', 'snmp-v2c', 'tcp-ping')
 HOST_RE = re.compile(r'^[A-Za-z0-9._:-]{1,128}$')
+READ_ONLY_DIAGNOSTICS = {
+    '/ip/address/print': ('ip/address', '/ip address print without-paging'),
+    '/interface/print': ('interface', '/interface print without-paging'),
+    '/ip/neighbor/print': ('ip/neighbor', '/ip neighbor print without-paging'),
+    '/ip/route/print': ('ip/route', '/ip route print without-paging'),
+    '/system/resource/print': ('system/resource', '/system resource print without-paging'),
+    '/log/print': ('log', '/log print without-paging'),
+}
 
 
 def _now_iso():
@@ -197,7 +208,8 @@ class RealNetworkManager:
         self.lock = threading.RLock()
         self.graph = self.store.seed('real_graph', self._default_graph)
         self.live = {}  # slot -> latest live monitor dict
-        self._prev_counters = {}  # (slot, ifname) -> (monotonic_ts, rx_bytes, tx_bytes)
+        self._prev_counters = {}
+        self._last_poll = {}
         self._stop = threading.Event()
         self._bg = threading.Thread(target=self._poll_loop, daemon=True)
         self._bg.start()
@@ -211,6 +223,16 @@ class RealNetworkManager:
 
     def _save_locked(self):
         self.store.set('real_graph', self.graph)
+
+    def rack_view(self, request=None):
+        with self.lock:
+            if request is None:
+                return rack_inventory(self.graph)
+            graph, selected = mutate_racks(self.graph, request)
+            inventory = rack_inventory(graph)
+            self.store.set('real_graph', graph)
+            self.graph = graph
+            return {**inventory, 'selectedRackId': selected, 'snapshot': self.snapshot()}
 
     @staticmethod
     def _sanitize_access(data):
@@ -288,17 +310,28 @@ class RealNetworkManager:
             'pollEnabled': bool(acc.get('pollEnabled')),
         }
 
+    @staticmethod
+    def _monitor_access(acc):
+        return {
+            'protocol': acc.get('protocol', 'tcp-ping'),
+            'host': acc.get('host', ''),
+            'port': acc.get('port', 22),
+            'useHttps': bool(acc.get('useHttps')),
+            'pollEnabled': bool(acc.get('pollEnabled')),
+        }
+
     def get_graph(self):
         with self.lock:
             return json.loads(json.dumps(self.graph))
 
-    def snapshot(self, strip_access=False):
+    def snapshot(self, strip_access=False, *, monitoring=False):
         with self.lock:
             nodes = []
             for n in self.graph.get('nodes', []):
                 item = {k: v for k, v in n.items() if k != 'realAccess'}
                 if not strip_access and n.get('realAccess'):
-                    item['realAccess'] = self._public_access(n['realAccess'])
+                    view = self._monitor_access if monitoring else self._public_access
+                    item['realAccess'] = view(n['realAccess'])
                 mon = self.live.get(n['id'])
                 if mon:
                     item['liveMonitor'] = mon
@@ -391,22 +424,25 @@ class RealNetworkManager:
                 node['x'] = max(0, min(16384, int(data['x'])))
                 node['y'] = max(0, min(16384, int(data['y'])))
             if 'groupId' in data:
+                node.update(preserve_rack_position(node, self.graph.get('groups', [])))
                 if data['groupId']:
                     node['groupId'] = str(data['groupId'])
                 else:
                     node.pop('groupId', None)
             if 'realAccess' in data:
+                old = node.get('realAccess') or {}
                 if data['realAccess'] is None:
                     node.pop('realAccess', None)
-                    self.live.pop(slot, None)
                 else:
-                    old = node.get('realAccess') or {}
                     acc = self._sanitize_access(data['realAccess'])
+                    if acc is None:
+                        raise AuthError('Некорректные настройки подключения')
                     if acc['password'] in (None, '', '********'):
                         acc['password'] = old.get('password', '')
                     if data['realAccess'].get('snmpCommunity') in (None, '', '********') and old.get('snmpCommunity'):
                         acc['snmpCommunity'] = old['snmpCommunity']
                     node['realAccess'] = acc
+                self._clear_changed_target(slot, old, node.get('realAccess') or {})
             if 'realAlerts' in data:
                 if data['realAlerts'] is None:
                     node.pop('realAlerts', None)
@@ -441,9 +477,20 @@ class RealNetworkManager:
             self.graph['nodes'] = [n for n in self.graph['nodes'] if n['id'] not in id_set]
             self.graph['links'] = [l for l in self.graph['links'] if l['a'][0] not in id_set and l['b'][0] not in id_set]
             for sid in id_set:
-                self.live.pop(sid, None)
+                self._clear_poll_state(sid)
             self._save_locked()
         return self.snapshot()
+
+    def _clear_poll_state(self, slot):
+        self.live.pop(slot, None)
+        self._last_poll.pop(slot, None)
+        for key in [k for k in self._prev_counters if k[0] == slot]:
+            del self._prev_counters[key]
+
+    def _clear_changed_target(self, slot, old, new):
+        fields = ('host', 'port', 'protocol', 'username', 'password', 'snmpCommunity', 'useHttps')
+        if any(old.get(field) != new.get(field) for field in fields):
+            self._clear_poll_state(slot)
 
     def add_link(self, data):
         with self.lock:
@@ -529,6 +576,8 @@ class RealNetworkManager:
             if not grp:
                 raise AuthError('Подкарта не найдена', 404)
             if 'name' in data and str(data['name']).strip():
+                if is_rack(grp):
+                    grp['kind'] = 'rack'
                 grp['name'] = str(data['name']).strip()[:48]
             if 'comment' in data:
                 grp['comment'] = str(data['comment'] or '').strip()[:500]
@@ -546,6 +595,7 @@ class RealNetworkManager:
             if not grp:
                 raise AuthError('Подкарта не найдена', 404)
             parent = grp.get('parentId')
+            self.graph['nodes'] = detach_rack_nodes(self.graph, gid)
             self.graph['groups'] = [g for g in self.graph.get('groups', []) if g['id'] != gid]
             for n in self.graph.get('nodes', []):
                 if n.get('groupId') == gid:
@@ -567,12 +617,13 @@ class RealNetworkManager:
                 'comment': str(data.get('comment') or '').strip()[:500],
                 'x': max(0, min(16384, int(data.get('x', 200)))),
                 'y': max(0, min(16384, int(data.get('y', 200)))),
-                'rackUnits': int(data.get('rackUnits') or 42),
+                'kind': 'submap',
             }
             self.graph.setdefault('groups', []).append(grp)
             for nid in (data.get('nodeIds') or []):
                 for n in self.graph['nodes']:
                     if n['id'] == nid:
+                        n.update(preserve_rack_position(n, self.graph['groups']))
                         n['groupId'] = grp['id']
             self._save_locked()
             return grp, self.snapshot()
@@ -724,22 +775,37 @@ class RealNetworkManager:
             pass
         return None
 
+    @staticmethod
+    def _octet_delta(cur, prev, bits, dt, speed_mbps):
+        if bits == 32:
+            modulus = 1 << 32
+            if speed_mbps and speed_mbps * 1_000_000 * dt >= modulus * 8:
+                return None  # Cannot recover the number of wraps at this sampling interval.
+            return (cur - prev) % modulus
+        return cur - prev if cur >= prev else None
+
     def _apply_rate_deltas(self, slot, ports_dict):
         now_ts = time.monotonic()
         with self.lock:
             for nm, pdata in ports_dict.items():
-                rx = pdata.get('rxBytes')
-                tx = pdata.get('txBytes')
-                if rx is None or tx is None:
-                    continue
-                key = (slot, nm)
-                prev = self._prev_counters.get(key)
-                self._prev_counters[key] = (now_ts, rx, tx)
-                if prev:
+                discontinuity = pdata.get('counterDiscontinuity')
+                for direction in ('rx', 'tx'):
+                    count = pdata.get(f'{direction}Bytes')
+                    if count is None:
+                        continue
+                    bits = pdata.get(f'{direction}CounterBits', 64)
+                    key = (slot, nm, direction)
+                    prev = self._prev_counters.get(key)
+                    if prev is None or prev[2:] != (bits, discontinuity):
+                        self._prev_counters[key] = (now_ts, count, bits, discontinuity)
+                        continue
                     dt = now_ts - prev[0]
-                    if dt >= 0.5 and rx >= prev[1] and tx >= prev[2]:
-                        pdata['rxBps'] = int((rx - prev[1]) * 8 / dt)
-                        pdata['txBps'] = int((tx - prev[2]) * 8 / dt)
+                    if dt < 0.5:
+                        continue
+                    self._prev_counters[key] = (now_ts, count, bits, discontinuity)
+                    delta = self._octet_delta(count, prev[1], bits, dt, pdata.get('speedMbps'))
+                    if delta is not None:
+                        pdata[f'{direction}Bps'] = int(delta * 8 / dt)
 
     def _probe_device(self, node):
         acc = node.get('realAccess') or {}
@@ -889,8 +955,11 @@ class RealNetworkManager:
                 admins = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.7', max_rows=48, timeout=1.0)
                 opers = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.8', max_rows=48, timeout=1.0)
                 speeds = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.5', max_rows=48, timeout=1.0)
-                in_oct = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.10', max_rows=48, timeout=1.0)
-                out_oct = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.16', max_rows=48, timeout=1.0)
+                hc_in = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.31.1.1.1.6', max_rows=48, timeout=1.0)
+                hc_out = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.31.1.1.1.10', max_rows=48, timeout=1.0)
+                in_oct = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.10', max_rows=48, timeout=1.0) if set(descrs) - set(hc_in) else {}
+                out_oct = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.2.2.1.16', max_rows=48, timeout=1.0) if set(descrs) - set(hc_out) else {}
+                discontinuities = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.31.1.1.1.19', max_rows=48, timeout=0.8)
                 aliases = snmp_v2_walk(host, port, comm, '1.3.6.1.2.1.31.1.1.1.18', max_rows=32, timeout=0.8)
                 detected_vlans = set()
                 for idx, name in descrs.items():
@@ -903,14 +972,17 @@ class RealNetworkManager:
                     op = opers.get(idx)
                     adm = admins.get(idx)
                     sp = speeds.get(idx)
-                    rx_b = in_oct.get(idx)
-                    tx_b = out_oct.get(idx)
+                    rx_b = hc_in.get(idx, in_oct.get(idx))
+                    tx_b = hc_out.get(idx, out_oct.get(idx))
                     out['ports'][sname] = {
-                        'up': op == 1,
+                        'up': op == 1 if op is not None else None,
                         'disabled': adm == 2,
                         'speedMbps': int(sp // 1000000) if isinstance(sp, int) and sp > 0 else None,
                         'rxBytes': int(rx_b) if isinstance(rx_b, int) else None,
                         'txBytes': int(tx_b) if isinstance(tx_b, int) else None,
+                        'rxCounterBits': 64 if idx in hc_in else 32,
+                        'txCounterBits': 64 if idx in hc_out else 32,
+                        'counterDiscontinuity': discontinuities.get(idx),
                         'comment': str(aliases.get(idx) or ''),
                     }
                 if detected_vlans:
@@ -963,19 +1035,19 @@ class RealNetworkManager:
         except Exception as exc:
             out['online'] = False
             out['error'] = str(exc)[:200]
-        if out.get('online') and out.get('ports'):
-            self._apply_rate_deltas(node['id'], out['ports'])
         return out
 
-    def poll_now(self, slot=None):
+    def poll_now(self, slot=None, *, automatic=False, monitoring=False):
+        started = time.monotonic()
         with self.lock:
             targets = [
                 json.loads(json.dumps(n))
                 for n in self.graph.get('nodes', [])
                 if (slot is None or n['id'] == slot) and (n.get('realAccess') or {}).get('host')
+                and (not automatic or n['realAccess'].get('pollEnabled'))
             ]
         if not targets:
-            return self.snapshot()
+            return self.snapshot(monitoring=monitoring)
         results = {}
         with ThreadPoolExecutor(max_workers=min(10, len(targets))) as pool:
             futs = {pool.submit(self._probe_device, n): n for n in targets}
@@ -988,8 +1060,20 @@ class RealNetworkManager:
                 if res:
                     results[n['id']] = (n, res)
         with self.lock:
+            current_nodes = {n['id']: n for n in self.graph.get('nodes', [])}
             for nid, (n, res) in results.items():
+                current = current_nodes.get(nid)
+                if (current is None or current.get('realAccess') != n.get('realAccess')
+                        or started < self._last_poll.get(nid, 0)):
+                    continue
+                self._last_poll[nid] = started
+                n = current
                 prev = self.live.get(nid)
+                if res.get('online') and res.get('ports'):
+                    self._apply_rate_deltas(nid, res['ports'])
+                elif not res.get('online'):
+                    for key in [k for k in self._prev_counters if k[0] == nid]:
+                        del self._prev_counters[key]
                 self.live[nid] = res
                 if not self.notifier:
                     continue
@@ -1022,7 +1106,7 @@ class RealNetworkManager:
                             if not watch_all and pname.lower() not in watch_set and def_name not in watch_set:
                                 continue
                             pprev = prev_ports.get(pname)
-                            if pprev and pprev.get('up') and not pinfo.get('up'):
+                            if pprev and pprev.get('up') is True and pinfo.get('up') is False:
                                 self.notifier.emit(
                                     'node_error',
                                     f'Упал порт {pname} на {n["name"]}',
@@ -1054,12 +1138,14 @@ class RealNetworkManager:
                                 dedup_key=f'real_temp:{nid}',
                                 cooldown_sec=300,
                             )
-        return self.snapshot()
+        return self.snapshot(monitoring=monitoring)
 
-    def run_cli(self, slot, cmd):
+    def run_cli(self, slot, cmd, *, read_only=False):
         cmd_s = str(cmd or '').strip()
         if not cmd_s:
             raise AuthError('Введите команду')
+        if read_only and cmd_s not in READ_ONLY_DIAGNOSTICS:
+            raise AuthError('Для этой роли разрешены только команды диагностики из списка', 403)
         with self.lock:
             node = next((n for n in self.graph['nodes'] if n['id'] == slot), None)
             if not node:
@@ -1071,6 +1157,13 @@ class RealNetworkManager:
             if proto not in ('mikrotik-api', 'mikrotik-rest', 'mikrotik-ssh'):
                 raise AuthError('CLI-диагностика доступна для MikroTik API, REST или SSH')
             acc_copy = dict(acc)
+        if read_only:
+            rest_path, ssh_command = READ_ONLY_DIAGNOSTICS[cmd_s]
+            if proto == 'mikrotik-ssh':
+                return self._mikrotik_ssh(acc_copy, ssh_command)
+            if proto == 'mikrotik-rest':
+                res = self._mikrotik_rest(acc_copy, rest_path)
+                return json.dumps(res, ensure_ascii=False, indent=2)[:12000]
         if proto == 'mikrotik-ssh':
             return self._mikrotik_ssh(acc_copy, cmd_s)
         parts = cmd_s.split()
@@ -1153,8 +1246,7 @@ class RealNetworkManager:
                 if model_id and not existing.get('model'):
                     existing['model'] = model_id
                     existing['kind'] = kind
-                    existing['ports'] = ports
-                    existing['portNames'] = pnames
+                    sync_named_ports(existing, pnames.values(), linked_ports(self.graph, existing['id']))
                 if mac and not existing.get('mac'):
                     existing['mac'] = mac
 
@@ -1166,7 +1258,7 @@ class RealNetworkManager:
                 nd = next((n for n in self.graph['nodes'] if n['id'] == new_slot_to_poll), None)
                 mon = self.live.get(new_slot_to_poll)
                 if nd and mon and mon.get('online') and mon.get('ports') and not nd.get('model'):
-                    if sync_node_ports_from_live_ifaces(nd, mon['ports']):
+                    if sync_node_ports_from_live_ifaces(nd, mon['ports'], linked_ports(self.graph, new_slot_to_poll)):
                         self._save_locked()
         return self.snapshot()
 
@@ -1221,7 +1313,10 @@ class RealNetworkManager:
                     raise AuthError('Устройство не найдено в Реальной сети', 404)
                 node_name = nd['name']
                 acc = nd.get('realAccess') or {}
-                target_host = target_host or (acc.get('host') or '').strip()
+                configured_host = (acc.get('host') or '').strip()
+                if target_host and target_host != configured_host:
+                    raise AuthError('IP не совпадает с адресом выбранного устройства')
+                target_host = configured_host
                 target_comm = target_comm or (acc.get('snmpCommunity') or 'public')
                 if acc.get('protocol') == 'snmp-v2c' and acc.get('port'):
                     target_port = int(acc['port'])
@@ -1280,9 +1375,6 @@ class RealNetworkManager:
     def _poll_loop(self):
         while not self._stop.wait(20):
             try:
-                with self.lock:
-                    has_enabled = any((n.get('realAccess') or {}).get('pollEnabled') and (n.get('realAccess') or {}).get('host') for n in self.graph.get('nodes', []))
-                if has_enabled:
-                    self.poll_now()
+                self.poll_now(automatic=True)
             except Exception:
                 pass

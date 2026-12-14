@@ -116,7 +116,7 @@ git -C "$checkout" init --quiet
 git -C "$checkout" fetch --depth 1 https://github.com/aligorov/LABs.git "$1"
 git -C "$checkout" checkout --quiet --detach FETCH_HEAD
 printf 'MikroTik Lab commit: %s\n' "$(git -C "$checkout" rev-parse HEAD)"
-bash "$checkout/install.sh" --bind 0.0.0.0 --port "$2" --topology empty
+bash "$checkout/install.sh" --bind 127.0.0.1 --port "$2" --topology empty
 if [[ -f "$checkout/install-lab-console.sh" ]]; then
   bash "$checkout/install-lab-console.sh" --install-only
 fi
@@ -146,23 +146,53 @@ printf '%s\n' '{"execute":"qmp_capabilities"}' '{"execute":"quit"}' |
 
 python3 - "$1" <<'PY'
 import json
+from http.cookiejar import CookieJar
+import secrets
 import sys
 import time
-from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
 
 base = 'http://127.0.0.1:' + sys.argv[1]
+client = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()))
+csrf = None
 
 
 def api(path, body=None, method=None):
     data = None if body is None else json.dumps(body).encode()
-    request = Request(base + path, data=data, headers={'Content-Type': 'application/json'}, method=method)
-    with urlopen(request, timeout=5) as response:
+    headers = {'Content-Type': 'application/json'}
+    if csrf and (data is not None or method not in (None, 'GET')):
+        headers['X-CSRF-Token'] = csrf
+    request = Request(base + path, data=data, headers=headers, method=method)
+    with client.open(request, timeout=5) as response:
         return json.load(response)
 
 
 for _ in range(60):
     try:
-        models = api('/api/models')
+        try:
+            health = api('/api/health')
+        except HTTPError as exc:
+            if exc.code != 404:
+                raise
+            health = {'ok': bool(api('/api/models').get('models'))}
+        if health.get('ok'):
+            break
+    except OSError:
+        pass
+    time.sleep(1)
+else:
+    raise SystemExit('Панель не отвечает. Проверьте журнал mikrotik-lab-web.service.')
+
+if 'setupRequired' in health:
+    if not health['setupRequired']:
+        raise SystemExit('Проверка шаблона требует чистого состояния без пользователей.')
+    setup = api('/api/auth/setup', {'username': 'template-check', 'password': secrets.token_urlsafe(32)})
+    csrf = setup['csrfToken']
+
+models = api('/api/models')
+for _ in range(60):
+    try:
         gateway = api('/api/mcp')
         if models.get('models') and gateway.get('gatewayReady') and gateway.get('gatewayToolsCount'):
             break

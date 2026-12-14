@@ -38,11 +38,16 @@ from archive_store import (
 )
 from auth_notify import AuthError, AuthManager, NotificationManager
 from config_export import (
+    add_note,
+    clone_lab_group,
     compare_node_configs,
+    delete_note,
+    edit_note,
     export_all_configs,
     export_node_config,
-    clone_lab_group,
     export_node_production_config,
+    list_node_snapshots,
+    manage_node_snapshot,
 )
 from design_catalog import DESIGN_MODELS
 from design_engine import resolve_model_profile, validate_design_link_fields, validate_design_node_fields
@@ -85,6 +90,7 @@ from images import IMAGE_ID_RE, ImageError, ImageManager, detect_disk_format
 from lab_store import LabStore, legacy_json
 from mcp_server import McpServer, run_password_ssh
 from models_catalog import MIKROTIK_MODELS, VENDOR_MODELS
+from racks import detach_rack_nodes, is_rack, mutate_racks, preserve_rack_position, rack_inventory
 from real_network import RealNetworkManager
 from routeros import RouterConsole, qmp
 from serial_console import SerialSession
@@ -320,6 +326,15 @@ class Lab:
     def commit(self, graph):
         self.store.set('topology', graph)
         self.graph = graph
+
+    def rack_view(self, request=None):
+        with self.lock:
+            if request is None:
+                return rack_inventory(self.graph)
+            graph, selected = mutate_racks(self.graph, request)
+            inventory = rack_inventory(graph)
+            self.commit(graph)
+            return {**inventory, 'selectedRackId': selected, 'snapshot': self.snapshot(include_scripts=False)}
 
     def lookup(self, slot):
         if type(slot) is int:
@@ -686,6 +701,13 @@ class Lab:
                     node['nicDriver'] = profile['nicDriver']
                 if not data.get('portNames') and ports == profile['ports']:
                     node['portNames'] = dict(profile['portNames'])
+                node['ram'] = data['ram'] if data.get('ram') in VALID_RAM else profile.get('defaultRam', 512)
+                node['cpus'] = data['cpus'] if data.get('cpus') in VALID_CPUS else profile.get('defaultCpus', 1)
+                requested_img = data.get('image')
+                if isinstance(requested_img, str) and requested_img.strip():
+                    img_id = requested_img.strip()
+                    self.images.get_image_path(img_id)
+                    node['image'] = img_id
             if kind == 'device':
                 node['model'] = model_id
                 if not data.get('portNames') and ports == profile['ports']:
@@ -697,13 +719,6 @@ class Lab:
             for dk, dv in design_fields.items():
                 if dv is not None:
                     node[dk] = dv
-                node['ram'] = data['ram'] if data.get('ram') in VALID_RAM else profile.get('defaultRam', 512)
-                node['cpus'] = data['cpus'] if data.get('cpus') in VALID_CPUS else profile.get('defaultCpus', 1)
-                requested_img = data.get('image')
-                if isinstance(requested_img, str) and requested_img.strip():
-                    img_id = requested_img.strip()
-                    self.images.get_image_path(img_id)
-                    node['image'] = img_id
             if kind == 'pc':
                 node['network'] = PC_NETWORK.copy()
             self.commit({**self.graph, 'nodes': [*nodes, node], 'next_id': slot + 1})
@@ -774,6 +789,8 @@ class Lab:
                 ports = data['ports']
                 if not valid_ports(ports):
                     raise RequestError(f'Выберите от 1 до {MAX_PORTS} разных портов ether1–ether{MAX_PORTS}')
+                if node.get('kind') == 'pc' and len(ports) > 4:
+                    raise RequestError('Выберите от 1 до 4 портов для тестового ПК')
                 for link in self.graph['links']:
                     if any(end[0] == slot and end[1] not in ports for end in (link['a'], link['b'])):
                         raise RequestError('Сначала отключите кабель от удаляемого порта', 409)
@@ -829,6 +846,7 @@ class Lab:
                     raise RequestError('Остановите ПК перед изменением настроек IPv4', 409)
                 updated['network'] = pc_network(data['network'])
             if 'groupId' in data:
+                updated = preserve_rack_position(updated, self.graph.get('groups', []))
                 gid = data['groupId']
                 if gid is None or gid == '':
                     updated.pop('groupId', None)
@@ -913,10 +931,11 @@ class Lab:
                 x = max(0, min(MAX_COORD, int(sum(p[0] for p in pts) / len(pts)))) if pts else 200
                 y = max(0, min(MAX_COORD, int(sum(p[1] for p in pts) / len(pts)))) if pts else 200
             gid = f'g-{secrets.token_hex(4)}'
-            grp = {'id': gid, 'name': name, 'comment': comment, 'x': x, 'y': y}
+            grp = {'id': gid, 'name': name, 'comment': comment, 'x': x, 'y': y, 'kind': 'submap'}
             if parent_gid:
                 grp['parentGroupId'] = parent_gid
-            nodes = [{**n, 'groupId': gid} if n['id'] in selected else n for n in self.graph['nodes']]
+            nodes = [{**preserve_rack_position(n, groups), 'groupId': gid} if n['id'] in selected else n
+                     for n in self.graph['nodes']]
             self.commit({**self.graph, 'groups': [*groups, grp], 'nodes': nodes})
             return grp
 
@@ -944,13 +963,13 @@ class Lab:
                     updated['expanded'] = True
                 else:
                     updated.pop('expanded', None)
-            if 'rackUnits' in data:
-                ru = data['rackUnits']
-                if type(ru) is not int or not 12 <= ru <= 52:
-                    raise RequestError('Высота шкафа должна быть от 12 до 52U')
-                updated['rackUnits'] = ru
+            was_rack = is_rack(grp)
+            if was_rack:
+                updated['kind'] = 'rack'
             if 'kind' in data and data['kind'] in ('submap', 'rack', 'building'):
                 updated['kind'] = data['kind']
+            if 'rackUnits' in data and not is_rack(updated):
+                raise RequestError('Ёмкость задаётся только для стойки')
             if 'parentGroupId' in data:
                 pg = data['parentGroupId'] or None
                 if pg is None:
@@ -959,7 +978,7 @@ class Lab:
                     if pg in self._group_descendants(gid) or not any(g['id'] == pg for g in groups):
                         raise RequestError('Некорректная родительская подкарта (цикл или не найдена)')
                     updated['parentGroupId'] = pg
-            nodes = list(self.graph['nodes'])
+            nodes = detach_rack_nodes(self.graph, gid) if was_rack and not is_rack(updated) else list(self.graph['nodes'])
             if (dx or dy) and updated.get('expanded'):
                 sub_tree = self._group_descendants(gid)
                 nodes = [
@@ -974,12 +993,25 @@ class Lab:
                 ]
             if isinstance(data.get('addNodes'), list):
                 add_set = {i for i in data['addNodes'] if type(i) is int}
-                nodes = [{**n, 'groupId': gid} if n['id'] in add_set else n for n in nodes]
+                nodes = [{**preserve_rack_position(n, groups), 'groupId': gid} if n['id'] in add_set else n for n in nodes]
             if isinstance(data.get('removeNodes'), list):
                 rem_set = {i for i in data['removeNodes'] if type(i) is int}
-                nodes = [{k: v for k, v in n.items() if k != 'groupId'} if n['id'] in rem_set and n.get('groupId') == gid else n for n in nodes]
+                nodes = [{k: v for k, v in preserve_rack_position(n, groups).items() if k != 'groupId'}
+                         if n['id'] in rem_set and n.get('groupId') == gid else n for n in nodes]
             new_groups = [updated if g['id'] == gid else g for g in groups]
-            self.commit({**self.graph, 'groups': new_groups, 'nodes': nodes})
+            graph = {**self.graph, 'groups': new_groups, 'nodes': nodes}
+            if is_rack(updated) and ('rackUnits' in data or not was_rack):
+                request = {'action': 'update', 'rackId': gid}
+                if 'rackUnits' in data:
+                    request['rackUnits'] = data['rackUnits']
+                try:
+                    graph, _ = mutate_racks(graph, request)
+                except ValueError as exc:
+                    raise RequestError(str(exc)) from exc
+            if was_rack and not is_rack(updated):
+                for field in ('rackUnits', 'location', 'depthMm', 'powerBudgetW'):
+                    updated.pop(field, None)
+            self.commit(graph)
 
     def delete_group(self, gid):
         with self.lock:
@@ -996,7 +1028,7 @@ class Lab:
                     g = {**g, 'parentGroupId': parent} if parent else {k: v for k, v in g.items() if k != 'parentGroupId'}
                 new_groups.append(g)
             nodes = []
-            for n in self.graph['nodes']:
+            for n in detach_rack_nodes(self.graph, gid):
                 if n.get('groupId') == gid:
                     n = {**n, 'groupId': parent} if parent else {k: v for k, v in n.items() if k != 'groupId'}
                 nodes.append(n)
@@ -1013,6 +1045,15 @@ class Lab:
 
     def clone_group(self, gid, data):
         return clone_lab_group(self, gid, data)
+
+    def add_note(self, data):
+        return add_note(self, data)
+
+    def edit_note(self, nid, data):
+        return edit_note(self, nid, data)
+
+    def delete_note(self, nid):
+        return delete_note(self, nid)
 
     def endpoint(self, data):
         if not isinstance(data, list) or len(data) != 2:
@@ -1153,6 +1194,12 @@ class Lab:
 
     def export_all(self):
         return export_all_configs(self)
+
+    def list_node_snapshots(self, slot):
+        return list_node_snapshots(self, slot)
+
+    def manage_node_snapshot(self, slot, action, name):
+        return manage_node_snapshot(self, slot, action, name)
 
     def console_session(self, slot, data, method):
         with self.lock:
@@ -1395,8 +1442,9 @@ class Lab:
         pc = None
         try:
             listen_ports = self.fabric.call(self.fabric.listen(slot, node['ports']))
+            endpoints = [(listener, self.mac(slot, port)) for port, listener in zip(node['ports'], listen_ports)]
             with self.path(slot, 'log').open('wb') as log:
-                pc = TestPc(listen_ports[0], self.mac(slot, node['ports'][0]), node.get('network', PC_NETWORK), log)
+                pc = TestPc(endpoints, node.get('network', PC_NETWORK), log)
             with self.lock:
                 run.pc = pc
                 proc = pc.attach(cancelled=run.cancelled.is_set())
@@ -1463,8 +1511,18 @@ class Lab:
                 '-object', 'rng-random,id=lab-rng,filename=/dev/urandom',
                 '-device', 'virtio-rng-pci,rng=lab-rng,addr=0x03',
             ]
+            if len(ports) > 15:
+                command.extend(['-device', 'pci-bridge,id=br1,chassis_nr=1,bus=pci.0,addr=0x19'])
+            if len(ports) > 46:
+                command.extend(['-device', 'pci-bridge,id=br2,chassis_nr=2,bus=pci.0,addr=0x1a'])
             for idx, (port, listener) in enumerate(zip(node['ports'], ports), start=1):
-                dev = self.nic(f'nic{port}', f'net{port}', self.data_mac(node, port), 8 + idx, driver=nic_driver)
+                if idx <= 15:
+                    bus, address = 'pci.0', 8 + idx
+                elif idx <= 46:
+                    bus, address = 'br1', idx - 15
+                else:
+                    bus, address = 'br2', idx - 46
+                dev = self.nic(f'nic{port}', f'net{port}', self.data_mac(node, port), address, driver=nic_driver, bus=bus)
                 command.extend(['-netdev', f'socket,id=net{port},connect=127.0.0.1:{listener}', '-device', dev])
             public = self.public_ports(slot)
             internal = self.internal_ports(slot)
@@ -1744,7 +1802,7 @@ class Lab:
         return f'52:54:00:00:{slot:02x}:{port:02x}'
 
     def data_mac(self, node, port):
-        index = 128 + port if port == node['management'] else port
+        index = 128 + port if port == node.get('management', MAX_PORTS + 1) else port
         return self.mac(node['id'], index)
 
     @staticmethod

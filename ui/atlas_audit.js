@@ -1,5 +1,16 @@
 'use strict';
 
+// ==================== All-Schemas Atlas & Print View ====================
+
+let atlasOpen = false;
+const atlasView = $('#print-atlas-view');
+const atlasContent = $('#atlas-content');
+
+const atlasClip = (text, maxLen = 24) => {
+  const s = String(text ?? '');
+  return s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
+};
+
 function atlasTierColor(node) {
   const kind = kindOf(node);
   if (kind !== 'router') return { switch: '#3c73ba', nat: '#c78622', pc: '#24849e' }[kind] || '#5b7386';
@@ -696,13 +707,14 @@ function renderAuditReport(rep) {
   const pcs = lab.nodes.filter((n) => kindOf(n) === 'pc' && n.status === 'running');
   const linkOpts = lab.links.filter((l) => !l.disabled).map((l) => `<option value="${escapeText(l.id)}">${escapeText(portLabel(l.a))} ↔ ${escapeText(portLabel(l.b))}</option>`).join('');
   $('#audit-body').innerHTML = `
+    ${s.status === 'partial' ? '<p class="form-note">Аудит неполный. Некоторые проверки не выполнены.</p>' : ''}
     <div class="overview-grid">
-      <div class="stat-card ${s.issuesCount ? 'err' : 'ok'}"><strong>${s.issuesCount}</strong><span>проблем</span></div>
+      <div class="stat-card ${s.issuesCount ? 'err' : s.status === 'ok' ? 'ok' : ''}"><strong>${s.issuesCount}</strong><span>проблем</span></div>
       <div class="stat-card"><strong>${s.routersChecked}/${s.routersTotal}</strong><span>роутеров проверено</span></div>
       <div class="stat-card"><strong>${s.vrrpOk}/${s.vrrpTotal}</strong><span>VRRP OK</span></div>
       <div class="stat-card ${s.vlanMismatches ? 'err' : ''}"><strong>${s.vlanMismatches}</strong><span>VLAN-расхождений</span></div>
     </div>
-    <div class="audit-issue-list" style="margin-top:12px">${items.join('') || '<div class="audit-item severity-ok">Нет данных (запустите роутеры)</div>'}</div>
+    <div class="audit-issue-list" style="margin-top:12px">${items.join('') || (s.status === 'ok' ? '<div class="audit-item severity-ok">Проблем не найдено</div>' : '<div class="audit-item severity-warn">Нет данных. Запустите роутеры.</div>')}</div>
     <div class="failover-box" style="margin-top:14px">
       <strong>Failover-тест связности</strong>
       <div class="failover-controls">

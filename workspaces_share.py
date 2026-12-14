@@ -16,6 +16,7 @@ from design_engine import (
     validate_design_node_fields,
 )
 from models_catalog import MIKROTIK_MODELS, VENDOR_MODELS
+from racks import detach_rack_nodes, is_rack, mutate_racks, preserve_rack_position, rack_inventory
 
 EMPTY_GRAPH = lambda: {'nodes': [], 'links': [], 'groups': [], 'notes': [], 'uiMode': 'design', 'next_id': 1}
 
@@ -56,9 +57,23 @@ class WorkspaceShareManager:
             self._save_graphs_locked()
             return self.get_user_graph(user_id)
 
+    def rack_view(self, user_id, request=None):
+        with self.lock:
+            graph = self.get_user_graph(user_id)
+            if request is None:
+                return rack_inventory(graph)
+            graph, selected = mutate_racks(graph, request)
+            inventory = rack_inventory(graph)
+            graphs = {**self.user_graphs, user_id: graph}
+            self.store.set('user_graphs', graphs)
+            self.user_graphs = graphs
+            return {**inventory, 'selectedRackId': selected, 'snapshot': self.snapshot_user_graph(user_id)}
+
     def clone_from_shared(self, user_id, shared_graph):
         with self.lock:
             cloned = json.loads(json.dumps(shared_graph))
+            for node in cloned.get('nodes', []):
+                node.pop('script', None)
             cloned['uiMode'] = 'design'
             self.user_graphs[user_id] = cloned
             self._save_graphs_locked()
@@ -149,6 +164,7 @@ class WorkspaceShareManager:
                 node['x'] = max(0, min(16384, int(data['x'])))
                 node['y'] = max(0, min(16384, int(data['y'])))
             if 'groupId' in data:
+                node.update(preserve_rack_position(node, g['groups']))
                 if data['groupId']:
                     node['groupId'] = str(data['groupId'])
                 else:
@@ -278,15 +294,69 @@ class WorkspaceShareManager:
                 'comment': str(data.get('comment') or '').strip()[:500],
                 'x': max(0, min(16384, int(data.get('x', 200)))),
                 'y': max(0, min(16384, int(data.get('y', 200)))),
-                'rackUnits': int(data.get('rackUnits') or 42),
+                'kind': 'submap',
             }
             g.setdefault('groups', []).append(grp)
             for nid in (data.get('nodeIds') or []):
                 for n in g['nodes']:
                     if n['id'] == nid:
+                        n.update(preserve_rack_position(n, g['groups']))
                         n['groupId'] = grp['id']
             self.save_user_graph(user_id, g)
             return grp, self.snapshot_user_graph(user_id)
+
+    def personal_edit_group(self, user_id, gid, data):
+        with self.lock:
+            graph = self.get_user_graph(user_id)
+            group = next((item for item in graph['groups'] if item['id'] == gid), None)
+            if group is None:
+                raise AuthError('Подкарта не найдена', 404)
+            if 'name' in data:
+                name = data['name'].strip() if isinstance(data['name'], str) else ''
+                if not name or len(name) > 48:
+                    raise AuthError('Укажите название подкарты (до 48 символов)')
+                if is_rack(group):
+                    group['kind'] = 'rack'
+                group['name'] = name
+            if 'comment' in data:
+                group['comment'] = str(data['comment'] or '').strip()[:500]
+            if 'x' in data and 'y' in data:
+                if any(type(data[key]) is not int or not 0 <= data[key] <= 16384 for key in ('x', 'y')):
+                    raise AuthError('Некорректные координаты подкарты')
+                group.update(x=data['x'], y=data['y'])
+            if 'expanded' in data:
+                group['expanded'] = bool(data['expanded'])
+            add = data.get('addNodes')
+            remove = data.get('removeNodes')
+            for node in graph['nodes']:
+                if isinstance(add, list) and node['id'] in add:
+                    node.update(preserve_rack_position(node, graph['groups']))
+                    node['groupId'] = gid
+                if isinstance(remove, list) and node.get('groupId') == gid and node['id'] in remove:
+                    node.update(preserve_rack_position(node, graph['groups']))
+                    node.pop('groupId')
+            self.save_user_graph(user_id, graph)
+            return self.snapshot_user_graph(user_id)
+
+    def personal_delete_group(self, user_id, gid):
+        with self.lock:
+            graph = self.get_user_graph(user_id)
+            group = next((item for item in graph['groups'] if item['id'] == gid), None)
+            if group is None:
+                raise AuthError('Подкарта не найдена', 404)
+            parent = group.get('parentGroupId')
+            graph['nodes'] = detach_rack_nodes(graph, gid)
+            graph['groups'].remove(group)
+            for item, field in [(node, 'groupId') for node in graph['nodes']] + [
+                (child, 'parentGroupId') for child in graph['groups']
+            ]:
+                if item.get(field) == gid:
+                    if parent:
+                        item[field] = parent
+                    else:
+                        item.pop(field)
+            self.save_user_graph(user_id, graph)
+            return self.snapshot_user_graph(user_id)
 
     # ---------- Share links & Review comments ----------
     def create_share(self, user, data):
@@ -401,6 +471,7 @@ class WorkspaceShareManager:
                 'comments': list(entry.get('comments') or []),
                 'bom': build_design_bom(raw_graph),
                 'drc': run_design_audit(raw_graph),
+                'racks': rack_inventory(raw_graph),
             }
 
     def add_share_comment(self, token, data, ip=''):

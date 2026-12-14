@@ -16,7 +16,7 @@ const kinds = {
   device: { label: 'Оборудование / СКС', group: 'Проектное оборудование', prefix: 'DEV', ports: 24, note: 'Инженерная модель с ТТХ портов, PoE и стойки (ELTEX, UniFi, TP-Link, СКС, ИБП).' },
   switch: { label: 'Коммутатор', group: 'Коммутаторы', prefix: 'SW', ports: 8, note: 'Соединяет подключённые порты в один сегмент Ethernet.' },
   nat: { label: 'Облако NAT', group: 'Облака NAT', prefix: 'NAT', ports: 1, note: 'Подключите один интерфейс или коммутатор. Адрес выдаётся по DHCP.' },
-  pc: { label: 'Тестовый ПК', group: 'Тестовые ПК', prefix: 'PC', ports: 1, note: 'Один Ethernet-порт. Поддерживаются DHCP и статический IPv4.' },
+  pc: { label: 'Тестовый ПК', group: 'Тестовые ПК', prefix: 'PC', ports: 1, note: 'От 1 до 4 Ethernet-портов. DHCP и статический IPv4 на основном интерфейсе.' },
 };
 const kindOf = (node) => node.kind || 'router';
 const modelOf = (node) => (['router', 'qemu', 'device'].includes(kindOf(node)) ? (node.model || (kindOf(node) === 'qemu' ? 'generic-qcow2' : (kindOf(node) === 'device' ? '' : 'CHR'))) : '');
@@ -268,6 +268,7 @@ let guestShareData = null;
 let pollStarted = false;
 
 async function api(path, method = 'GET', body = null, timeout = 8000) {
+  const requestAuth = authState;
   const options = { method, cache: 'no-store', headers: {} };
   if (timeout) options.signal = AbortSignal.timeout(timeout);
   if (workspaceScope === 'personal') options.headers['X-Workspace'] = 'personal';
@@ -279,7 +280,7 @@ async function api(path, method = 'GET', body = null, timeout = 8000) {
   }
   const response = await fetch(path, options);
   const data = await response.json();
-  if (response.status === 401 && !guestShareToken && !path.startsWith('/api/auth/')) {
+  if (response.status === 401 && authState === requestAuth && !guestShareToken && !path.startsWith('/api/auth/')) {
     authState.authenticated = false;
     if (data.setupRequired) authState.setupRequired = true;
     showAuthScreen();
@@ -1252,9 +1253,28 @@ function renderGhostJumpBanner(node) {
   </div>`;
 }
 
+function isRackGroup(group) {
+  return group?.kind === 'rack' || (group && group.kind == null &&
+    (group.rackUnits != null || /^(?:шкаф|стойка)(?=$|[^\p{L}\p{N}_])/iu.test(group.name || '')));
+}
+
+function renderRackNodeSection(node) {
+  if (uiMode !== 'design' || node.kind === 'nat') return '';
+  const group = groupById(Object.hasOwn(node, 'rackId') ? node.rackId : node.groupId);
+  const rack = isRackGroup(group) ? group : null;
+  const editor = !guestShareToken && (workspaceScope === 'personal' || ['admin', 'engineer'].includes(authState.user?.role));
+  if (!rack && !editor) return '';
+  const mounted = rack && Number.isInteger(node.rackUnit);
+  const statusText = mounted ? `${rack.name} · с U${node.rackUnit}` : rack ? `${rack.name} · позиция не задана` : 'Вне стойки';
+  const action = editor ? (mounted ? 'Положение в стойке' : 'Установить в стойку') : 'Открыть фасад';
+  return `<div class="detail-section"><h4>Монтаж в стойке</h4><p class="form-note">${escapeText(statusText)}</p>
+    <button type="button" class="button light details-action" data-open-node-rack="${node.id}">${action}</button></div>`;
+}
+
 function renderNodeGroupSection(node) {
   const groups = lab.groups || [];
-  if (!groups.length && !node.groupId) return '';
+  const rackSection = renderRackNodeSection(node);
+  if (!groups.length && !node.groupId) return rackSection;
   const options = [
     `<option value="" ${!node.groupId ? 'selected' : ''}>Главная схема (без подкарты)</option>`,
     ...groups.map((g) => {
@@ -1268,7 +1288,7 @@ function renderNodeGroupSection(node) {
         style="flex:1;min-width:0;height:30px;border:1px solid #ccd9e0;border-radius:6px;padding:0 6px;font-size:12px">${options}</select>
       ${node.groupId ? `<button type="button" class="button light" data-open-group="${escapeText(node.groupId)}" title="Открыть подкарту">↗</button>` : ''}
     </div>
-  </div>`;
+  </div>${rackSection}`;
 }
 
 function renderGroupDetails(root, grp) {
@@ -1295,6 +1315,7 @@ function renderGroupDetails(root, grp) {
         : `<button type="button" class="button confirm" data-open-group="${escapeText(grp.id)}">Открыть подкарту</button>`}
       <button type="button" class="button light" data-toggle-expand-group="${escapeText(grp.id)}" title="${grp.expanded ? 'Свернуть обратно в блок' : 'Развернуть устройства прямо на схеме'}">${grp.expanded ? '⊟ Свернуть' : '⊞ Развернуть'}</button>
     </div>
+    ${isRackGroup(grp) ? `<button type="button" class="button light details-action" data-open-rack-group="${escapeText(grp.id)}">Фасад стойки · ${grp.rackUnits || 42}U</button>` : ''}
     <button type="button" class="button light details-action" style="margin-top:6px" data-clone-group="${escapeText(grp.id)}">Клонировать подкарту</button>
     ${pwr.length ? `<div class="action-pair" style="margin-top:6px">
       <button type="button" class="button confirm" data-group-action="start" data-group-id="${escapeText(grp.id)}" ${startCnt ? '' : 'disabled'}>${icon('play')}Запустить (${startCnt})</button>
@@ -1527,11 +1548,8 @@ function renderDetails() {
         <p class="form-note" style="margin-top:4px">БП: ${hw.psuCount ?? 1} · Мощность: ${hw.powerWatts ?? 0} Вт · ${poeBadge}${hw.switchingGbps ? ` · Матрица: ${hw.switchingGbps} Гбит/с` : ''}</p>
         ${hw.emulateHint ? `<p class="form-note" style="color:#0369a1;margin-top:4px">💡 ${escapeText(hw.emulateHint)}</p>` : ''}
       </div>
-      <div class="detail-section"><h4>Стойка и управление</h4>
-        <div class="form-row-2" style="gap:6px">
-          <label style="font-size:11px">IP/CIDR<input id="cad-mgmt-ip" value="${escapeText(node.mgmtIp || '')}" placeholder="10.99.0.10/24"></label>
-          <label style="font-size:11px">Юнит в шкафу (U)<input id="cad-rack-unit" type="number" min="1" max="52" value="${node.rackUnit || ''}" placeholder="авто"></label>
-        </div>
+      <div class="detail-section"><h4>Управление</h4>
+        <label style="font-size:11px">IP/CIDR<input id="cad-mgmt-ip" value="${escapeText(node.mgmtIp || '')}" placeholder="10.99.0.10/24"></label>
         <button type="button" class="button light details-action" data-save-cad="${node.id}" style="margin-top:6px">Сохранить паспорт</button>
       </div>
       <div class="detail-section"><h4>Интерфейсы (${node.ports.length})</h4><ul class="port-list">${ports.join('')}</ul>

@@ -294,6 +294,36 @@ TOOLS = [
     },
 ]
 
+LOCAL_TOOLS = {tool['name']: tool for tool in TOOLS}
+PRIVILEGED_TOOL_ROLES = frozenset({None, 'admin', 'engineer'})
+VIEWER_TOOLS = frozenset({
+    'lab_topology',
+    'lab_design_audit',
+    'lab_design_bom',
+    'lab_generate_vendor_cli',
+    'mikrotik_list_routers',
+    'lab_audit',
+    'real_network_topology',
+})
+MONITOR_TOOLS = frozenset({
+    'real_network_topology',
+    'real_snmp_inspect',
+    'real_routeros_cli',
+    'real_discover_network',
+})
+OPERATOR_TOOLS = VIEWER_TOOLS | MONITOR_TOOLS | {
+    'lab_node_power',
+    'lab_pc_command',
+    'lab_failover_test',
+}
+ROLE_TOOLS = {'viewer': VIEWER_TOOLS, 'monitor': MONITOR_TOOLS, 'operator': OPERATOR_TOOLS}
+
+
+def tool_allowed(name, user_role):
+    if user_role in PRIVILEGED_TOOL_ROLES:
+        return True
+    return name in ROLE_TOOLS.get(user_role, ())
+
 
 class McpError(Exception):
     def __init__(self, code, message):
@@ -309,6 +339,15 @@ class McpServer:
         self.lock = threading.Lock()
         self.sessions = {}
         self.store.seed('mcp', self._initial_config)
+        with self.store.transaction() as db:
+            db.execute('BEGIN IMMEDIATE')
+            cfg = self.store.read(db, 'mcp')
+            if not cfg.get('token_admin_only'):
+                # Older panels returned the server token to all signed-in users.
+                if self.store.read(db, 'auth_users', []):
+                    cfg['token'] = secrets.token_urlsafe(24)
+                cfg['token_admin_only'] = True
+                self.store.write(db, 'mcp', cfg)
 
     def _initial_config(self):
         try:
@@ -344,39 +383,24 @@ class McpServer:
             self.store.set('mcp', cfg)
             return cfg
 
-    def is_authorized(self, headers, query):
-        cfg = self.get_config()
-        if not cfg['enabled']:
-            return False, 503, 'MCP server is disabled in MikroTik Lab settings'
-        if not cfg['require_auth']:
-            return True, 200, ''
-        auth = headers.get('Authorization', '')
-        supplied = ''
-        if auth.lower().startswith('bearer '):
-            supplied = auth[7:].strip()
-        elif 'token' in query:
-            supplied = query['token'][0]
-        if supplied and secrets.compare_digest(supplied, cfg['token']):
-            return True, 200, ''
-        return False, 401, 'Unauthorized: invalid or missing MCP Bearer token'
-
-    def open_sse_session(self):
+    def open_sse_session(self, *, owner=None):
         session_id = secrets.token_hex(16)
         q = queue.Queue(maxsize=128)
         with self.lock:
-            self.sessions[session_id] = q
+            self.sessions[session_id] = (owner, q)
         return session_id, q
 
     def close_sse_session(self, session_id):
         with self.lock:
             self.sessions.pop(session_id, None)
 
-    def post_sse_message(self, session_id, payload):
+    def post_sse_message(self, session_id, payload, *, owner=None, user_role=None):
         with self.lock:
-            q = self.sessions.get(session_id)
-        if q is None:
+            session = self.sessions.get(session_id)
+        if session is None or session[0] != owner:
             return None
-        response = self.handle_rpc(payload)
+        q = session[1]
+        response = self.handle_rpc(payload, user_role=user_role)
         if response is not None:
             try:
                 q.put_nowait(response)
@@ -384,17 +408,32 @@ class McpServer:
                 return False
         return True
 
-    def handle_rpc(self, payload):
+    def _gateway_tools(self):
+        gateway = getattr(self.lab, 'gateway', None)
+        if not gateway or not gateway.ready:
+            return {}
+        tools = {}
+        for tool in gateway.list_tools():
+            if not isinstance(tool, dict):
+                continue
+            name = tool.get('name')
+            schema = tool.get('inputSchema')
+            if (isinstance(name, str) and name.startswith('mikrotik_') and name != 'mikrotik_list_routers'
+                    and isinstance(schema, dict) and schema.get('type') == 'object'):
+                tools.setdefault(name, tool)
+        return tools
+
+    def handle_rpc(self, payload, *, user_role=None):
         if isinstance(payload, list):
             if not payload:
                 return self._error(None, -32600, 'Empty batch')
-            replies = [res for item in payload if (res := self._handle_single(item)) is not None]
+            replies = [res for item in payload if (res := self._handle_single(item, user_role)) is not None]
             return replies or None
         if not isinstance(payload, dict):
             return self._error(None, -32600, 'Invalid JSON-RPC request')
-        return self._handle_single(payload)
+        return self._handle_single(payload, user_role)
 
-    def _handle_single(self, req):
+    def _handle_single(self, req, user_role):
         if not isinstance(req, dict) or req.get('jsonrpc') != '2.0':
             return self._error(req.get('id') if isinstance(req, dict) else None, -32600, 'Invalid JSON-RPC 2.0 request')
         req_id = req.get('id')
@@ -414,23 +453,16 @@ class McpServer:
             elif method == 'ping':
                 result = {}
             elif method == 'tools/list':
-                gw_tools = self.lab.gateway.list_tools() if getattr(self.lab, 'gateway', None) else []
-                if gw_tools:
-                    combined = [t for t in TOOLS if t['name'].startswith('lab_') or t['name'] == 'mikrotik_list_routers']
-                    existing_names = {t['name'] for t in combined}
-                    for gt in gw_tools:
-                        if isinstance(gt, dict) and gt.get('name') and gt['name'] not in existing_names:
-                            combined.append(gt)
-                            existing_names.add(gt['name'])
-                else:
-                    combined = list(TOOLS)
-                result = {'tools': combined}
+                combined = {name: tool for name, tool in LOCAL_TOOLS.items() if tool_allowed(name, user_role)}
+                if user_role in PRIVILEGED_TOOL_ROLES:
+                    combined.update(self._gateway_tools())
+                result = {'tools': list(combined.values())}
             elif method == 'tools/call':
                 name = params.get('name')
                 arguments = params.get('arguments') or {}
                 if not isinstance(name, str) or not isinstance(arguments, dict):
                     raise McpError(-32602, 'Invalid tools/call parameters')
-                result = self._call_tool(name, arguments)
+                result = self._call_tool(name, arguments, user_role=user_role)
             else:
                 raise McpError(-32601, f'Method not found: {method}')
             return {'jsonrpc': '2.0', 'id': req_id, 'result': result} if req_id is not None else None
@@ -449,7 +481,7 @@ class McpServer:
         return {'content': [{'type': 'text', 'text': text}], 'isError': is_error}
 
     def _build_topology(self, include_l3=True):
-        snapshot = self.lab.snapshot()
+        snapshot = self.lab.snapshot(include_scripts=False)
         nodes = snapshot['nodes']
         links = snapshot['links']
         groups = snapshot.get('groups', [])
@@ -545,7 +577,7 @@ class McpServer:
                         l3[n['name']] = {'error': str(exc)}
                 elif kind == 'pc':
                     try:
-                        l3[n['name']] = {'ip': self.lab.pc_command(n['id'], 'ip').strip()}
+                        l3[n['name']] = {'ip': self.lab.pc_command(n['id'], 'ip')['output'].strip()}
                     except Exception as exc:
                         l3[n['name']] = {'error': str(exc)}
 
@@ -661,7 +693,9 @@ class McpServer:
             raise RuntimeError(f'SSH завершился с кодом {res.returncode}' + (f': {reason}' if reason else ''))
         return res.stdout.replace('\r\n', '\n')
 
-    def _call_tool(self, name, args):
+    def _call_tool(self, name, args, *, user_role=None, use_gateway=True):
+        if not tool_allowed(name, user_role):
+            raise McpError(-32003, f'Tool unavailable for this role: {name}')
         try:
             if name == 'lab_topology':
                 return self._text_result(self._build_topology(include_l3=bool(args.get('include_l3', True))))
@@ -747,14 +781,12 @@ class McpServer:
                 return self._text_result(generate_node_cli(self.lab.graph, node['id']))
 
             if name == 'mikrotik_list_routers':
-                snapshot = self.lab.snapshot()
+                snapshot = self.lab.snapshot(include_scripts=False)
                 routers = [n for n in snapshot['nodes'] if n.get('kind', 'router') == 'router']
                 return self._text_result({'routers': routers})
 
-            if getattr(self.lab, 'gateway', None) and self.lab.gateway.ready and name.startswith('mikrotik_'):
-                gw_names = {t.get('name') for t in self.lab.gateway.list_tools()}
-                if name in gw_names:
-                    return self.lab.gateway.call_tool(name, args)
+            if use_gateway and name.startswith('mikrotik_') and name in self._gateway_tools():
+                return self.lab.gateway.call_tool(name, args)
 
             if name == 'mikrotik_rest_request':
                 node, user, pw = self._router_auth(args.get('router'))
@@ -807,6 +839,8 @@ class McpServer:
 
             if name == 'real_network_topology':
                 if args.get('refresh'):
+                    if user_role == 'viewer':
+                        raise McpError(-32003, 'Refreshing real devices requires monitoring permissions')
                     self.lab.real.poll_now()
                 return self._text_result(self.lab.real.snapshot(strip_access=True))
 
@@ -820,8 +854,10 @@ class McpServer:
                 return self._text_result(res)
 
             if name == 'real_routeros_cli':
-                out = self.lab.real.run_cli(int(args['slot']), str(args.get('command') or ''))
-                return self._text_result({'slot': int(args['slot']), 'output': out})
+                slot = int(args['slot'])
+                out = self.lab.real.run_cli(slot, str(args.get('command') or ''),
+                                            read_only=user_role not in PRIVILEGED_TOOL_ROLES)
+                return self._text_result({'slot': slot, 'output': out})
 
             if name == 'real_discover_network':
                 res = self.lab.real.scan_network({

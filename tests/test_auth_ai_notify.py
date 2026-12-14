@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -12,11 +13,12 @@ if str(ROOT) not in sys.path:
 from ai_agent import AiAssistant
 from auth_notify import AuthError, AuthManager, NotificationManager
 from lab_store import LabStore
+from mcp_server import McpServer
 from workspaces_share import WorkspaceShareManager
 
 
 class _FakeMcp:
-    def _call_tool(self, name, args):
+    def _call_tool(self, name, args, *, user_role=None, use_gateway=True):
         return {'content': [{'type': 'text', 'text': json.dumps({'tool': name, 'ok': True})}]}
 
 
@@ -164,6 +166,88 @@ class AuthNotifyWorkspaceAiTests(unittest.TestCase):
         self.assertEqual(len(res['toolCalls']), 1)
         self.assertEqual(res['toolCalls'][0]['name'], 'lab_design_audit')
         self.assertTrue(res['toolCalls'][0]['ok'])
+
+    @staticmethod
+    def _ai_tool_turn(count):
+        calls = [{'id': f'tc{i}', 'type': 'function',
+                  'function': {'name': 'lab_design_audit', 'arguments': '{}'}} for i in range(count)]
+        return {'choices': [{'message': {'content': '', 'tool_calls': calls}}]}
+
+    def test_ai_ignores_tool_calls_when_tools_are_disabled(self):
+        lab = _FakeLab()
+        ai = AiAssistant(self.store, lab)
+        ai.update_config({'useMcpTools': False})
+        messages = [{'role': 'user', 'content': 'Проверь схему'}]
+        with mock.patch.object(ai, '_http_json', return_value=self._ai_tool_turn(1)) as provider:
+            with mock.patch.object(lab.mcp, '_call_tool') as tool:
+                response = ai.chat(messages)
+        self.assertEqual(response['toolCalls'], [])
+        provider.assert_called_once()
+        self.assertNotIn('tools', provider.call_args.kwargs['payload'])
+        tool.assert_not_called()
+
+    def test_ai_limits_tool_calls_and_results_together(self):
+        lab = _FakeLab()
+        ai = AiAssistant(self.store, lab)
+        messages = [{'role': 'user', 'content': 'Проверь схему'}]
+        responses = [self._ai_tool_turn(9), {'choices': [{'message': {'content': 'Готово'}}]}]
+        with mock.patch.object(ai, '_http_json', side_effect=responses) as provider:
+            with mock.patch.object(lab.mcp, '_call_tool', wraps=lab.mcp._call_tool) as tool:
+                result = ai.chat(messages)
+        history = provider.call_args_list[1].kwargs['payload']['messages']
+        call_ids = [call['id'] for call in history[2]['tool_calls']]
+        result_ids = [message['tool_call_id'] for message in history[3:]]
+        self.assertEqual(call_ids, [f'tc{i}' for i in range(8)])
+        self.assertEqual(call_ids, result_ids)
+        self.assertEqual(len(result['toolCalls']), len(result_ids))
+        tool.assert_called_with('lab_design_audit', {}, user_role='viewer', use_gateway=False)
+
+    def test_mcp_catalog_keeps_monitoring_tools_with_gateway(self):
+        gateway_tools = [
+            {'name': 'mikrotik_get_logs', 'description': 'Gateway logs', 'inputSchema': {'type': 'object'}},
+            {'name': 'real_network_topology', 'description': 'Foreign definition', 'inputSchema': {'type': 'object'}},
+        ]
+        gateway = SimpleNamespace(ready=True, list_tools=mock.Mock(return_value=gateway_tools))
+        mcp = McpServer(SimpleNamespace(state=Path(self.tmp.name), store=self.store, gateway=gateway))
+        request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}
+        catalog = {tool['name']: tool for tool in mcp.handle_rpc(request)['result']['tools']}
+        self.assertIn('lab_topology', catalog)
+        self.assertIn('real_snmp_inspect', catalog)
+        self.assertNotEqual(catalog['real_network_topology']['description'], 'Foreign definition')
+        self.assertEqual(catalog['mikrotik_get_logs']['description'], 'Gateway logs')
+
+        monitor = {tool['name'] for tool in mcp.handle_rpc(request, user_role='monitor')['result']['tools']}
+        self.assertIn('real_network_topology', monitor)
+        self.assertNotIn('lab_topology', monitor)
+        self.assertNotIn('mikrotik_get_logs', monitor)
+
+    def test_mcp_monitor_cli_dispatch_is_read_only(self):
+        real = SimpleNamespace(run_cli=mock.Mock(return_value='diagnostic'))
+        mcp = McpServer(SimpleNamespace(state=Path(self.tmp.name), store=self.store, real=real))
+        request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {
+            'name': 'real_routeros_cli', 'arguments': {'slot': 1, 'command': '/ip/address/print'},
+        }}
+        self.assertFalse(mcp.handle_rpc(request, user_role='monitor')['result']['isError'])
+        real.run_cli.assert_called_once_with(1, '/ip/address/print', read_only=True)
+        real.run_cli.reset_mock()
+        self.assertIn('error', mcp.handle_rpc(request, user_role='viewer'))
+        real.run_cli.assert_not_called()
+
+    def test_mcp_sse_delivery_is_bound_to_session_owner(self):
+        mcp = McpServer(SimpleNamespace(state=Path(self.tmp.name), store=self.store))
+        session, responses = mcp.open_sse_session(owner=('user', 'alice'))
+        ping = {'jsonrpc': '2.0', 'id': 5, 'method': 'ping'}
+        self.assertIsNone(mcp.post_sse_message(session, ping, owner=('user', 'bob')))
+        self.assertTrue(responses.empty())
+        self.assertTrue(mcp.post_sse_message(session, ping, owner=('user', 'alice')))
+        self.assertEqual(responses.get_nowait()['id'], 5)
+
+    def test_mcp_topology_reports_ip_output_from_running_pc(self):
+        lab = SimpleNamespace(state=Path(self.tmp.name), store=self.store,
+                              snapshot=lambda **_: {'nodes': [{'id': 1, 'kind': 'pc', 'status': 'running',
+                                                           'name': 'PC1', 'ports': [1]}], 'links': []},
+                              pc_command=lambda slot, command: {'output': '192.0.2.15\n'})
+        self.assertEqual(McpServer(lab)._build_topology()['l3']['PC1'], {'ip': '192.0.2.15'})
 
 
 if __name__ == '__main__':

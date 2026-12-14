@@ -1,17 +1,22 @@
 """HTTP/REST request handler for NetForge Studio."""
 
-from http.server import BaseHTTPRequestHandler
+import hashlib
 import hmac
 import http.cookies
+from http.server import BaseHTTPRequestHandler
 import json
 import mimetypes
+import queue
 import re
+import secrets
+import shutil
+import sqlite3
 import subprocess
 import tempfile
 import time
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
-from archive_store import ArchiveError
+from archive_store import ArchiveError, MAX_ARCHIVE
 from auditor import apply_vlan_fix, run_failover_test, run_network_audit
 from auth_notify import AuthError, ROLE_LABELS
 from capsman import apply_wifi_action, get_wifi_state
@@ -20,6 +25,8 @@ from design_engine import build_design_bom, generate_node_cli, run_design_audit
 from graph_schema import ASSET, MAX_JSON, MAX_SETTINGS_JSON, RequestError
 from images import ImageError
 from models_catalog import MIKROTIK_MODELS, VENDOR_MODELS
+
+WORKSPACE_GRAPH_ROUTES = ('/api/lab', '/api/nodes', '/api/links', '/api/notes', '/api/groups', '/api/design/', '/api/design/racks')
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -79,7 +86,9 @@ class Handler(BaseHTTPRequestHandler):
         if method == 'GET' and re.fullmatch(r'/api/real/neighbors/\d+', path):
             return 'monitor'
         if method == 'GET':
-            if path in ('/api/credentials',) or path.endswith('/pcap') or path.endswith('/packets'):
+            if (path in ('/api/credentials', '/api/lab/archive', '/api/lab/diff', '/api/export.zip')
+                    or re.fullmatch(r'/api/nodes/\d+/(?:credentials|script|export)', path)
+                    or path.endswith(('/pcap', '/packets'))):
                 return 'operator'
             return 'viewer'
         # Mutating endpoints
@@ -266,42 +275,67 @@ class Handler(BaseHTTPRequestHandler):
             return
         raise RequestError('Операция с прошивками не найдена', 404)
 
-    def mcp_api_request(self, lab, path, method):
+    def mcp_api_request(self, lab, path, method, current_user):
         if method != 'GET' and self.headers.get('Sec-Fetch-Site') == 'cross-site':
             raise RequestError('Запрос с другого сайта отклонён', 403)
-        if path == '/api/mcp' and method == 'GET':
-            cfg = lab.mcp.get_config()
-            gw_tools = lab.gateway.list_tools() if lab.gateway.ready else []
-            self.json_reply({
-                **cfg,
-                'gatewayReady': lab.gateway.ready,
-                'gatewayToolsCount': len(gw_tools),
-                'gatewayDashboardUrl': '/gateway/dashboard' if lab.gateway.ready else None,
-            })
-            return
+        if path == '/api/mcp' and method != 'GET' and current_user['role'] != 'admin':
+            raise AuthError('Для настроек MCP требуется администратор', 403)
         if path == '/api/mcp' and method == 'PATCH':
             data = self.read_json()
             try:
-                cfg = lab.mcp.update_config(enabled=data.get('enabled'), require_auth=data.get('require_auth'))
+                lab.mcp.update_config(enabled=data.get('enabled'), require_auth=data.get('require_auth'))
             except ValueError as exc:
                 raise RequestError(str(exc)) from exc
-            self.json_reply(cfg)
-            return
-        if path == '/api/mcp/token' and method == 'POST':
+        elif path == '/api/mcp/token' and method == 'POST':
+            if current_user['role'] != 'admin':
+                raise AuthError('Для обновления токена требуется администратор', 403)
             self.read_json()
-            self.json_reply(lab.mcp.regenerate_token())
-            return
-        raise RequestError('Операция MCP не найдена', 404)
+            lab.mcp.regenerate_token()
+        elif path != '/api/mcp' or method != 'GET':
+            raise RequestError('Операция MCP не найдена', 404)
+
+        cfg = lab.mcp.get_config()
+        gw_tools = lab.gateway.list_tools() if lab.gateway.ready else []
+        self.json_reply({
+            'enabled': cfg['enabled'],
+            'require_auth': cfg['require_auth'],
+            **({'token': cfg['token']} if current_user['role'] == 'admin' else {}),
+            'gatewayReady': lab.gateway.ready,
+            'gatewayToolsCount': len(gw_tools),
+            'gatewayDashboardUrl': '/gateway/dashboard' if lab.gateway.ready else None,
+        })
 
     def mcp_protocol_request(self, lab, path, method):
         query = parse_qs(urlsplit(self.path).query)
-        ok, code, err = lab.mcp.is_authorized(self.headers, query)
-        if not ok:
-            user, _, _ = lab.auth.authenticate_request(self.headers)
-            if user and lab.auth.has_min_role(user, 'engineer'):
-                ok = True
-        if not ok:
-            self.json_reply({'error': err}, code)
+        cfg = lab.mcp.get_config()
+        if not cfg['enabled']:
+            self.json_reply({'error': 'MCP-сервер выключен'}, 503)
+            return
+        authorization = self.headers.get('Authorization', '')
+        token = authorization[7:].strip() if authorization.lower().startswith('bearer ') else query.get('token', [''])[0]
+        user_role = None
+        if token and secrets.compare_digest(token.encode(), cfg['token'].encode()):
+            owner = ('token', hashlib.sha256(token.encode()).digest())
+        else:
+            user, csrf, auth_type = lab.auth.authenticate_request(self.headers)
+            if user:
+                if auth_type == 'cookie':
+                    sent_csrf = self.headers.get('X-CSRF-Token', '')
+                    if method != 'GET' and (not csrf or not hmac.compare_digest(sent_csrf.encode(), csrf.encode())):
+                        self.json_reply({'error': 'Неверный CSRF-токен. Обновите страницу.'}, 403)
+                        return
+                    owner = ('account', user['id'], csrf)
+                else:
+                    owner = ('account', user['id'], hashlib.sha256(token.encode()).digest())
+                user_role = user['role']
+            elif token or cfg['require_auth']:
+                self.json_reply({'error': 'Требуется действующий токен MCP или сессия панели'}, 401)
+                return
+            else:
+                owner = ('anonymous',)
+                user_role = 'viewer'
+        if self.headers.get('Sec-Fetch-Site') == 'cross-site':
+            self.json_reply({'error': 'Запрос MCP с другого сайта отклонён'}, 403)
             return
         if path == '/mcp':
             if method == 'DELETE':
@@ -327,7 +361,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 self.json_reply({'jsonrpc': '2.0', 'id': None, 'error': {'code': -32700, 'message': 'Parse error'}}, 400)
                 return
-            reply = lab.mcp.handle_rpc(payload)
+            reply = lab.mcp.handle_rpc(payload, user_role=user_role)
             if reply is None:
                 self.send_response(202)
                 self.end_headers()
@@ -335,7 +369,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_reply(reply, 200)
             return
         if path == '/mcp/sse' and method == 'GET':
-            session_id, msg_queue = lab.mcp.open_sse_session()
+            session_id, msg_queue = lab.mcp.open_sse_session(owner=owner)
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
             self.send_header('Cache-Control', 'no-cache')
@@ -343,6 +377,8 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             try:
                 endpoint = f'/mcp/messages?sessionId={session_id}'
+                if owner[0] == 'token' and not authorization:
+                    endpoint += '&' + urlencode({'token': token})
                 self.wfile.write(f'event: endpoint\ndata: {endpoint}\n\n'.encode())
                 self.wfile.flush()
                 while not lab.closing.is_set():
@@ -370,7 +406,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 self.json_reply({'error': 'Invalid JSON'}, 400)
                 return
-            status = lab.mcp.post_sse_message(session_id, payload)
+            status = lab.mcp.post_sse_message(session_id, payload, owner=owner, user_role=user_role)
             if status is None:
                 self.json_reply({'error': 'SSE session not found'}, 404)
                 return
@@ -391,7 +427,7 @@ class Handler(BaseHTTPRequestHandler):
             static_files = {
                 '/': 'index.html', '/style.css': 'style.css', '/app.js': 'app.js',
                 '/canvas_actions.js': 'canvas_actions.js', '/dialogs_lab.js': 'dialogs_lab.js',
-                '/atlas_audit.js': 'atlas_audit.js', '/design_auth.js': 'design_auth.js',
+                '/atlas_audit.js': 'atlas_audit.js', '/design_auth.js': 'design_auth.js', '/racks.js': 'racks.js',
                 '/favicon.svg': 'favicon.svg', '/vendor/xterm.js': 'vendor/xterm.js',
                 '/vendor/xterm.css': 'vendor/xterm.css',
             }
@@ -400,7 +436,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(file.read_bytes(), mimetypes.guess_type(file)[0])
                 return
             if method == 'GET' and path == '/api/health':
-                self.json_reply({'ok': True, 'setupRequired': not lab.auth.has_users()})
+                self.json_reply({'ok': True, 'setupRequired': not lab.auth.has_users(), 'gatewayReady': lab.gateway.ready})
                 return
             # Public guest share link endpoints (no login required)
             share_m = re.fullmatch(r'/api/share/([A-Za-z0-9_-]{8,64})(?:/(comments))?', path)
@@ -473,8 +509,10 @@ class Handler(BaseHTTPRequestHandler):
             # Authenticated & RBAC-checked area
             qs_map = parse_qs(urlsplit(self.path).query)
             scope = (self.headers.get('X-Workspace') or (qs_map.get('scope') or ['shared'])[0] or 'shared').strip().lower()
-            is_personal = (scope == 'personal')
-            if is_personal and path.startswith(('/api/lab', '/api/nodes', '/api/links', '/api/notes', '/api/groups', '/api/design/')):
+            if scope not in ('shared', 'personal', 'real'):
+                raise RequestError('Неизвестное рабочее пространство')
+            personal_graph_route = scope == 'personal' and path.startswith(WORKSPACE_GRAPH_ROUTES)
+            if personal_graph_route:
                 # Every authenticated user owns their isolated personal graph
                 user, csrf, auth_type = lab.auth.authenticate_request(self.headers)
                 if not lab.auth.has_users():
@@ -488,6 +526,22 @@ class Handler(BaseHTTPRequestHandler):
                 current_user = user
             else:
                 current_user = self._check_auth(lab, path, method)
+
+            if path == '/api/design/racks':
+                if method not in ('GET', 'POST'):
+                    raise RequestError('Операция со стойками недоступна', 405)
+                request = self.read_json() if method == 'POST' else None
+                try:
+                    if scope == 'personal':
+                        result = lab.ws.rack_view(current_user['id'], request)
+                    elif scope == 'real':
+                        result = lab.real.rack_view(request)
+                    else:
+                        result = lab.rack_view(request)
+                except ValueError as exc:
+                    raise RequestError(str(exc)) from exc
+                self.json_reply(result)
+                return
 
             # Share links management
             if path == '/api/shares' and method == 'GET':
@@ -525,12 +579,14 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/real/poll' and method == 'POST':
                 data = self.read_json(allow_empty=True)
                 slot = data.get('slot') if isinstance(data.get('slot'), int) else None
-                self.json_reply(lab.real.poll_now(slot))
+                monitoring = not lab.auth.has_min_role(current_user, 'engineer')
+                self.json_reply(lab.real.poll_now(slot, monitoring=monitoring))
                 return
             if path == '/api/real/cli' and method == 'POST':
                 data = self.read_json()
                 slot = int(data.get('slot') or 0)
-                out = lab.real.run_cli(slot, data.get('command', ''))
+                out = lab.real.run_cli(slot, data.get('command', ''),
+                                       read_only=not lab.auth.has_min_role(current_user, 'engineer'))
                 self.json_reply({'output': out})
                 return
             if path == '/api/real/neighbors/add' and method == 'POST':
@@ -540,6 +596,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/real/scan' and method == 'POST':
                 data = self.read_json(allow_empty=True)
+                if not lab.auth.has_min_role(current_user, 'engineer') and (
+                    data.get('username') or data.get('password') or data.get('snmpCommunity') not in (None, '', 'public')
+                ):
+                    raise AuthError('Для сканирования с учётными данными требуется роль инженера', 403)
                 self.json_reply(lab.real.scan_network(data))
                 return
             if path == '/api/real/snmp-inspect' and method == 'POST':
@@ -565,8 +625,9 @@ class Handler(BaseHTTPRequestHandler):
 
             if scope == 'real':
                 if method == 'GET' and path == '/api/lab':
-                    strip = not lab.auth.has_min_role(current_user, 'engineer')
-                    self.json_reply(lab.real.snapshot(strip_access=strip))
+                    monitoring = not lab.auth.has_min_role(current_user, 'engineer')
+                    strip = not lab.auth.has_min_role(current_user, 'monitor')
+                    self.json_reply(lab.real.snapshot(strip_access=strip, monitoring=monitoring))
                     return
                 if method == 'PATCH' and path == '/api/lab/mode':
                     data = self.read_json()
@@ -638,7 +699,7 @@ class Handler(BaseHTTPRequestHandler):
                 if rgrp and method == 'DELETE':
                     self.json_reply(lab.real.delete_group(rgrp[1]))
                     return
-                if path.startswith(('/api/lab/', '/api/nodes', '/api/links', '/api/notes', '/api/groups')):
+                if path.startswith(WORKSPACE_GRAPH_ROUTES):
                     raise AuthError('Операция недоступна для реальной сети', 400)
 
             if path == '/api/workspace/clone-from-shared' and method == 'POST':
@@ -648,7 +709,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             # Personal workspace graph dispatch (isolated per user)
-            if is_personal:
+            if personal_graph_route:
                 uid = current_user['id']
                 if method == 'GET' and path == '/api/lab':
                     self.json_reply(lab.ws.snapshot_user_graph(uid))
@@ -719,6 +780,14 @@ class Handler(BaseHTTPRequestHandler):
                     grp, snap = lab.ws.personal_add_group(uid, self.read_json())
                     self.json_reply({'group': grp, **snap})
                     return
+                pgroup = re.fullmatch(r'/api/groups/([A-Za-z0-9_-]+)', path)
+                if pgroup and method == 'PATCH':
+                    self.json_reply(lab.ws.personal_edit_group(uid, pgroup[1], self.read_json()))
+                    return
+                if pgroup and method == 'DELETE':
+                    self.json_reply(lab.ws.personal_delete_group(uid, pgroup[1]))
+                    return
+                raise AuthError('Операция недоступна в личном графе', 403)
 
             if path == '/api/auth/password' and method == 'POST':
                 data = self.read_json()
@@ -820,14 +889,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.images_request(lab, path, method)
                 return
             if path == '/api/mcp' or path.startswith('/api/mcp/'):
-                self.mcp_api_request(lab, path, method)
+                self.mcp_api_request(lab, path, method, current_user)
                 return
             if path == '/api/lab/archive' or path == '/api/configurations' or path.startswith('/api/configurations/'):
                 self.archive_request(lab, path, method)
                 return
             if method == 'GET':
                 if path == '/api/lab':
-                    inc_scripts = (qs_map.get('scripts') or [''])[0] == '1'
+                    inc_scripts = ((qs_map.get('scripts') or [''])[0] == '1'
+                                   and lab.auth.has_min_role(current_user, 'operator'))
                     self.json_reply(lab.snapshot(include_scripts=inc_scripts))
                     return
                 scr_match = re.fullmatch(r'/api/nodes/(\d+)/script', path)
@@ -1089,6 +1159,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         self.dispatch('DELETE')
+
+    def log_request(self, code='-', size='-'):
+        path = urlsplit(self.path).path
+        if path == '/mcp' or path.startswith('/mcp/'):
+            self.log_message('"%s %s %s" %s %s', self.command, path, self.request_version, str(code), str(size))
+        else:
+            super().log_request(code, size)
 
     def log_message(self, fmt, *args):
         if not self.path.endswith('/console') and not (self.path.startswith(('/api/lab', '/api/images')) and self.command == 'GET'):

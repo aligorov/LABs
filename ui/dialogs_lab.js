@@ -733,10 +733,13 @@ function setNewKind(choiceValue) {
   $('#new-name').value = `${prefix}${next}`;
   const defaultPorts = profile ? profile.ports : type.ports;
   const fixedModel = !!(profile && (kind === 'device' || (kind === 'router' && profile.id !== 'CHR')));
+  const isLabPc = kind === 'pc' && workspaceScope === 'shared';
   $('#new-ports').value = defaultPorts;
+  $('#new-ports').max = isLabPc ? '4' : '54';
   $('#new-ports').readOnly = fixedModel;
   $('#new-ports-field').hidden = kind === 'nat';
   $('#new-ports').disabled = $('#new-ports-field').hidden;
+  $('#new-pc-ports-help').hidden = !isLabPc;
   const isReal = workspaceScope === 'real';
   const hasImage = !isReal && (kind === 'router' || kind === 'qemu');
   $('#new-chr-fields').hidden = isReal;
@@ -1259,7 +1262,7 @@ function openPcTerminal(id) {
   pcTerminalNode = id;
   pcTerminalVersion += 1;
   $('#pc-terminal-title').textContent = `${nodeById(id).name} · Терминал`;
-  pcOutput.textContent = 'Команды: ip, dhcp, ping, traceroute, port, curl, help.\n';
+  pcOutput.textContent = 'Команды: ip, dhcp [ethN], ping, traceroute, port, curl, help.\n';
   pcCommand.value = '';
   pcTerminal.querySelector('button[type=submit]').disabled = false;
   pcTerminal.showModal();
@@ -1608,17 +1611,21 @@ function renderMcpDialog(cfg) {
   const origin = `${location.protocol}//${location.host}`;
   const httpUrl = `${origin}/mcp`;
   const sseUrl = `${origin}/mcp/sse`;
+  const isAdmin = authState.user?.role === 'admin';
   $('#mcp-enabled').checked = !!cfg.enabled;
   $('#mcp-require-auth').checked = !!cfg.require_auth;
+  $('#mcp-enabled').disabled = !isAdmin;
+  $('#mcp-require-auth').disabled = !isAdmin;
   $('#mcp-http-url').value = httpUrl;
   $('#mcp-sse-url').value = sseUrl;
   $('#mcp-token').value = cfg.token || '';
-  const serverEntry = cfg.require_auth
-    ? { url: httpUrl, headers: { Authorization: `Bearer ${cfg.token}` } }
-    : { url: httpUrl };
+  $('#mcp-token-row').hidden = !isAdmin;
+  $('#mcp-client-json').parentElement.hidden = !isAdmin;
+  $('[data-copy-target="mcp-client-json"]').hidden = !isAdmin;
+  const serverEntry = { url: httpUrl, headers: { Authorization: `Bearer ${cfg.token || '<API_TOKEN>'}` } };
   $('#mcp-client-json').value = JSON.stringify({ mcpServers: { 'mikrotik-lab': serverEntry } }, null, 2);
   const gwBtn = $('#mcp-gateway-dashboard');
-  if (gwBtn) gwBtn.hidden = !cfg.gatewayReady;
+  if (gwBtn) gwBtn.hidden = !cfg.gatewayReady || !['admin', 'engineer'].includes(authState.user?.role);
   const gwStatus = $('#mcp-gateway-status');
   if (gwStatus) {
     gwStatus.textContent = cfg.gatewayReady
@@ -1644,9 +1651,11 @@ function renderMcpDialog(cfg) {
 }
 
 $('#mcp-button').addEventListener('click', async () => {
+  const session = authState;
   mcpDialog.showModal();
   try {
     const [mcpCfg, aiCfg] = await Promise.all([api('/api/mcp'), api('/api/ai/config')]);
+    if (authState !== session || !session.authenticated) return;
     renderMcpDialog(mcpCfg);
     renderAiConfig(aiCfg);
   } catch (error) {
@@ -1656,12 +1665,13 @@ $('#mcp-button').addEventListener('click', async () => {
 
 for (const id of ['mcp-enabled', 'mcp-require-auth']) {
   $(`#${id}`).addEventListener('change', async () => {
+    const session = authState;
     try {
       const cfg = await api('/api/mcp', 'PATCH', {
         enabled: $('#mcp-enabled').checked,
         require_auth: $('#mcp-require-auth').checked,
       });
-      renderMcpDialog(cfg);
+      if (authState === session && session.authenticated) renderMcpDialog(cfg);
     } catch (error) {
       notify(error.message);
     }
@@ -1670,8 +1680,11 @@ for (const id of ['mcp-enabled', 'mcp-require-auth']) {
 
 $('#mcp-regen-token').addEventListener('click', async () => {
   if (!window.confirm('Сгенерировать новый Bearer-токен? Старый перестанет работать.')) return;
+  const session = authState;
   try {
-    renderMcpDialog(await api('/api/mcp/token', 'POST', {}));
+    const cfg = await api('/api/mcp/token', 'POST', {});
+    if (authState !== session || !session.authenticated) return;
+    renderMcpDialog(cfg);
     notify('Токен MCP обновлён');
   } catch (error) {
     notify(error.message);
@@ -1977,15 +1990,4 @@ capsmanDialog?.addEventListener('submit', async (event) => {
     notify(err.message);
   }
 });
-
-// ==================== All-Schemas Atlas & Print View ====================
-
-let atlasOpen = false;
-const atlasView = $('#print-atlas-view');
-const atlasContent = $('#atlas-content');
-
-const atlasClip = (text, maxLen = 24) => {
-  const s = String(text ?? '');
-  return s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
-};
 

@@ -32,6 +32,7 @@ import pwd
 import sqlite3
 import subprocess
 import sys
+from urllib.error import HTTPError
 from urllib.request import ProxyHandler, build_opener
 
 
@@ -74,6 +75,20 @@ def addresses():
 
 def check_panel(url):
     client = build_opener(ProxyHandler({}))
+    try:
+        with client.open(url + '/api/health', timeout=1) as response:
+            health = json.load(response)
+        if health.get('ok'):
+            panel = 'готова · создайте администратора в браузере' if health.get('setupRequired') else 'готова'
+            gateway = {True: 'готов', False: 'офлайн'}.get(health.get('gatewayReady'), 'не проверен')
+            return panel, gateway
+        return 'нет ответа', 'не проверен'
+    except HTTPError as exc:
+        if exc.code != 404:
+            return 'нет ответа', 'не проверен'
+    except (OSError, AttributeError, ValueError):
+        return 'нет ответа', 'не проверен'
+
     try:
         with client.open(url + '/api/models', timeout=1) as response:
             model_count = len(json.load(response)['models'])

@@ -6,6 +6,7 @@ import re
 import secrets
 import socket
 import ssl
+import time
 import urllib.request
 
 from design_catalog import DESIGN_MODELS
@@ -173,7 +174,33 @@ def match_device_model(board='', platform='', sys_descr='', mac='', caps='', rem
     return ('device', None, [1], {'1': rif}, 'host', oui_vendor or 'infra')
 
 
-def sync_node_ports_from_live_ifaces(node, live_ports_dict):
+def linked_ports(graph, node_id):
+    return {ep[1] for link in graph.get('links', []) for ep in (link['a'], link['b']) if ep[0] == node_id}
+
+
+def sync_named_ports(node, names, retained=()):
+    current = {p: (node.get('portNames') or {}).get(str(p), f'ether{p}') for p in node['ports']}
+    by_name = {name.casefold(): p for p, name in current.items()}
+    updated = {p: current[p] for p in retained if p in current}
+    next_port = max(current, default=0) + 1
+    available = iter(sorted(set(current) - set(retained) - {by_name[n.casefold()] for n in names if n.casefold() in by_name}))
+    for name in names:
+        port_id = by_name.get(name.casefold())
+        if port_id is None:
+            port_id = next(available, None)
+            if port_id is None:
+                port_id = next_port
+                next_port += 1
+            by_name[name.casefold()] = port_id
+        updated[port_id] = name
+    if updated == current:
+        return False
+    node['ports'] = sorted(updated)
+    node['portNames'] = {str(p): updated[p] for p in node['ports']}
+    return True
+
+
+def sync_node_ports_from_live_ifaces(node, live_ports_dict, retained=()):
     """Ensure node ports & portNames reflect actual physical interfaces reported by live telemetry."""
     if not live_ports_dict:
         return False
@@ -189,15 +216,7 @@ def sync_node_ports_from_live_ifaces(node, live_ports_dict):
             phys.append(info.get('defaultName') or nm)
     if not phys:
         return False
-    # Deduplicate preserving order
-    seen = set()
-    ordered = [x for x in phys if not (x in seen or seen.add(x))]
-    cur_names = [node.get('portNames', {}).get(str(p), f'ether{p}') for p in node.get('ports', [])]
-    if cur_names == ordered:
-        return False
-    node['ports'] = list(range(1, len(ordered) + 1))
-    node['portNames'] = {str(i): name for i, name in enumerate(ordered, start=1)}
-    return True
+    return sync_named_ports(node, phys, retained)
 
 
 def find_matching_node(graph, live_map, address='', mac='', identity=''):
@@ -205,22 +224,24 @@ def find_matching_node(graph, live_map, address='', mac='', identity=''):
     mac_u = (mac or '').strip().upper()
     addr_s = (address or '').strip()
     ident_low = (identity or '').strip().lower()
+    mac_match = None
+    identity_match = None
     for n in graph.get('nodes', []):
         if n.get('autoHubKey'):
             continue
         acc_host = ((n.get('realAccess') or {}).get('host') or '').strip()
         if addr_s and acc_host and addr_s == acc_host:
             return n
-        if mac_u:
-            if (n.get('mac') or '').upper() == mac_u:
-                return n
-            mon = live_map.get(n['id']) or {}
-            for pinfo in (mon.get('ports') or {}).values():
-                if (pinfo.get('mac') or '').upper() == mac_u:
-                    return n
-        if ident_low and (n.get('name', '').strip().lower() == ident_low or (n.get('sysIdentity') or '').lower() == ident_low):
-            return n
-    return None
+        node_mac = (n.get('mac') or '').upper()
+        if mac_u and mac_match is None:
+            live_ports = (live_map.get(n['id']) or {}).get('ports') or {}
+            if node_mac == mac_u or any((p.get('mac') or '').upper() == mac_u for p in live_ports.values()):
+                mac_match = n
+        if (ident_low and identity_match is None and not (addr_s and acc_host and addr_s != acc_host)
+                and not (mac_u and node_mac and mac_u != node_mac)
+                and ident_low in (n.get('name', '').strip().lower(), (n.get('sysIdentity') or '').lower())):
+            identity_match = n
+    return mac_match or identity_match
 
 
 def _ensure_named_port(node, port_hint):
@@ -240,10 +261,10 @@ def _ensure_named_port(node, port_hint):
         pn = pnames.get(str(p), f'ether{p}')
         if pn.lower() == clean_low:
             return p
-    # Fuzzy match e.g. eth0 -> eth0-2.5G or eno1
+    # Match a catalog speed suffix without confusing ether1 with ether10.
     for p in ports:
         pn = pnames.get(str(p), f'ether{p}').lower()
-        if pn.startswith(clean_low) or clean_low.startswith(pn):
+        if re.fullmatch(re.escape(clean_low) + r'-\d+(?:\.\d+)?g', pn):
             return p
     # Add exact physical port to node rather than plugging into a wrong port!
     new_p = max(ports) + 1 if ports else 1
@@ -265,85 +286,43 @@ def connect_exact_ports(graph, src_node, dst_node, local_if, remote_if):
     """Wire src_node[local_if] <-> dst_node[remote_if] accurately, inserting an L2 segment switch if >1 neighbor shares a port."""
     if src_node['id'] == dst_node['id']:
         return
-    pa = _ensure_named_port(src_node, local_if)
-    pb = _ensure_named_port(dst_node, remote_if)
+    a = [src_node['id'], _ensure_named_port(src_node, local_if)]
+    b = [dst_node['id'], _ensure_named_port(dst_node, remote_if)]
     links = graph.setdefault('links', [])
+    a_link = next((l for l in links if a in (l['a'], l['b'])), None)
+    b_link = next((l for l in links if b in (l['a'], l['b'])), None)
+    if a_link and b_link:
+        return  # Already connected or both ports have separate physical connections.
+    if not (a_link or b_link):
+        links.append({'id': secrets.token_hex(6), 'a': a, 'b': b})
+        return
 
-    # Remove any old direct wrong-port link between src_node and dst_node
-    existing_between = [
-        l for l in links
-        if {l['a'][0], l['b'][0]} == {src_node['id'], dst_node['id']}
-    ]
-    for l in existing_between:
-        if (l['a'] == [src_node['id'], pa] and l['b'] == [dst_node['id'], pb]) or (
-            l['b'] == [src_node['id'], pa] and l['a'] == [dst_node['id'], pb]
-        ):
-            return  # Already wired to exact right ports!
-        links.remove(l)
-
-    # Check if dst_node is already attached to an L2 auto-hub on src_node:pa
-    hub_key = f"{src_node['id']}:{pa}"
-    hub = next((n for n in graph['nodes'] if n.get('autoHubKey') == hub_key), None)
+    occupied, free, occupied_node, link = (a, b, src_node, a_link) if a_link else (b, a, dst_node, b_link)
+    neighbor = link['b'] if link['a'] == occupied else link['a']
+    hub = next((n for n in graph['nodes'] if n['id'] == neighbor[0] and n.get('autoHubKey')), None)
     if hub:
-        if any({l['a'][0], l['b'][0]} == {hub['id'], dst_node['id']} for l in links):
-            return
-        # Free dst_node:pb if occupied by stale link
-        links[:] = [l for l in links if dst_node['id'] not in (l['a'][0], l['b'][0]) or (l['a'] != [dst_node['id'], pb] and l['b'] != [dst_node['id'], pb])]
-        used_hub_ports = {l['a'][1] for l in links if l['a'][0] == hub['id']} | {l['b'][1] for l in links if l['b'][0] == hub['id']}
-        hp = next((p for p in hub['ports'] if p not in used_hub_ports), None)
-        if hp is None:
-            hp = max(hub['ports']) + 1
+        used = linked_ports(graph, hub['id'])
+        hp = next((p for p in hub['ports'] if p not in used), max(hub['ports']) + 1)
+        if hp not in hub['ports']:
             hub['ports'].append(hp)
-        links.append({'id': secrets.token_hex(6), 'a': [hub['id'], hp], 'b': [dst_node['id'], pb]})
+        links.append({'id': secrets.token_hex(6), 'a': [hub['id'], hp], 'b': free})
         return
 
-    conflict_src = next((l for l in links if l['a'] == [src_node['id'], pa] or l['b'] == [src_node['id'], pa]), None)
-    conflict_dst = next((l for l in links if l['a'] == [dst_node['id'], pb] or l['b'] == [dst_node['id'], pb]), None)
-
-    if not conflict_src and not conflict_dst:
-        links.append({'id': secrets.token_hex(6), 'a': [src_node['id'], pa], 'b': [dst_node['id'], pb]})
-        return
-
-    if conflict_src:
-        other_ep = conflict_src['b'] if conflict_src['a'] == [src_node['id'], pa] else conflict_src['a']
-        other_node = next((n for n in graph['nodes'] if n['id'] == other_ep[0]), None)
-        if other_node and other_node.get('autoHubKey'):
-            # Reuse that hub
-            other_node['autoHubKey'] = hub_key
-            used_hp = {l['a'][1] for l in links if l['a'][0] == other_node['id']} | {l['b'][1] for l in links if l['b'][0] == other_node['id']}
-            hp = next((p for p in other_node['ports'] if p not in used_hp), max(other_node['ports']) + 1)
-            if hp not in other_node['ports']:
-                other_node['ports'].append(hp)
-            if conflict_dst:
-                links.remove(conflict_dst)
-            links.append({'id': secrets.token_hex(6), 'a': [other_node['id'], hp], 'b': [dst_node['id'], pb]})
-            return
-        # Create an explicit L2 segment switch for this shared physical port (e.g. L2-ether3)
-        links.remove(conflict_src)
-        if conflict_dst and conflict_dst in links:
-            links.remove(conflict_dst)
-        pname = (src_node.get('portNames') or {}).get(str(pa), f'ether{pa}')
-        h_slot = _next_slot(graph)
-        hub_node = {
-            'id': h_slot,
-            'name': f'L2-{pname}',
-            'kind': 'switch',
-            'ports': [1, 2, 3, 4, 5],
-            'comment': f'L2-сегмент порта {src_node["name"]}:{pname}',
-            'autoHubKey': hub_key,
-            'x': min(16000, int(src_node.get('x', 200)) + 230),
-            'y': min(16000, int(src_node.get('y', 200)) + (pa - 1) * 55),
-        }
-        graph['nodes'].append(hub_node)
-        links.append({'id': secrets.token_hex(6), 'a': [src_node['id'], pa], 'b': [h_slot, 1]})
-        links.append({'id': secrets.token_hex(6), 'a': [h_slot, 2], 'b': other_ep})
-        links.append({'id': secrets.token_hex(6), 'a': [h_slot, 3], 'b': [dst_node['id'], pb]})
-        return
-
-    # Only conflict_dst (e.g., dst_node single-port was wired elsewhere erroneously): replace with exact link
-    if conflict_dst:
-        links.remove(conflict_dst)
-        links.append({'id': secrets.token_hex(6), 'a': [src_node['id'], pa], 'b': [dst_node['id'], pb]})
+    pname = (occupied_node.get('portNames') or {}).get(str(occupied[1]), f'ether{occupied[1]}')
+    h_slot = _next_slot(graph)
+    graph['nodes'].append({
+        'id': h_slot,
+        'name': f'L2-{pname}',
+        'kind': 'switch',
+        'ports': [1, 2, 3, 4, 5],
+        'comment': f'L2-сегмент порта {occupied_node["name"]}:{pname}',
+        'autoHubKey': f'{occupied[0]}:{occupied[1]}',
+        'x': min(16000, int(occupied_node.get('x', 200)) + 230),
+        'y': min(16000, int(occupied_node.get('y', 200)) + (occupied[1] - 1) * 55),
+    })
+    link['b' if link['a'] == occupied else 'a'] = [h_slot, 1]
+    links.append({'id': secrets.token_hex(6), 'a': [h_slot, 2], 'b': neighbor})
+    links.append({'id': secrets.token_hex(6), 'a': [h_slot, 3], 'b': free})
 
 
 def _probe_tcp_ports(ip, ports=(8728, 8729, 8291, 8006, 554, 8000, 37777, 5000, 3493, 8123, 445, 22, 443, 80, 8080), timeout=0.38):
@@ -391,17 +370,6 @@ def scan_real_network(real_mgr, options=None):
         graph_copy = real_mgr.get_graph()
         live_copy = dict(real_mgr.live)
 
-    # Collect credential profiles from existing nodes + user dialog
-    cred_ring = []
-    if extra_user:
-        cred_ring.append({'username': extra_user, 'password': extra_pass})
-    for n in graph_copy.get('nodes', []):
-        acc = n.get('realAccess') or {}
-        if acc.get('username') and acc.get('password'):
-            pair = {'username': acc['username'], 'password': acc['password']}
-            if pair not in cred_ring:
-                cred_ring.append(pair)
-
     by_key = {}  # dedup key (mac or ip or name) -> candidate dict
     detected_cidrs = set()
 
@@ -416,7 +384,10 @@ def scan_real_network(real_mgr, options=None):
             cand = by_key.get(f'node:{existing["id"]}')
         if not cand:
             for c in by_key.values():
-                if (mac_u and c['mac'] == mac_u) or (ip_s and c['ip'] == ip_s) or (ident_s and c['identity'].lower() == ident_s.lower()):
+                same_identity = (ident_s and c['identity'].lower() == ident_s.lower()
+                                 and not (mac_u and c['mac'] and mac_u != c['mac'])
+                                 and not (ip_s and c['ip'] and ip_s != c['ip']))
+                if (mac_u and c['mac'] == mac_u) or (ip_s and c['ip'] == ip_s) or same_identity:
                     cand = c
                     break
         key = cand['key'] if cand else (
@@ -465,7 +436,10 @@ def scan_real_network(real_mgr, options=None):
         p_rem = extract_phys_port(remote_if)
         if src_slot and p_loc and cand.get('existingId') != src_slot:
             ul = {'srcSlot': src_slot, 'srcName': src_name, 'localIf': p_loc, 'remoteIf': p_rem}
-            if not any(u['srcSlot'] == src_slot and u['localIf'] == p_loc for u in cand['uplinks']):
+            peers = [u for u in cand['uplinks'] if u['srcSlot'] == src_slot and u['localIf'] == p_loc]
+            if not peers or (p_rem and not any(u['remoteIf'] == p_rem for u in peers)):
+                if p_rem:
+                    cand['uplinks'] = [u for u in cand['uplinks'] if u not in peers or u['remoteIf']]
                 cand['uplinks'].append(ul)
         return cand
 
@@ -599,7 +573,7 @@ def scan_real_network(real_mgr, options=None):
             ips_to_probe.add(c['ip'])
 
     existing_hosts = {((n.get('realAccess') or {}).get('host') or '').strip() for n in graph_copy.get('nodes', [])}
-    probe_list = [ip for ip in ips_to_probe if ip and ip not in existing_hosts][:320]
+    probe_list = sorted(ip for ip in ips_to_probe if ip and (extra_user or ip not in existing_hosts))[:320]
     open_map = {}
     if probe_list:
         with ThreadPoolExecutor(max_workers=min(48, len(probe_list))) as pool:
@@ -633,7 +607,7 @@ def scan_real_network(real_mgr, options=None):
     # Step 2b: Fast parallel SNMP v2c probe (UDP 161) on all candidate IPs
     from real_network import snmp_v2_get
     snmp_comms = list(dict.fromkeys([c for c in (extra_comm, 'public') if c]))
-    snmp_probe_ips = [ip for ip in ips_to_probe if ip][:256]
+    snmp_probe_ips = sorted(ips_to_probe)[:256]
     snmp_map = {}
 
     def _probe_snmp_one(target_ip):
@@ -707,20 +681,21 @@ def scan_real_network(real_mgr, options=None):
                     open_ports=op,
                 )
 
-        # Try MikroTik Binary API credential ring if 8728/8729 open
-        if ip and (8728 in op or 8729 in op) and cred_ring:
-            api_port = 8728 if 8728 in op else 8729
-            for cred in cred_ring:
+        # Authenticate with the credentials supplied for this scan, preferring TLS.
+        if ip and extra_user:
+            for api_port in (8729, 8728):
+                if api_port not in op:
+                    continue
                 try:
                     test_acc = {'host': ip, 'port': api_port, 'useHttps': api_port == 8729,
-                                'username': cred['username'], 'password': cred['password']}
+                                'username': extra_user, 'password': extra_pass}
                     sys_r, if_r, id_r = real_mgr._ros_api_exec(test_acc, [
                         ['/system/resource/print'], ['/interface/print'], ['/system/identity/print']
                     ])
                     matched_proto = 'mikrotik-api'
                     matched_port = api_port
-                    matched_user = cred['username']
-                    matched_pass = cred['password']
+                    matched_user = extra_user
+                    matched_pass = extra_pass
                     live_verified = True
                     if sys_r and sys_r[0].get('board-name'):
                         cand['board'] = sys_r[0]['board-name']
@@ -763,7 +738,7 @@ def scan_real_network(real_mgr, options=None):
             cand['uplinks'] = [u for u in cand['uplinks'] if node_port_counts.get(u['srcSlot'], 0) > 1]
 
         # Skip seed nodes that have no new uplink to add
-        if cand['existingId'] and not cand['uplinks']:
+        if cand['existingId'] and not cand['uplinks'] and not live_verified:
             continue
 
         results.append({
@@ -785,16 +760,28 @@ def scan_real_network(real_mgr, options=None):
             'port': matched_port,
             'username': matched_user,
             'hasMatchedPassword': bool(matched_pass),
-            '_matchedPassword': matched_pass,
-            'snmpCommunity': matched_comm,
+            '_verifiedAccess': {
+                'protocol': matched_proto, 'host': ip, 'port': matched_port,
+                'useHttps': matched_port == 8729, 'username': matched_user,
+                'password': matched_pass, 'snmpCommunity': matched_comm,
+            } if live_verified else None,
             'liveVerified': live_verified,
             'uplinks': cand['uplinks'],
         })
 
     # Sort: LLDP/new infra first, then servers, then existing
     results.sort(key=lambda x: (bool(x['existingId']), 0 if x['uplinks'] else 1, x['name'].lower()))
-    # Strip internal _matchedPassword from public response, cache in manager for import
-    real_mgr._last_scan_secrets = {r['key']: r.pop('_matchedPassword', '') for r in results}
+    expiry = time.monotonic() + 900
+    with real_mgr.lock:
+        cache = getattr(real_mgr, '_scan_access', {})
+        cache = {token: entry for token, entry in cache.items() if entry[0] > time.monotonic()}
+        for result in results:
+            access = result.pop('_verifiedAccess')
+            if access:
+                token = secrets.token_urlsafe(24)
+                result['verificationId'] = token
+                cache[token] = (expiry, access)
+        real_mgr._scan_access = cache
     return {
         'candidates': results,
         'detectedCidrs': sorted(detected_cidrs),
@@ -803,35 +790,40 @@ def scan_real_network(real_mgr, options=None):
 
 def apply_discovered_topology(real_mgr, selected_items):
     """Import or update selected discovered devices with exact models, physical ports, and L2/L3 port links."""
-    secrets_cache = getattr(real_mgr, '_last_scan_secrets', {}) or {}
     created_or_updated = []
     with real_mgr.lock:
         graph = real_mgr.graph
+        access_cache = getattr(real_mgr, '_scan_access', {})
+        now = time.monotonic()
         # First sync any existing online nodes' physical ports if they had generic 8-port placeholders
         for n in graph.get('nodes', []):
             mon = real_mgr.live.get(n['id'])
             if mon and mon.get('online') and mon.get('ports') and not n.get('model'):
-                sync_node_ports_from_live_ifaces(n, mon['ports'])
+                sync_node_ports_from_live_ifaces(n, mon['ports'], linked_ports(graph, n['id']))
 
-        key_to_node = {}
         for idx, item in enumerate(selected_items or []):
             ex_id = item.get('existingId')
             node = next((n for n in graph['nodes'] if n['id'] == ex_id), None) if ex_id else None
             if not node:
                 node = find_matching_node(graph, real_mgr.live, address=item.get('ip', ''), mac=item.get('mac', ''), identity=item.get('name', ''))
+            ip = str(item.get('ip') or '').strip()
+            expiry, verified = access_cache.get(str(item.get('verificationId') or ''), (0, None))
+            if expiry <= now or not verified or verified['host'] != ip:
+                verified = None
 
             model_id = item.get('model') or None
             prof = MIKROTIK_MODELS.get(model_id) or DESIGN_MODELS.get(model_id)
             kind = 'router' if model_id in MIKROTIK_MODELS else ('device' if model_id in DESIGN_MODELS else (item.get('kind') or 'device'))
-            if prof:
-                ports = list(range(1, prof['ports'] + 1))
-                pnames = dict(prof['portNames'])
-            elif item.get('portNames'):
-                pnames = {str(k): str(v) for k, v in item['portNames'].items()}
-                ports = sorted(int(k) for k in pnames if str(k).isdigit()) or [1]
+            detected_names = item.get('portNames') if isinstance(item.get('portNames'), dict) else {}
+            numbered = {int(k): str(v) for k, v in detected_names.items() if str(k).isdecimal() and int(k) > 0}
+            reported = {str(k): numbered[k] for k in sorted(numbered)}
+            if reported and item.get('detectedModel', item.get('model')) == item.get('model'):
+                pnames = reported
+            elif prof:
+                pnames = {str(i): prof['portNames'].get(str(i), f'ether{i}') for i in range(1, prof['ports'] + 1)}
             else:
-                ports = [1]
-                pnames = {'1': 'eth0'}
+                pnames = reported or {'1': 'eth0'}
+            ports = [int(k) for k in pnames]
 
             if not node:
                 slot = _next_slot(graph)
@@ -853,46 +845,31 @@ def apply_discovered_topology(real_mgr, selected_items):
                     node['model'] = model_id
                 if item.get('mac'):
                     node['mac'] = item['mac']
-                ip = str(item.get('ip') or '').strip()
                 if ip:
-                    pw = item.get('password') or secrets_cache.get(item.get('key'), '')
-                    # Inherit password from parent if same username and empty
-                    if not pw and parent and (parent.get('realAccess') or {}).get('password'):
-                        pw = parent['realAccess']['password']
-                        if not item.get('username'):
-                            item['username'] = parent['realAccess'].get('username', 'admin')
-                    node['realAccess'] = {
-                        'protocol': item.get('protocol') or 'tcp-ping',
+                    access = verified or {
+                        'protocol': 'tcp-ping',
                         'host': ip,
                         'port': int(item.get('port') or 80),
-                        'useHttps': int(item.get('port') or 80) in (443, 8729),
-                        'username': item.get('username') or 'admin',
-                        'password': pw,
-                        'snmpCommunity': item.get('snmpCommunity') or 'public',
-                        'pollEnabled': True,
                     }
+                    node['realAccess'] = real_mgr._sanitize_access({**access, 'pollEnabled': True})
                 graph['nodes'].append(node)
             else:
                 # Upgrade placeholder node's model, ports, or tcp-ping -> verified SNMP/API protocol
                 if model_id and (not node.get('model') or (node.get('model') == 'unifi-uap-ac-lr' and model_id != 'unifi-uap-ac-lr')):
                     node['model'] = model_id
                     node['kind'] = kind
-                    node['ports'] = ports
-                    node['portNames'] = pnames
-                elif not node.get('model') and item.get('portNames'):
-                    node['ports'] = ports
-                    node['portNames'] = pnames
-                if item.get('liveVerified') and item.get('protocol') in ('snmp-v2c', 'mikrotik-api'):
-                    cur_acc = node.setdefault('realAccess', {'host': item.get('ip', ''), 'pollEnabled': True})
-                    if cur_acc.get('protocol') in (None, 'tcp-ping') or not (real_mgr.live.get(node['id']) or {}).get('online'):
-                        cur_acc['protocol'] = item['protocol']
-                        cur_acc['port'] = int(item.get('port') or (161 if item['protocol'] == 'snmp-v2c' else 8728))
-                        if item.get('snmpCommunity'):
-                            cur_acc['snmpCommunity'] = item['snmpCommunity']
+                    sync_named_ports(node, pnames.values(), linked_ports(graph, node['id']))
+                elif not node.get('model') and item.get('portNames') and not (real_mgr.live.get(node['id']) or {}).get('ports'):
+                    sync_named_ports(node, pnames.values(), linked_ports(graph, node['id']))
+                old = node.get('realAccess') or {}
+                if verified and old.get('host') in (None, '', ip):
+                    if old.get('protocol') in (None, 'tcp-ping') or not (real_mgr.live.get(node['id']) or {}).get('online'):
+                        access = real_mgr._sanitize_access({**verified, 'pollEnabled': old.get('pollEnabled', True)})
+                        node['realAccess'] = access
+                        real_mgr._clear_changed_target(node['id'], old, access)
                 if item.get('mac') and not node.get('mac'):
                     node['mac'] = item['mac']
 
-            key_to_node[item.get('key')] = node
             created_or_updated.append((node, item.get('uplinks') or []))
 
         # Wire all exact port-to-port uplinks

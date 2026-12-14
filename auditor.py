@@ -1,6 +1,7 @@
 """Cross-device operational state auditor & failover smoke tester for MikroTik Lab."""
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
 import re
 import time
 
@@ -38,9 +39,23 @@ def _parse_vlan_ids(spec):
 def _safe_rest(lab, slot, creds, path):
     try:
         res = lab.mcp._rest_call(slot, creds['username'], creds['password'], 'GET', path)
-        return res if isinstance(res, list) else ([res] if isinstance(res, dict) and res else [])
-    except RuntimeError:
+        if isinstance(res, list) and all(isinstance(row, dict) for row in res):
+            return res
+        if isinstance(res, dict):
+            return [res] if res else []
+    except (RuntimeError, OSError, json.JSONDecodeError):
         return None
+    return None
+
+
+AUDIT_SECTIONS = {
+    'bridgePorts': ('interface/bridge/port', 'порты моста'),
+    'bridgeVlans': ('interface/bridge/vlan', 'таблица VLAN'),
+    'bondings': ('interface/bonding', 'Bonding'),
+    'vrrps': ('interface/vrrp', 'VRRP'),
+    'ospf': ('routing/ospf/neighbor', 'OSPF'),
+    'bgp': ('routing/bgp/session', 'BGP'),
+}
 
 
 def _collect_router(lab, node):
@@ -51,6 +66,7 @@ def _collect_router(lab, node):
         'model': node.get('model') or 'CHR',
         'status': lab.status(slot),
         'restOk': False,
+        'sections': {key: 'skipped' for key in AUDIT_SECTIONS},
         'error': None,
         'bridgePorts': [],
         'bridgeVlans': [],
@@ -72,18 +88,12 @@ def _collect_router(lab, node):
     if run and (run.management_error or run.script_error):
         info['error'] = run.management_error or run.script_error
 
-    bp = _safe_rest(lab, slot, creds, 'interface/bridge/port')
-    if bp is None:
-        info['error'] = info['error'] or 'REST API (HTTP) недоступен'
-        return info
-
-    info['restOk'] = True
-    info['bridgePorts'] = bp
-    info['bridgeVlans'] = _safe_rest(lab, slot, creds, 'interface/bridge/vlan') or []
-    info['bondings'] = _safe_rest(lab, slot, creds, 'interface/bonding') or []
-    info['vrrps'] = _safe_rest(lab, slot, creds, 'interface/vrrp') or []
-    info['ospf'] = _safe_rest(lab, slot, creds, 'routing/ospf/neighbor') or []
-    info['bgp'] = _safe_rest(lab, slot, creds, 'routing/bgp/session') or []
+    for key, (path, _) in AUDIT_SECTIONS.items():
+        rows = _safe_rest(lab, slot, creds, path)
+        info['sections'][key] = 'ok' if rows is not None else 'error'
+        if rows is not None:
+            info[key] = rows
+    info['restOk'] = all(state == 'ok' for state in info['sections'].values())
     return info
 
 
@@ -165,12 +175,17 @@ def run_network_audit(lab):
     for r in routers:
         rd = collected[r['id']]
         if rd['status'] != 'running' or rd['error'] or not rd['restOk']:
+            failed = [label for key, (_, label) in AUDIT_SECTIONS.items() if rd['sections'][key] == 'error']
+            details = [rd['error']] if rd['error'] else []
+            if failed:
+                details.append(f'Не удалось проверить: {", ".join(failed)}')
             router_issues.append({
                 'id': r['id'],
                 'name': r['name'],
                 'status': rd['status'],
                 'restOk': rd['restOk'],
-                'message': rd['error'] or 'REST API недоступен',
+                'message': '. '.join(details) or 'REST API недоступен',
+                'sections': rd['sections'],
             })
 
     # 1. Link & L2 VLAN trunk mismatch checks + VLAN X-Ray map
@@ -194,7 +209,8 @@ def run_network_audit(lab):
         if n_a.get('kind', 'router') != 'router' or n_b.get('kind', 'router') != 'router':
             continue
         rd_a, rd_b = collected.get(a_id), collected.get(b_id)
-        if not rd_a or not rd_b or not rd_a['restOk'] or not rd_b['restOk']:
+        if any(not rd or any(rd['sections'][key] != 'ok' for key in ('bridgePorts', 'bridgeVlans', 'bondings'))
+               for rd in (rd_a, rd_b)):
             continue
         prof_a = _resolve_iface_vlan_profile(rd_a, _port_name(n_a, a_port))
         prof_b = _resolve_iface_vlan_profile(rd_b, _port_name(n_b, b_port))
@@ -241,7 +257,7 @@ def run_network_audit(lab):
     bond_issues = []
     for r in routers:
         rd = collected[r['id']]
-        if not rd['restOk']:
+        if rd['sections']['bondings'] != 'ok':
             continue
         for b in rd['bondings']:
             if _ros_bool(b.get('disabled')):
@@ -270,7 +286,7 @@ def run_network_audit(lab):
     vrrp_map = {}
     for r in routers:
         rd = collected[r['id']]
-        if not rd['restOk']:
+        if rd['sections']['vrrps'] != 'ok':
             continue
         for v in rd['vrrps']:
             if _ros_bool(v.get('disabled')):
@@ -310,8 +326,6 @@ def run_network_audit(lab):
     bgp_count = 0
     for r in routers:
         rd = collected[r['id']]
-        if not rd['restOk']:
-            continue
         for n in rd['ospf']:
             ospf_count += 1
             state = str(n.get('state', '')).lower()
@@ -333,14 +347,19 @@ def run_network_audit(lab):
                     'detail': f"BGP не установлен ({s.get('state', 'down')})",
                 })
 
-    total_issues = len(router_issues) + vlan_mismatches + len(bond_issues) + vrrp_issues + len(routing_issues)
-    overall = 'ok' if total_issues == 0 else 'warn'
+    disruption_count = sum(1 for link in link_audits if link['severity'] == 'warn')
+    total_issues = len(router_issues) + vlan_mismatches + len(bond_issues) + vrrp_issues + len(routing_issues) + disruption_count
+    checked = sum(1 for d in collected.values() if d['restOk'])
+    if not routers or checked < len(routers):
+        overall = 'partial'
+    else:
+        overall = 'warn' if total_issues else 'ok'
     return {
         'timestamp': int(time.time()),
         'summary': {
             'status': overall,
             'routersTotal': len(routers),
-            'routersChecked': sum(1 for d in collected.values() if d['restOk']),
+            'routersChecked': checked,
             'issuesCount': total_issues,
             'routerIssues': len(router_issues),
             'vlanMismatches': vlan_mismatches,
@@ -374,7 +393,9 @@ def apply_vlan_fix(lab, link_id):
         creds = lab.credentials(slot)
         bridge = fix['bridge']
         port_name = fix['port']
-        vlans_table = _safe_rest(lab, slot, creds, 'interface/bridge/vlan') or []
+        vlans_table = _safe_rest(lab, slot, creds, 'interface/bridge/vlan')
+        if vlans_table is None:
+            raise ValueError(f"Не удалось прочитать VLAN перед изменением на {fix['routerName']}")
         for vid in fix['vlans']:
             target_row = None
             for row in vlans_table:
@@ -398,10 +419,7 @@ def apply_vlan_fix(lab, link_id):
 
 
 def _ping_ok(output):
-    text = output or ''
-    if '0% packet loss' in text:
-        return True
-    m = re.search(r'(\d+)\s+packets\s+transmitted,\s+(\d+)\s+received', text)
+    m = re.search(r'(\d+)\s+packets?\s+transmitted,\s+(\d+)\s+(?:packets?\s+)?received\b', output or '')
     return bool(m and int(m.group(2)) > 0)
 
 

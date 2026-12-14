@@ -7,6 +7,7 @@ import re
 
 from design_catalog import DESIGN_MODELS, infer_port_spec
 from models_catalog import MIKROTIK_MODELS, VENDOR_MODELS
+from racks import rack_inventory
 
 LINK_MEDIA_TYPES = ('auto', 'copper', 'dac', 'fiber-sm', 'fiber-mm', 'wireless')
 LINK_SPEEDS_MBPS = (100, 1000, 2500, 10000, 25000, 40000, 100000, 400000)
@@ -25,7 +26,7 @@ def parse_vlan_spec(spec):
             m = re.fullmatch(r'(\d+)-(\d+)', part)
             if m:
                 lo, hi = int(m.group(1)), int(m.group(2))
-                if 1 <= lo <= hi <= 4094 and (hi - lo) <= 512:
+                if 1 <= lo <= hi <= 4094:
                     out.update(range(lo, hi + 1))
         elif part.isdigit():
             vid = int(part)
@@ -106,14 +107,8 @@ def validate_design_node_fields(data, valid_ports):
             if type(mv) is not int or not 1 <= mv <= 4094:
                 raise ValueError('VLAN управления должен быть от 1 до 4094')
             out['mgmtVlan'] = mv
-    if 'rackUnit' in data:
-        ru = data['rackUnit']
-        if ru is None or ru == '':
-            out['rackUnit'] = None
-        else:
-            if type(ru) is not int or not 1 <= ru <= 52:
-                raise ValueError('Юнит в шкафу должен быть от 1 до 52')
-            out['rackUnit'] = ru
+    if any(key in data for key in ('rackId', 'rackUnit', 'rackHeight')):
+        raise ValueError('Меняйте монтаж устройства через «Стойки и шкафы»')
     if 'poeDraw' in data:
         pd = data['poeDraw']
         if pd is None or pd == '':
@@ -218,9 +213,18 @@ def _media_family(media):
 
 
 def _effective_link_speed(link, spec_a, spec_b):
-    if link.get('speedMbps'):
-        return int(link['speedMbps'])
-    return min(int(spec_a.get('speedMbps', 1000)), int(spec_b.get('speedMbps', 1000)))
+    capacity = min(int(spec_a.get('speedMbps', 1000)), int(spec_b.get('speedMbps', 1000)))
+    return min(int(link.get('speedMbps') or capacity), capacity)
+
+
+def _port_vlan_membership(plan, fallback_vlans=()):
+    mode = plan.get('mode')
+    if mode == 'routed':
+        return set(), set()
+    pvid = plan.get('pvid')
+    untagged = {pvid} if pvid else set()
+    tagged = set() if mode == 'access' else set(plan.get('vlans') or fallback_vlans) - untagged
+    return tagged, untagged
 
 
 def _effective_link_media(link, spec_a, spec_b):
@@ -242,7 +246,6 @@ def run_design_audit(graph):
     """Static engineering DRC (Design Rule Check) over physical ports, PoE, VLANs, racks, and SPOF."""
     nodes = {n['id']: n for n in graph.get('nodes', [])}
     links = [l for l in graph.get('links', []) if not l.get('disabled')]
-    groups = {g['id']: g for g in graph.get('groups', [])}
     findings = []
 
     def add(severity, code, title, detail, **refs):
@@ -279,6 +282,12 @@ def run_design_audit(graph):
                     linkId=link['id'], nodeIds=[sa, sb])
 
         # 2. Speed bottleneck
+        requested = link.get('speedMbps')
+        if requested and requested > min(sp_a, sp_b):
+            add('error', 'LINK_SPEED_UNSUPPORTED',
+                f'Скорость кабеля {requested} Мбит/с выше возможностей портов',
+                f'{na["name"]}:{spec_a["name"]} ({sp_a} Мбит/с) ↔ {nb["name"]}:{spec_b["name"]} ({sp_b} Мбит/с).',
+                linkId=link['id'], nodeIds=[sa, sb])
         if max(sp_a, sp_b) >= 10000 and min(sp_a, sp_b) <= 2500:
             add('warning', 'SPEED_BOTTLENECK',
                 f'Понижение скорости {max(sp_a, sp_b)//1000}G → {min(sp_a, sp_b)//1000}G',
@@ -321,13 +330,14 @@ def run_design_audit(graph):
         plan_a = (na.get('portPlan') or {}).get(str(pa))
         plan_b = (nb.get('portPlan') or {}).get(str(pb))
         if plan_a and plan_b:
-            va = set(plan_a.get('vlans') or []) | ({plan_a['pvid']} if plan_a.get('pvid') else set())
-            vb = set(plan_b.get('vlans') or []) | ({plan_b['pvid']} if plan_b.get('pvid') else set())
-            if va and vb and va != vb:
-                diff = sorted(va ^ vb)
+            fallback_vlans = parse_vlan_spec(link.get('vlans'))
+            a_tagged, a_native = _port_vlan_membership(plan_a, fallback_vlans)
+            b_tagged, b_native = _port_vlan_membership(plan_b, fallback_vlans)
+            if (a_tagged, a_native) != (b_tagged, b_native):
+                diff = sorted((a_tagged ^ b_tagged) | (a_native ^ b_native))
                 add('error', 'VLAN_LINK_MISMATCH',
                     f'Несовпадение VLAN на кабеле {na["name"]}:{spec_a["name"]} ↔ {nb["name"]}:{spec_b["name"]}',
-                    f'Расхождение по VLAN ID: {", ".join(map(str, diff))}. Проверьте access/trunk настройки.',
+                    f'Различается членство или тегирование VLAN {", ".join(map(str, diff))}. Проверьте режим и PVID обоих портов.',
                     linkId=link['id'], nodeIds=[sa, sb])
 
     # 5. PoE switch budgets & SPOF
@@ -357,53 +367,46 @@ def run_design_audit(graph):
                     'У устройства подключён только 1 физический порт — при обрыве линка оно потеряет связь.',
                     nodeIds=[nid])
 
-    # 6. Rack capacity & UPS load checks
+    # 6. Physical rack layout and power
     rack_summary = []
-    for gid, grp in groups.items():
-        members = [n for n in nodes.values() if n.get('groupId') == gid]
-        if not members:
+    inventory = rack_inventory(graph)
+    racks = {row['id']: row for row in inventory['racks']}
+    for conflict in inventory['conflicts']:
+        code = conflict['code']
+        ids = conflict['nodeIds']
+        names = ', '.join(nodes[nid]['name'] for nid in ids if nid in nodes)
+        rack = racks.get(conflict.get('rackId'))
+        if code == 'RACK_ID_UNKNOWN':
+            add('warning', code, f'Стойка устройства {names} отсутствует',
+                'Назначьте существующую стойку или снимите привязку устройства.', nodeIds=ids)
             continue
-        cap_u = int(grp.get('rackUnits') or 42)
-        total_u = 0
-        total_watts = 0.0
-        ups_watts = 0.0
-        used_slots = {}
-        for m in members:
-            hw = (resolve_model_profile(m).get('hardware') or {})
-            u = int(hw.get('rackUnits') or 0)
-            total_u += u
-            pw = float(hw.get('powerWatts') or 0)
-            if pw < 0:
-                ups_watts += abs(pw)
-            else:
-                total_watts += pw + poe_usage.get(m['id'], 0.0)
-            ru = m.get('rackUnit')
-            if ru and u > 0:
-                for pos in range(ru, ru + u):
-                    if pos > cap_u:
-                        add('error', 'RACK_OVERFLOW',
-                            f'{m["name"]} выходит за пределы {cap_u}U в «{grp["name"]}»',
-                            f'Указан юнит {ru}U (высота {u}U) при ёмкости стойки {cap_u}U.',
-                            nodeIds=[m['id']], groupId=gid)
-                    if pos in used_slots:
-                        add('error', 'RACK_UNIT_COLLISION',
-                            f'Конфликт юнита {pos}U в «{grp["name"]}»',
-                            f'{m["name"]} пересекается с {used_slots[pos]}.',
-                            nodeIds=[m['id']], groupId=gid)
-                    used_slots[pos] = m['name']
-        if total_u > cap_u:
-            add('error', 'RACK_OVERFLOW',
-                f'Переполнение шкафа «{grp["name"]}»: {total_u}U / {cap_u}U',
-                'Суммарная высота оборудования превышает ёмкость шкафа.',
-                groupId=gid)
+        name = rack['name']
+        units = ', '.join(str(unit) for unit in conflict.get('units', []))
+        refs = {'nodeIds': ids, 'groupId': rack['id']}
+        if code == 'RACK_OVERFLOW':
+            add('error', code, f'{names} выходит за пределы {rack["rackUnits"]}U в «{name}»',
+                f'За пределами стойки находятся юниты {units}.', **refs)
+        elif code == 'RACK_UNIT_COLLISION':
+            add('error', code, f'Конфликт юнитов {units}U в «{name}»',
+                f'Устройства {names} занимают одну позицию.', **refs)
+        elif code == 'RACK_HEIGHT_REQUIRED':
+            add('warning', code, f'Не указана высота {names} в «{name}»',
+                'Укажите высоту оборудования перед размещением.', **refs)
+        elif code == 'RACK_POWER_OVER_BUDGET':
+            add('warning', code, f'Превышен бюджет питания «{name}»',
+                f'Нагрузка {rack["powerUsedW"]:g} Вт при бюджете {rack["powerBudgetW"]:g} Вт.', **refs)
+    for gid, rack in racks.items():
+        total_watts = rack['powerUsedW']
+        ups_watts = rack['upsW']
         if ups_watts > 0 and total_watts > ups_watts:
             add('warning', 'UPS_OVERLOAD',
-                f'Нагрузка шкафа «{grp["name"]}» ({total_watts:.0f} Вт) выше мощности ИБП ({ups_watts:.0f} Вт)',
+                f'Нагрузка шкафа «{rack["name"]}» ({total_watts:.0f} Вт) выше мощности ИБП ({ups_watts:.0f} Вт)',
                 'Установите более мощный ИБП или разделите питание.',
                 groupId=gid)
         rack_summary.append({
-            'id': gid, 'name': grp['name'], 'rackUnits': cap_u,
-            'usedUnits': total_u, 'powerWatts': round(total_watts, 1), 'upsWatts': round(ups_watts, 1),
+            'id': gid, 'name': rack['name'], 'rackUnits': rack['rackUnits'],
+            'usedUnits': rack['usedUnits'], 'powerWatts': total_watts, 'upsWatts': ups_watts,
+            'powerBudgetW': rack['powerBudgetW'], 'unmountedCount': len(rack['unmounted']),
         })
 
     errors = sum(1 for f in findings if f['severity'] == 'error')
@@ -422,6 +425,13 @@ def build_design_bom(graph):
     nodes = {n['id']: n for n in graph.get('nodes', [])}
     links = graph.get('links', [])
     groups = {g['id']: g['name'] for g in graph.get('groups', [])}
+    physical_locations = {
+        device['nodeId']: {
+            'rackId': rack['id'], 'rackName': rack['name'], 'rackUnit': device['unit'], 'rackLocation': rack['location'],
+        }
+        for rack in rack_inventory(graph)['racks']
+        for device in rack['placements']
+    }
 
     used_ports = {nid: 0 for nid in nodes}
     for link in links:
@@ -476,20 +486,24 @@ def build_design_bom(graph):
         media = _effective_link_media(link, spec_a, spec_b)
         speed = _effective_link_speed(link, spec_a, spec_b)
         length = link.get('lengthM') or (1.5 if media == 'dac' else 3.0)
+        rack_a, rack_b = physical_locations.get(sa), physical_locations.get(sb)
         cable_schedule.append({
             'id': link['id'],
             'label': link.get('label') or link['id'],
             'disabled': bool(link.get('disabled')),
-            'groupA': groups.get(na.get('groupId'), 'Корень'),
+            'groupA': rack_a['rackName'] if rack_a else groups.get(na.get('groupId'), 'Корень'),
+            'rackA': rack_a,
             'nodeA': na['name'],
             'portA': spec_a['name'],
             'mediaA': spec_a.get('media', 'rj45'),
-            'groupB': groups.get(nb.get('groupId'), 'Корень'),
+            'groupB': rack_b['rackName'] if rack_b else groups.get(nb.get('groupId'), 'Корень'),
+            'rackB': rack_b,
             'nodeB': nb['name'],
             'portB': spec_b['name'],
             'mediaB': spec_b.get('media', 'rj45'),
             'media': media,
             'speedMbps': speed,
+            'requestedSpeedMbps': link.get('speedMbps'),
             'lengthM': length,
             'lag': link.get('lag') or '',
             'vlans': link.get('vlans') or '',
@@ -530,10 +544,12 @@ def build_design_bom(graph):
     ip_plan = []
     for n in nodes.values():
         if n.get('mgmtIp') or n.get('vlans'):
+            rack = physical_locations.get(n['id'])
             ip_plan.append({
                 'id': n['id'],
                 'name': n['name'],
-                'group': groups.get(n.get('groupId'), 'Корень'),
+                'group': rack['rackName'] if rack else groups.get(n.get('groupId'), 'Корень'),
+                **(rack or {}),
                 'mgmtIp': n.get('mgmtIp') or '',
                 'mgmtVlan': n.get('mgmtVlan'),
                 'vlans': n.get('vlans') or [],
@@ -725,15 +741,17 @@ def generate_node_cli(graph, node_id):
             cmt = pe.get('desc') or (f'to {nb}' if nb else '')
             if cmt:
                 lines.append(f'/interface ethernet set [ find default-name={pname} ] comment="{cmt}"')
-            if nb or pe:
+            if (nb or pe) and pe.get('mode') != 'routed':
                 lines.append(f'/interface bridge port add bridge=br-main interface={pname} pvid={pvid}')
+        memberships = {p: _port_vlan_membership(plan.get(str(p)) or {}, link_vlans.get(p) or [])
+                       for p in node.get('ports', [])}
+        management_vlan = node.get('mgmtVlan') if node.get('mgmtIp') else None
         for vid in all_vids:
-            if vid == 1:
+            if vid == 1 and management_vlan != 1 and not any(vid in tagged for tagged, _ in memberships.values()):
                 continue
-            tagged = [node_port_spec(node, p)['name'] for p in node.get('ports', [])
-                      if vid in ((plan.get(str(p)) or {}).get('vlans') or link_vlans.get(p) or [])]
-            untagged = [node_port_spec(node, p)['name'] for p in node.get('ports', [])
-                        if (plan.get(str(p)) or {}).get('pvid') == vid]
+            tagged = ['br-main'] if vid == management_vlan else []
+            tagged += [node_port_spec(node, p)['name'] for p, membership in memberships.items() if vid in membership[0]]
+            untagged = [node_port_spec(node, p)['name'] for p, membership in memberships.items() if vid in membership[1]]
             if tagged or untagged:
                 parts = [f'bridge=br-main vlan-ids={vid}']
                 if tagged:

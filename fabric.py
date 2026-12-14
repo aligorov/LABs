@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import OrderedDict, deque
+from contextlib import ExitStack
 import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
@@ -24,8 +25,8 @@ from urllib.parse import urlsplit
 
 
 PC_NETWORK = {'mode': 'dhcp'}
-PC_HELP = """ip                  показать IPv4-адрес и маршруты
-dhcp                запросить адрес заново в режиме DHCP
+PC_HELP = """ip                  показать интерфейсы, IPv4-адреса и маршруты
+dhcp [ethN]         запросить IPv4 по DHCP (по умолчанию eth0)
 ping HOST           отправить четыре ICMP-запроса
 traceroute HOST     показать маршрут (IPv4)
 port HOST PORT      проверить один TCP-порт
@@ -36,9 +37,9 @@ help                показать команды"""
 
 
 class TestPc:
-    """Run a single Ethernet endpoint in its own unprivileged network namespace."""
+    """Connect a PC's Ethernet interfaces inside one unprivileged network namespace."""
 
-    def __init__(self, port, mac, network, log):
+    def __init__(self, endpoints, network, log):
         self.lock = threading.Lock()
         self.process = None
         self.control, worker = socket.socketpair()
@@ -46,13 +47,17 @@ class TestPc:
         self.reader = self.control.makefile('rb')
         self.files = tempfile.TemporaryDirectory(prefix='ml-pc-net-')
         try:
-            with worker, socket.create_connection(('127.0.0.1', port), timeout=3) as wire:
-                wire.setblocking(True)
+            with worker, ExitStack() as wires:
+                interfaces = []
+                for port, mac in endpoints:
+                    wire = wires.enter_context(socket.create_connection(('127.0.0.1', port), timeout=3))
+                    wire.setblocking(True)
+                    interfaces.append((wire.fileno(), mac))
                 self.process = subprocess.Popen(
                     ['/usr/bin/unshare', '--user', '--map-root-user', '--net', '--mount',
                      '--propagation', 'private', '--', sys.executable, str(Path(__file__).resolve()),
-                     str(wire.fileno()), str(worker.fileno()), mac, json.dumps(network), self.files.name],
-                    pass_fds=(wire.fileno(), worker.fileno()), start_new_session=True,
+                     json.dumps(interfaces), str(worker.fileno()), json.dumps(network), self.files.name],
+                    pass_fds=(worker.fileno(), *(fd for fd, _ in interfaces)), start_new_session=True,
                     stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                 )
         except Exception:
@@ -135,12 +140,14 @@ def pc_ip(*arguments):
                                    text=True, timeout=3)
 
 
-def apply_pc_network(settings, dns):
-    pc_ip('-4', 'address', 'flush', 'dev', 'eth0')
+def apply_pc_network(settings, dns, interface='eth0'):
+    pc_ip('-4', 'address', 'flush', 'dev', interface)
     if settings.get('address'):
-        pc_ip('address', 'add', settings['address'], 'dev', 'eth0')
+        pc_ip('address', 'add', settings['address'], 'dev', interface)
+    if interface != 'eth0':
+        return  # Keep host-wide default route and DNS under the primary interface.
     if settings.get('gateway'):
-        pc_ip('route', 'replace', 'default', 'via', settings['gateway'], 'dev', 'eth0')
+        pc_ip('route', 'replace', 'default', 'via', settings['gateway'], 'dev', interface)
     dns.seek(0)
     dns.truncate()
     dns.write('options timeout:1 attempts:2\n')
@@ -199,17 +206,17 @@ def dhcp_exchange(client, inbound, header, mac, options, expected, deadline):
     raise ValueError('DHCP не ответил. Проверьте кабель и наличие DHCP-сервера.')
 
 
-def acquire_pc_lease(mac, dns):
+def acquire_pc_lease(mac, dns, interface='eth0'):
     header = struct.pack('!BBBB4sHH16x6s202x4s', 1, 1, 6, 0, secrets.token_bytes(4),
                          0, 0x8000, mac, b'\x63\x82\x53\x63')
     requested = b'\x37\x03\x01\x03\x06'
     deadline = time.monotonic() + 5
     with (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client,
           socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x0800)) as inbound):
-        # DHCP replies may arrive before eth0 has an IPv4 address.
-        inbound.bind(('eth0', 0x0800))
+        # DHCP replies may arrive before the interface has an IPv4 address.
+        inbound.bind((interface, 0x0800))
         client.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        client.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b'eth0\0')
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, interface.encode() + b'\0')
         client.bind(('0.0.0.0', 68))
         address, offer = dhcp_exchange(client, inbound, header, mac, b'\x35\x01\x01' + requested, 2, deadline)
         server = offer.get(54, b'')
@@ -223,7 +230,7 @@ def acquire_pc_lease(mac, dns):
     for key, option in (('gateway', 3), ('dns', 6)):
         if len(reply.get(option, b'')) >= 4:
             settings[key] = socket.inet_ntoa(reply[option][:4])
-    apply_pc_network(settings, dns)
+    apply_pc_network(settings, dns, interface)
     return f'IPv4 по DHCP: {settings["address"]}'
 
 
@@ -272,17 +279,23 @@ def _stop_pc_http():
     return 'HTTP-сервер остановлен.'
 
 
-def pc_command(command, network, mac, dns):
+def pc_command(command, network, macs, dns):
     parts = command.split()
     if not parts or parts == ['help']:
         return PC_HELP
     if parts == ['ip']:
-        addresses = pc_ip('-br', '-4', 'address', 'show', 'dev', 'eth0')
-        return (addresses or 'eth0: IPv4 не назначен\n') + pc_ip('-4', 'route', 'show')
-    if parts == ['dhcp']:
-        if network['mode'] != 'dhcp':
+        addresses = [
+            pc_ip('-br', '-4', 'address', 'show', 'dev', name) or f'{name}: IPv4 не назначен\n'
+            for name in macs
+        ]
+        return ''.join(addresses) + pc_ip('-4', 'route', 'show')
+    if parts[0] == 'dhcp':
+        interface = parts[1] if len(parts) == 2 else 'eth0'
+        if len(parts) > 2 or interface not in macs:
+            raise ValueError(f"Укажите интерфейс: {', '.join(macs)}.")
+        if interface == 'eth0' and network['mode'] != 'dhcp':
             raise ValueError('Выберите режим DHCP в настройках ПК.')
-        return acquire_pc_lease(mac, dns)
+        return acquire_pc_lease(macs[interface], dns, interface)
     if parts[0] == 'serve':
         if len(parts) >= 2 and parts[1] == 'stop':
             return _stop_pc_http()
@@ -328,31 +341,35 @@ def pc_command(command, network, mac, dns):
     return output + (f'\nКод завершения: {result.returncode}' if result.returncode else '')
 
 
-def run_pc(wire_fd, control_fd, mac_address, settings, files):
-    mac = bytes.fromhex(mac_address.replace(':', ''))
+def run_pc(interfaces, control_fd, settings, files):
     directory = Path(files)
     nss = directory / 'nsswitch.conf'
     nss.write_text(re.sub(r'^hosts:.*$', 'hosts: files dns', Path('/etc/nsswitch.conf').read_text(), flags=re.M))
-    with (socket.socket(fileno=wire_fd) as wire, socket.socket(fileno=control_fd) as control,
-          control.makefile('rb') as reader, (directory / 'resolv.conf').open('w+') as dns,
-          open('/dev/net/tun', 'r+b', buffering=0) as tap):
-        fcntl.ioctl(tap, 0x400454ca, struct.pack('16sH22x', b'eth0', 0x0002 | 0x1000))
+    with (socket.socket(fileno=control_fd) as control, control.makefile('rb') as reader,
+          (directory / 'resolv.conf').open('w+') as dns, ExitStack() as resources):
         for path in (nss, directory / 'resolv.conf'):
             subprocess.run(['/usr/bin/mount', '--bind', str(path), f'/etc/{path.name}'], check=True, timeout=3)
-        pc_ip('link', 'set', 'dev', 'eth0', 'address', mac_address, 'up')
         pc_ip('link', 'set', 'dev', 'lo', 'up')
-        threading.Thread(target=forward_pc_frames, args=(tap.fileno(), wire, control), daemon=True).start()
+        macs = {}
+        for index, (wire_fd, mac_address) in enumerate(interfaces):
+            name = f'eth{index}'
+            wire = resources.enter_context(socket.socket(fileno=wire_fd))
+            tap = resources.enter_context(open('/dev/net/tun', 'r+b', buffering=0))
+            fcntl.ioctl(tap, 0x400454ca, struct.pack('16sH22x', name.encode(), 0x0002 | 0x1000))
+            pc_ip('link', 'set', 'dev', name, 'address', mac_address, 'up')
+            macs[name] = bytes.fromhex(mac_address.replace(':', ''))
+            threading.Thread(target=forward_pc_frames, args=(tap.fileno(), wire, control), daemon=True).start()
         if settings['mode'] == 'static':
             apply_pc_network(settings, dns)
         else:
             try:
-                acquire_pc_lease(mac, dns)
+                acquire_pc_lease(macs['eth0'], dns)
             except (OSError, ValueError, subprocess.SubprocessError):
                 pass  # The user can retry after connecting a DHCP server.
         control.sendall(b'{"ready":true}\n')
         while line := reader.readline(4096):
             try:
-                output = pc_command(json.loads(line), settings, mac, dns)
+                output = pc_command(json.loads(line), settings, macs, dns)
             except (ValueError, OSError, subprocess.SubprocessError) as exc:
                 output = f'Ошибка: {exc}'
             control.sendall(json.dumps({'output': output}, ensure_ascii=False).encode() + b'\n')
@@ -830,4 +847,4 @@ class Fabric:
 
 
 if __name__ == '__main__':
-    run_pc(int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], json.loads(sys.argv[4]), sys.argv[5])
+    run_pc(json.loads(sys.argv[1]), int(sys.argv[2]), json.loads(sys.argv[3]), sys.argv[4])

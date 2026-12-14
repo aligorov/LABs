@@ -53,6 +53,7 @@ from images import IMAGE_ID_RE, ImageError, ImageManager, detect_disk_format
 from lab_store import LabStore, legacy_json
 from mcp_server import McpServer, run_password_ssh
 from models_catalog import MIKROTIK_MODELS, VENDOR_MODELS
+from racks import MAX_RACK_UNITS, is_rack, validate_rack_metadata
 import queue
 from rsc_adapt import adapt_export_for_hardware
 from serial_console import SerialSession
@@ -223,12 +224,23 @@ def archive_graph(data):
         if 'model' in source and (source['model'] in MIKROTIK_MODELS or source['model'] in VENDOR_MODELS or source['model'] in DESIGN_MODELS):
             node['model'] = source['model']
         try:
-            design_fields = validate_design_node_fields(source, node['ports'])
+            design_data = {key: value for key, value in source.items() if key not in ('rackId', 'rackUnit', 'rackHeight')}
+            design_fields = validate_design_node_fields(design_data, node['ports'])
         except ValueError as exc:
             raise ArchiveError(str(exc)) from exc
         for dk, dv in design_fields.items():
             if dv is not None:
                 node[dk] = dv
+        for key in ('rackUnit', 'rackHeight'):
+            value = source.get(key)
+            if value in (None, ''):
+                continue
+            if type(value) is not int or not 1 <= value <= MAX_RACK_UNITS:
+                raise ArchiveError(f'Поле {key} должно быть от 1 до {MAX_RACK_UNITS}U')
+            node[key] = value
+        if 'rackId' in source:
+            rack_id = source['rackId']
+            node['rackId'] = rack_id if isinstance(rack_id, str) else None
         if kind == 'qemu':
             if 'image' in source and source['image'] is not None:
                 image = source['image']
@@ -338,15 +350,25 @@ def archive_graph(data):
             item['parentGroupId'] = pg
         if grp.get('expanded') is True:
             item['expanded'] = True
-        if type(grp.get('rackUnits')) is int and 12 <= grp['rackUnits'] <= 52:
+        if type(grp.get('rackUnits')) is int and 1 <= grp['rackUnits'] <= MAX_RACK_UNITS:
             item['rackUnits'] = grp['rackUnits']
         if grp.get('kind') in ('submap', 'rack', 'building'):
             item['kind'] = grp['kind']
+        if is_rack(item):
+            try:
+                metadata = {key: grp[key] for key in ('location', 'depthMm', 'powerBudgetW') if key in grp}
+                item.update(validate_rack_metadata(metadata))
+            except ValueError as exc:
+                raise ArchiveError(str(exc)) from exc
         group_ids.add(gid)
         groups.append(item)
+    rack_ids = {group['id'] for group in groups if is_rack(group)}
     for node in nodes.values():
         if 'groupId' in node and node['groupId'] not in group_ids:
             node.pop('groupId', None)
+        if 'rackId' in node and node['rackId'] not in rack_ids:
+            node['rackId'] = None
+            node.pop('rackUnit', None)
     notes, note_ids = [], set()
     raw_notes = data.get('notes', [])
     if isinstance(raw_notes, list) and len(raw_notes) <= MAX_DEVICES:
