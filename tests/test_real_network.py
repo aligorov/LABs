@@ -296,14 +296,21 @@ class RealNetworkTests(unittest.TestCase):
                 self.real = real
                 self.state = Path(state_dir)
                 self.graph = {
-                    'nodes': [{'id': 1, 'name': 'CORE1', 'kind': 'router', 'ports': [1, 2], 'portNames': {'1': 'ether1', '2': 'ether2'}}],
+                    'nodes': [
+                        {'id': 1, 'name': 'CORE1', 'kind': 'router', 'ports': [1, 2], 'portNames': {'1': 'ether1', '2': 'ether2'}},
+                        {'id': 2, 'name': 'CORE2', 'kind': 'router', 'ports': [1, 2], 'portNames': {'1': 'ether1', '2': 'ether2'},
+                         'script': '/interface vlan add interface=br-core name=vlan100-PROD vlan-id=100 comment="Users"\n/ip address add address=10.100.0.1/24 interface=vlan100-PROD\n'},
+                    ],
                     'links': [],
                     'groups': [],
                     'notes': [],
                 }
 
             def snapshot(self, include_scripts=True):
-                return {**self.graph, 'nodes': [{**n, 'status': 'running'} for n in self.graph['nodes']]}
+                return {**self.graph, 'nodes': [{**n, 'status': 'running' if n['id'] == 1 else 'stopped'} for n in self.graph['nodes']]}
+
+            def lookup(self, slot):
+                return next(n for n in self.graph['nodes'] if n['id'] == slot)
 
             def credentials(self, slot):
                 return {'username': 'admin', 'password': 'pw'}
@@ -320,11 +327,24 @@ class RealNetworkTests(unittest.TestCase):
             [{'vlan-id': 10, 'name': 'vlan10-MGMT', 'comment': 'Prod MGMT'}, {'vlan-id': 20, 'name': 'vlan20-SRV'}],
             [{'interface': 'vlan10-MGMT', 'address': '10.10.10.1/24'}],
         ]):
-            res = mcp._call_tool('lab_sync_from_router', {'router': 'CORE1'})
+            res = mcp._call_tool('lab_sync_from_router', {})
         self.assertFalse(res.get('isError'))
-        vlans = flab.graph['nodes'][0]['vlans']
-        self.assertEqual([v['id'] for v in vlans], [10, 20])
-        self.assertEqual(vlans[0]['subnet'], '10.10.10.1/24')
+        vlans1 = flab.graph['nodes'][0]['vlans']
+        self.assertEqual([v['id'] for v in vlans1], [10, 20])
+        self.assertEqual(vlans1[0]['subnet'], '10.10.10.1/24')
+        # Stopped CORE2 synced from .rsc script!
+        vlans2 = flab.graph['nodes'][1]['vlans']
+        self.assertEqual(vlans2, [{'id': 100, 'name': 'vlan100-PROD', 'comment': 'Users', 'subnet': '10.100.0.1/24'}])
+
+        # REST failure falls back to SSH print terse
+        with mock.patch.object(mcp, '_rest_call', side_effect=RuntimeError('REST down')), \
+             mock.patch.object(mcp, '_ssh_exec', side_effect=[
+                 ' 0 R name="vlan30-DMZ" vlan-id=30 comment="DMZ"',
+                 ' 0 address=10.30.0.1/24 interface="vlan30-DMZ"',
+             ]):
+            res_ssh = mcp._call_tool('lab_sync_from_router', {'router': 'CORE1'})
+        self.assertFalse(res_ssh.get('isError'))
+        self.assertEqual(flab.graph['nodes'][0]['vlans'], [{'id': 30, 'name': 'vlan30-DMZ', 'comment': 'DMZ', 'subnet': '10.30.0.1/24'}])
 
         res_real = mcp._call_tool('real_manage_topology', {
             'action': 'add_node',

@@ -3,6 +3,7 @@
 import base64
 import json
 import queue
+import re
 import secrets
 import subprocess
 import tempfile
@@ -750,43 +751,92 @@ class McpServer:
             return int(m.group(1))
         raise McpError(-32602, f'Port not found on {node["name"]}: {port_ref}')
 
-    def _sync_router_to_ui(self, slot, sync_script=False):
-        node = self._resolve_node(slot, expected_kind='router')
-        if node['status'] != 'running':
-            raise McpError(-32000, f'Router {node["name"]} is not running')
-        creds = self.lab.credentials(node['id'])
-        if_vlans = self._rest_call(node['id'], creds['username'], creds['password'], 'GET', 'interface/vlan')
-        ip_addrs = self._rest_call(node['id'], creds['username'], creds['password'], 'GET', 'ip/address')
+    @staticmethod
+    def _extract_vlans_from_text(vlan_text, addr_text=''):
         addr_by_if = {}
-        for a in (ip_addrs if isinstance(ip_addrs, list) else []):
-            ifname = a.get('interface')
-            if ifname and a.get('address') and ifname not in addr_by_if:
-                addr_by_if[ifname] = a['address']
+        for line in (addr_text or '').splitlines():
+            m_addr = re.search(r'address=(\S+)', line)
+            m_if = re.search(r'interface=(?:"([^"]+)"|(\S+))', line)
+            if m_addr and m_if:
+                ifn = m_if.group(1) or m_if.group(2)
+                addr_by_if.setdefault(ifn, m_addr.group(1).strip('"'))
         vlans_out = []
-        seen_vids = set()
-        for v in (if_vlans if isinstance(if_vlans, list) else []):
-            try:
-                vid = int(v.get('vlan-id'))
-            except (TypeError, ValueError):
+        seen = set()
+        for line in (vlan_text or '').splitlines():
+            m_vid = re.search(r'vlan-id=(\d+)', line)
+            if not m_vid:
                 continue
-            if not 1 <= vid <= 4094 or vid in seen_vids:
+            vid = int(m_vid.group(1))
+            if not 1 <= vid <= 4094 or vid in seen:
                 continue
-            seen_vids.add(vid)
-            vname = str(v.get('name') or f'VLAN{vid}')[:48]
+            seen.add(vid)
+            m_nm = re.search(r'name=(?:"([^"]+)"|(\S+))', line)
+            vname = str((m_nm.group(1) or m_nm.group(2)) if m_nm else f'VLAN{vid}')[:48]
             entry = {'id': vid, 'name': vname}
-            if v.get('comment'):
-                entry['comment'] = str(v['comment'])[:160]
+            m_cmt = re.search(r'comment=(?:"([^"]*)"|(\S+))', line)
+            if m_cmt:
+                cmt = (m_cmt.group(1) if m_cmt.group(1) is not None else m_cmt.group(2) or '').strip()
+                if cmt:
+                    entry['comment'] = cmt[:160]
             if addr_by_if.get(vname):
                 entry['subnet'] = str(addr_by_if[vname])[:48]
             vlans_out.append(entry)
         vlans_out.sort(key=lambda x: x['id'])
-        patch = {'vlans': vlans_out}
-        if sync_script:
-            rsc = self._ssh_exec(node['id'], creds['username'], creds['password'], '/export', timeout=40)
-            if rsc.strip():
-                patch['script'] = rsc
+        return vlans_out
+
+    def _sync_router_to_ui(self, slot, sync_script=False):
+        node = self._resolve_node(slot, expected_kind='router')
+        vlans_out = None
+        source = 'script'
+        patch = {}
+        if node['status'] == 'running':
+            creds = self.lab.credentials(node['id'])
+            try:
+                if_vlans = self._rest_call(node['id'], creds['username'], creds['password'], 'GET', 'interface/vlan')
+                ip_addrs = self._rest_call(node['id'], creds['username'], creds['password'], 'GET', 'ip/address')
+                addr_by_if = {}
+                for a in (ip_addrs if isinstance(ip_addrs, list) else []):
+                    ifname = a.get('interface')
+                    if ifname and a.get('address') and ifname not in addr_by_if:
+                        addr_by_if[ifname] = a['address']
+                vlans_out = []
+                seen_vids = set()
+                for v in (if_vlans if isinstance(if_vlans, list) else []):
+                    try:
+                        vid = int(v.get('vlan-id'))
+                    except (TypeError, ValueError):
+                        continue
+                    if not 1 <= vid <= 4094 or vid in seen_vids:
+                        continue
+                    seen_vids.add(vid)
+                    vname = str(v.get('name') or f'VLAN{vid}')[:48]
+                    entry = {'id': vid, 'name': vname}
+                    if v.get('comment'):
+                        entry['comment'] = str(v['comment'])[:160]
+                    if addr_by_if.get(vname):
+                        entry['subnet'] = str(addr_by_if[vname])[:48]
+                    vlans_out.append(entry)
+                vlans_out.sort(key=lambda x: x['id'])
+                source = 'rest'
+            except Exception:
+                v_ssh = self._ssh_exec(node['id'], creds['username'], creds['password'], '/interface vlan print terse without-paging', timeout=15)
+                a_ssh = self._ssh_exec(node['id'], creds['username'], creds['password'], '/ip address print terse without-paging', timeout=15)
+                vlans_out = self._extract_vlans_from_text(v_ssh, a_ssh)
+                source = 'ssh'
+            if sync_script:
+                rsc = self._ssh_exec(node['id'], creds['username'], creds['password'], '/export', timeout=40)
+                if rsc.strip():
+                    patch['script'] = rsc
+        else:
+            raw_script = self.lab.lookup(node['id']).get('script', '')
+            if raw_script.strip():
+                vlans_out = self._extract_vlans_from_text(raw_script, raw_script)
+            else:
+                vlans_out = list(node.get('vlans') or [])
+                source = 'cached'
+        patch['vlans'] = vlans_out
         self.lab.edit_node(node['id'], patch)
-        return {'router': node['name'], 'slot': node['id'], 'vlans_synced': len(vlans_out), 'script_synced': bool(sync_script)}
+        return {'router': node['name'], 'slot': node['id'], 'source': source, 'vlans_synced': len(vlans_out), 'script_synced': bool(patch.get('script'))}
 
     def _router_auth(self, router_ref):
         node = self._resolve_node(router_ref, expected_kind='router')
@@ -1100,7 +1150,7 @@ class McpServer:
                     return self._text_result({'synced': [res]})
                 synced = []
                 for nd in self.lab.snapshot(include_scripts=False)['nodes']:
-                    if nd.get('kind', 'router') == 'router' and nd.get('status') == 'running':
+                    if nd.get('kind', 'router') == 'router':
                         try:
                             synced.append(self._sync_router_to_ui(nd['id'], sync_script=sync_scr))
                         except Exception as exc:
