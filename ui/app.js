@@ -1586,14 +1586,17 @@ function renderDetails() {
     return;
   }
   const webfig = running ? ['http', 'https'].map((protocol) => {
-    if (!node.ready.includes(protocol)) return `<button class="button light" disabled>${protocol.toUpperCase()}</button>`;
+    const port = node[protocol];
+    if (!port) return `<button class="button light" disabled>${protocol.toUpperCase()}</button>`;
     const url = new URL(location.href);
     url.protocol = protocol + ':';
-    url.port = node[protocol];
+    url.port = port;
     url.pathname = '/';
     url.search = '';
     url.hash = '';
-    return `<a class="button light" href="${url.origin}/" target="_blank" rel="noopener noreferrer">${protocol.toUpperCase()}${icon('external')}</a>`;
+    const verified = Array.isArray(node.ready) && node.ready.includes(protocol);
+    const title = verified ? `Открыть WebFig (${protocol.toUpperCase()})` : `Открыть WebFig (${protocol.toUpperCase()}, порт ${port})`;
+    return `<a class="button light" href="${url.origin}/" target="_blank" rel="noopener noreferrer" title="${title}">${protocol.toUpperCase()}${icon('external')}</a>`;
   }).join('') : '';
   const cli = cliState.get(node.id) || { cmd: '/ip/address/print', output: '', busy: false, error: false };
   const tier = tierOf(node);

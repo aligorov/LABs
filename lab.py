@@ -1355,34 +1355,42 @@ class Lab:
     def monitor_management(self):
         last_gw_sync = 0.0
         while not self.closing.wait(1):
-            now = time.monotonic()
-            with self.lock:
-                for slot, run in self.runs.items():
-                    if run.console and now - run.console.used > 15:
-                        run.console.close()
-                        run.console = None
-                    if (run.kind != 'router' or run.status != 'running' or run.webfig_disabled
-                            or run.last_probe > now - 6):
-                        continue
-                    run.last_probe = now
-                    self.probes.submit(self.check_management, slot, run)
-            if self.gateway.ready and now - last_gw_sync >= 4.0:
-                last_gw_sync = now
-                self.probes.submit(self.sync_gateway)
+            try:
+                now = time.monotonic()
+                with self.lock:
+                    for slot, run in list(self.runs.items()):
+                        if run.console and now - run.console.used > 15:
+                            try:
+                                run.console.close()
+                            except OSError:
+                                pass
+                            run.console = None
+                        if (run.kind != 'router' or run.status != 'running' or run.webfig_disabled
+                                or getattr(run, 'probing', False) or run.last_probe > now - 6):
+                            continue
+                        run.last_probe = now
+                        run.probing = True
+                        self.probes.submit(self.check_management, slot, run)
+                if self.gateway.ready and now - last_gw_sync >= 4.0:
+                    last_gw_sync = now
+                    self.probes.submit(self.sync_gateway)
+            except Exception as exc:
+                print(f'monitor_management error: {exc}', flush=True)
 
     def check_management(self, slot, run):
-        ready = {protocol for protocol, port in self.public_ports(slot).items()
-                 if protocol in ('http', 'https') and self.probe(port, protocol)}
-        with self.lock:
-            if self.runs.get(slot) is run and run.status == 'running':
-                run.ports_ready = ready
-                if len(ready) == 2:
-                    run.management_error = ''
-                elif 'http' in ready:
-                    run.management_error = ''
-                else:
-                    missing = '/'.join(protocol.upper() for protocol in ('http', 'https') if protocol not in ready)
-                    run.management_error = f'WebFig не отвечает по {missing}. Консоль доступна.'
+        try:
+            ready = {protocol for protocol, port in self.public_ports(slot).items()
+                     if protocol in ('http', 'https') and self.probe(port, protocol, timeout=2)}
+            with self.lock:
+                if self.runs.get(slot) is run and run.status == 'running':
+                    run.ports_ready = ready
+                    if 'http' in ready:
+                        run.management_error = ''
+                    else:
+                        missing = '/'.join(p.upper() for p in ('http', 'https') if p not in ready)
+                        run.management_error = f'WebFig не отвечает по {missing}. Консоль доступна.'
+        finally:
+            run.probing = False
 
     def forward_options(self, slot):
         public = self.public_ports(slot)
