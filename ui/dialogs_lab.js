@@ -353,7 +353,12 @@ $('#configuration-file').addEventListener('change', (event) => {
   if (!file || !window.confirm(`Загрузить «${file.name}» и заменить текущий стенд?`)) return;
   void configurationOperation('Проверяем архив и загружаем стенд…', async () => {
     const response = await fetch('/api/lab/archive', {
-      method: 'POST', headers: { 'Content-Type': 'application/zip' }, body: file,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/zip',
+        ...(authState?.csrfToken ? { 'X-CSRF-Token': authState.csrfToken } : {}),
+      },
+      body: file,
     });
     const snapshot = await response.json();
     if (!response.ok) throw new Error(snapshot.error || `HTTP ${response.status}`);
@@ -1537,6 +1542,7 @@ $('#image-file').addEventListener('change', async (event) => {
       headers: {
         'Content-Type': 'application/octet-stream',
         'X-Filename': encodeURIComponent(file.name),
+        ...(authState?.csrfToken ? { 'X-CSRF-Token': authState.csrfToken } : {}),
       },
       body: file,
     });
