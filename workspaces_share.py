@@ -10,7 +10,7 @@ from auth_notify import AuthError
 from design_catalog import DESIGN_MODELS
 from design_engine import (
     build_design_bom,
-    generate_node_cli,
+    new_link,
     run_design_audit,
     validate_design_link_fields,
     validate_design_node_fields,
@@ -35,11 +35,9 @@ class WorkspaceShareManager:
         self.user_graphs = self.store.seed('user_graphs', lambda: {})
         self.shares = self.store.seed('share_links', lambda: {})
 
-    def _save_graphs_locked(self):
-        self.store.set('user_graphs', self.user_graphs)
-
-    def _save_shares_locked(self):
-        self.store.set('share_links', self.shares)
+    def _save_shares_locked(self, shares):
+        self.store.set('share_links', shares)
+        self.shares = shares
 
     # ---------- Per-user personal graph ----------
     def get_user_graph(self, user_id):
@@ -47,14 +45,16 @@ class WorkspaceShareManager:
             g = self.user_graphs.get(user_id)
             if not g:
                 g = EMPTY_GRAPH()
-                self.user_graphs[user_id] = g
-                self._save_graphs_locked()
+                graphs = {**self.user_graphs, user_id: g}
+                self.store.set('user_graphs', graphs)
+                self.user_graphs = graphs
             return json.loads(json.dumps(g))
 
     def save_user_graph(self, user_id, graph):
         with self.lock:
-            self.user_graphs[user_id] = json.loads(json.dumps(graph))
-            self._save_graphs_locked()
+            graphs = {**self.user_graphs, user_id: json.loads(json.dumps(graph))}
+            self.store.set('user_graphs', graphs)
+            self.user_graphs = graphs
             return self.get_user_graph(user_id)
 
     def rack_view(self, user_id, request=None):
@@ -75,9 +75,7 @@ class WorkspaceShareManager:
             for node in cloned.get('nodes', []):
                 node.pop('script', None)
             cloned['uiMode'] = 'design'
-            self.user_graphs[user_id] = cloned
-            self._save_graphs_locked()
-            return self.get_user_graph(user_id)
+            return self.save_user_graph(user_id, cloned)
 
     def snapshot_user_graph(self, user_id):
         g = self.get_user_graph(user_id)
@@ -205,15 +203,7 @@ class WorkspaceShareManager:
     def personal_add_link(self, user_id, data):
         with self.lock:
             g = self.get_user_graph(user_id)
-            a, b = data.get('a'), data.get('b')
-            if not (isinstance(a, list) and isinstance(b, list) and len(a) == 2 and len(b) == 2):
-                raise AuthError('Укажите два порта для соединения')
-            if a[0] == b[0]:
-                raise AuthError('Нельзя соединить порты одного устройства')
-            for l in g['links']:
-                if l['a'] in (a, b) or l['b'] in (a, b):
-                    raise AuthError('Один из портов уже занят', 409)
-            g['links'].append({'id': secrets.token_hex(6), 'a': a, 'b': b})
+            g['links'].append(new_link(g, data, AuthError))
             self.save_user_graph(user_id, g)
             return self.snapshot_user_graph(user_id)
 
@@ -224,7 +214,7 @@ class WorkspaceShareManager:
             if not link:
                 raise AuthError('Кабель не найден', 404)
             try:
-                upd = validate_design_link_fields(data)
+                upd = validate_design_link_fields(data, include_state=True)
             except ValueError as exc:
                 raise AuthError(str(exc)) from exc
             for k, v in upd.items():
@@ -238,8 +228,10 @@ class WorkspaceShareManager:
     def personal_delete_link(self, user_id, link_id):
         with self.lock:
             g = self.get_user_graph(user_id)
-            g['links'] = [l for l in g['links'] if l['id'] != link_id]
-            self.save_user_graph(user_id, g)
+            links = [l for l in g['links'] if l['id'] != link_id]
+            if len(links) == len(g['links']):
+                raise AuthError('Кабель не найден', 404)
+            self.save_user_graph(user_id, {**g, 'links': links})
             return self.snapshot_user_graph(user_id)
 
     def personal_add_note(self, user_id, data):
@@ -389,8 +381,7 @@ class WorkspaceShareManager:
             'comments': [],
         }
         with self.lock:
-            self.shares[token] = entry
-            self._save_shares_locked()
+            self._save_shares_locked({**self.shares, token: entry})
         return self._public_share(entry)
 
     @staticmethod
@@ -423,8 +414,7 @@ class WorkspaceShareManager:
                 raise AuthError('Ссылка не найдена', 404)
             if user['role'] != 'admin' and entry['ownerId'] != user['id']:
                 raise AuthError('Нет прав на удаление чужой ссылки', 403)
-            self.shares.pop(token, None)
-            self._save_shares_locked()
+            self._save_shares_locked({k: v for k, v in self.shares.items() if k != token})
 
     def get_shared_view(self, token, shared_graph, real_mgr=None):
         with self.lock:
@@ -440,12 +430,12 @@ class WorkspaceShareManager:
                 snap = real_mgr.snapshot(strip_access=True)
                 raw_graph = real_mgr.get_graph()
             else:
-                raw_graph = json.loads(json.dumps(shared_graph))
+                raw_graph = shared_graph() if callable(shared_graph) else shared_graph
                 nodes = []
                 for n in raw_graph.get('nodes', []):
                     # Strip sensitive startup scripts from guest view
                     safe = {k: v for k, v in n.items() if k not in ('script',)}
-                    safe['status'] = 'running'
+                    safe.setdefault('status', 'stopped')
                     mid = safe.get('model')
                     m = MIKROTIK_MODELS.get(mid) or VENDOR_MODELS.get(mid) or DESIGN_MODELS.get(mid)
                     if m:
@@ -499,10 +489,8 @@ class WorkspaceShareManager:
                 'resolved': False,
                 'created': _now_iso(),
             }
-            entry.setdefault('comments', []).append(comment)
-            if len(entry['comments']) > 200:
-                entry['comments'] = entry['comments'][-200:]
-            self._save_shares_locked()
+            comments = [*entry.get('comments', []), comment][-200:]
+            self._save_shares_locked({**self.shares, token: {**entry, 'comments': comments}})
             title = entry['title']
         if self.notifier:
             where = f" ({comment['targetLabel']})" if comment['targetLabel'] else ''
@@ -520,12 +508,13 @@ class WorkspaceShareManager:
                 raise AuthError('Ссылка не найдена', 404)
             if user['role'] != 'admin' and entry['ownerId'] != user['id']:
                 raise AuthError('Нет прав на изменение замечаний этой ссылки', 403)
-            c = next((item for item in entry.get('comments', []) if item['id'] == cid), None)
+            comments = [dict(item) for item in entry.get('comments', [])]
+            c = next((item for item in comments if item['id'] == cid), None)
             if not c:
                 raise AuthError('Замечание не найдено', 404)
             if 'resolved' in data:
                 c['resolved'] = bool(data['resolved'])
-            self._save_shares_locked()
+            self._save_shares_locked({**self.shares, token: {**entry, 'comments': comments}})
             return c
 
     def delete_share_comment(self, token, cid, user):
@@ -535,5 +524,7 @@ class WorkspaceShareManager:
                 raise AuthError('Ссылка не найдена', 404)
             if user['role'] != 'admin' and entry['ownerId'] != user['id']:
                 raise AuthError('Нет прав на удаление замечаний этой ссылки', 403)
-            entry['comments'] = [item for item in entry.get('comments', []) if item['id'] != cid]
-            self._save_shares_locked()
+            comments = [item for item in entry.get('comments', []) if item['id'] != cid]
+            if len(comments) == len(entry.get('comments', [])):
+                raise AuthError('Замечание не найдено', 404)
+            self._save_shares_locked({**self.shares, token: {**entry, 'comments': comments}})

@@ -9,6 +9,8 @@ __pycache__/
 /run/
 /images/
 /configurations/
+/configs/*.rsc
+/recovery/
 mcp_config.json
 /lab.db*
 /gateway.db*

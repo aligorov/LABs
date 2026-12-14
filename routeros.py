@@ -339,7 +339,7 @@ class RouterConsole:
 
     def provision(self, name, config, password, ports=8):
         if config is not None:
-            adapted = adapt_rsc_for_chr(config.read_text(encoding='utf-8'), ports=ports)
+            adapted = adapt_rsc_for_chr(config, ports=ports)
             self.import_script(adapted, 'lab.rsc')
         setup = (
             f'/system/identity/set name={name}',

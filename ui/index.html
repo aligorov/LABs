@@ -85,7 +85,7 @@
   </header>
   <div id="share-guest-bar" class="share-guest-bar" hidden>
     <span id="share-guest-info">🔗 Режим просмотра по ссылке</span>
-    <div style="display:flex;gap:8px;align-items:center">
+    <div class="guest-actions">
       <button id="guest-comments-btn" type="button" class="button confirm">💬 Замечания (<span id="guest-comments-count">0</span>)</button>
       <button id="guest-bom-btn" type="button" class="button secondary">📋 Спецификация</button>
       <button id="guest-drc-btn" type="button" class="button secondary">🔍 DRC-аудит</button>
@@ -328,7 +328,7 @@
   </dialog>
   <dialog id="configuration-dialog" aria-labelledby="configuration-title">
     <header class="configuration-header">
-      <h2 id="configuration-title">Конфигурации стенда</h2>
+      <h2 id="configuration-title">Проекты общего стенда</h2>
       <div class="configuration-actions">
         <a id="download-configuration" class="button light" href="/api/lab/archive" download="mikrotik-lab.zip">Скачать архив</a>
         <button id="choose-configuration" class="button light" type="button">Загрузить из файла</button>
@@ -375,7 +375,7 @@
         </div>
         <footer class="configuration-footer">
           <div class="configuration-feedback">
-            <p id="configuration-running" class="form-note" hidden>Для сохранения или загрузки остановите CHR и тестовые ПК.</p>
+            <p id="configuration-running" class="form-note" hidden>Для сохранения или загрузки остановите CHR, QEMU и тестовые ПК.</p>
             <p id="configuration-message" role="status" hidden></p>
           </div>
           <div class="configuration-actions">
@@ -418,13 +418,14 @@
         <textarea id="script-content" rows="10" spellcheck="false"></textarea>
         <small>Выполняется при каждом запуске после подготовки роутера.</small>
       </label>
+      <button type="button" id="retry-script" class="button light" hidden>Повторить загрузку</button>
       <div id="settings-image" hidden>
-        <label>Прошивка CHR
+        <label>Загрузочный образ
           <select id="settings-image-select"></select>
         </label>
         <label id="settings-recreate-wrap" class="port-choice" hidden>
           <input type="checkbox" id="settings-recreate-disk">
-          <span>Пересоздать диск CHR под выбранную прошивку (текущая конфигурация роутера будет сброшена)</span>
+          <span>Создать новый диск из выбранного образа. Старый диск будет перемещён в каталог recovery.</span>
         </label>
       </div>
       <div id="settings-model" hidden>

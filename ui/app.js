@@ -4,6 +4,7 @@ const $ = (selector) => document.querySelector(selector);
 const icon = (name) => `<svg aria-hidden="true"><use href="#i-${name}"></use></svg>`;
 const labels = {
   stopped: 'Остановлен',
+  passive: 'Пассивное устройство',
   starting: 'Запускается',
   queued: 'В очереди',
   running: 'Работает',
@@ -14,7 +15,7 @@ const kinds = {
   router: { label: 'MikroTik CHR', group: 'MikroTik CHR', prefix: 'CHR', ports: 3, note: 'Порт управления выделяется отдельно.' },
   qemu: { label: 'Сторонняя ОС (QEMU)', group: 'Сторонние ОС (QEMU)', prefix: 'VM', ports: 4, note: 'OpenWrt, Alpine/FRR, Debian, VyOS, Cisco, Arista, Eltex vESR (.qcow2/.img).' },
   device: { label: 'Оборудование / СКС', group: 'Проектное оборудование', prefix: 'DEV', ports: 24, note: 'Инженерная модель с ТТХ портов, PoE и стойки (ELTEX, UniFi, TP-Link, СКС, ИБП).' },
-  switch: { label: 'Коммутатор', group: 'Коммутаторы', prefix: 'SW', ports: 8, note: 'Соединяет подключённые порты в один сегмент Ethernet.' },
+  switch: { label: 'Коммутатор', group: 'Коммутаторы', prefix: 'SW', ports: 8, note: 'Передаёт кадры по плану VLAN. Без плана порты образуют один сегмент Ethernet.' },
   nat: { label: 'Облако NAT', group: 'Облака NAT', prefix: 'NAT', ports: 1, note: 'Подключите один интерфейс или коммутатор. Адрес выдаётся по DHCP.' },
   pc: { label: 'Тестовый ПК', group: 'Тестовые ПК', prefix: 'PC', ports: 1, note: 'От 1 до 4 Ethernet-портов. DHCP и статический IPv4 на основном интерфейсе.' },
 };
@@ -254,7 +255,11 @@ const portLabel = (endpoint) => {
   return `${node.name} · ${portName(node, endpoint[1])}`;
 };
 const selectionIs = (type, id) => selected?.type === type && selected.id === id;
-const linkUp = (link) => !link.disabled && [link.a, link.b].every(([id]) => nodeById(id)?.status === 'running');
+const linkUp = (link) => !link.disabled && (link.linkUp ?? [link.a, link.b].every(([id]) => nodeById(id)?.status === 'running'));
+const canOperateLab = () => workspaceScope === 'shared' && !guestShareToken && authState.authenticated
+  && ['admin', 'engineer', 'operator'].includes(authState.user?.role);
+const canEditWorkspace = () => !guestShareToken && authState.authenticated
+  && (workspaceScope === 'personal' || ['admin', 'engineer'].includes(authState.user?.role));
 const hasPowerControls = (node) => ['router', 'pc', 'qemu'].includes(kindOf(node));
 const canStartNode = (node) => ['stopped', 'error'].includes(node.status);
 const canStopNode = (node) => ['running', 'starting', 'queued'].includes(node.status);
@@ -265,7 +270,27 @@ let authState = { setupRequired: false, authenticated: false, user: null, csrfTo
 let workspaceScope = 'shared';
 let guestShareToken = new URLSearchParams(location.search).get('share') || '';
 let guestShareData = null;
-let pollStarted = false;
+let pollTimer = null;
+let pollGeneration = 0;
+
+function stopPolling() {
+  pollGeneration += 1;
+  window.clearTimeout(pollTimer);
+  pollTimer = null;
+}
+
+function schedulePoll(delay = 1800) {
+  stopPolling();
+  const generation = pollGeneration;
+  if (guestShareToken || !authState.authenticated) return;
+  pollTimer = window.setTimeout(async () => {
+    try {
+      if (!document.hidden) await refreshLab();
+    } finally {
+      if (generation === pollGeneration) schedulePoll(document.hidden ? 2500 : 1800);
+    }
+  }, delay);
+}
 
 async function api(path, method = 'GET', body = null, timeout = 8000) {
   const requestAuth = authState;
@@ -292,8 +317,7 @@ async function api(path, method = 'GET', body = null, timeout = 8000) {
 let lastStructuralJson = '';
 
 function apply(snapshot) {
-  const snapScope = snapshot.scope || workspaceScope;
-  if (snapScope !== workspaceScope) return;
+  if (snapshot.scope !== workspaceScope) return;
   const { linkStats: _ls, ...structural } = snapshot;
   const structJson = JSON.stringify(structural);
   const changed = !hasLoaded || structJson !== lastStructuralJson;
@@ -318,34 +342,32 @@ function apply(snapshot) {
   else if (statsChanged && selected?.type === 'link') renderDetails();
 }
 
-async function poll() {
+async function refreshLab() {
   if (guestShareToken || !authState.authenticated) return;
-  if (document.hidden) {
-    window.setTimeout(poll, 2500);
-    return;
-  }
+  const activeSession = authState;
   const pendingVersion = version;
   const reqScope = workspaceScope;
   if (!writes) {
     try {
       const snapshot = await api('/api/lab');
-      if (reqScope === workspaceScope) {
+      if (reqScope === workspaceScope && activeSession === authState && authState.authenticated) {
         status.textContent = workspaceScope === 'personal' ? 'Личный граф · подключено' : 'Сервер подключён';
         if (pendingVersion === version && !gesture) apply(snapshot);
       }
     } catch (error) {
-      if (reqScope === workspaceScope) status.textContent = 'Связь с сервером потеряна';
+      if (reqScope === workspaceScope && activeSession === authState && authState.authenticated) status.textContent = 'Связь с сервером потеряна';
     }
   }
-  window.setTimeout(poll, 1800);
 }
 
 async function change(path, method = 'POST', data = {}, report = true) {
+  const activeSession = authState;
+  const activeScope = workspaceScope;
   version += 1;
   writes += 1;
   try {
     const snapshot = await api(path, method, data);
-    if (writes === 1) apply(snapshot);
+    if (writes === 1 && activeSession === authState && activeScope === workspaceScope && authState.authenticated) apply(snapshot);
     return snapshot;
   } catch (error) {
     if (report) notify(error.message);
@@ -402,13 +424,16 @@ function render() {
     ? lab.nodes.filter((node) => node.liveMonitor?.online).length
     : devicesList.filter((node) => node.status === 'running').length;
   const issues = lab.nodes.filter(hasIssue);
-  const activeCount = lab.nodes.filter((node) => node.status === 'running').length;
   $('#node-count').textContent = lab.nodes.length;
   $('#running-count').textContent = isReal ? `${running} из ${devicesList.length} онлайн` : `${running} из ${devicesList.length}`;
   $('#link-count').textContent = `Соединений: ${lab.links.length}`;
-  $('#start-all').disabled = isReal || !devicesList.some(canStartNode);
-  $('#stop-all').disabled = isReal || !devicesList.some(canStopNode);
-  $('#configurations').disabled = false;
+  $('#start-all').disabled = !canOperateLab() || !devicesList.some(canStartNode);
+  $('#stop-all').disabled = !canOperateLab() || !devicesList.some(canStopNode);
+  const projectsAvailable = workspaceScope === 'shared' && !guestShareToken && authState.authenticated
+    && authState.user?.role !== 'monitor';
+  $('#configurations').disabled = !projectsAvailable;
+  $('#configurations').title = !projectsAvailable ? 'Проекты доступны в «Общем» после входа'
+    : (canEditProjects() ? 'Проекты общего стенда' : 'Проекты общего стенда · только чтение');
 
   const pill = $('#lab-health-pill');
   if (pill) {
@@ -422,20 +447,20 @@ function render() {
         pill.textContent = `Офлайн: ${issues.length} · ${running}/${configured} онлайн`;
       } else {
         pill.className = running && running === configured ? 'health-pill ok' : 'health-pill';
-        pill.textContent = `${running}/${configured} онлайн · ${lab.links.length} связей`;
+        pill.textContent = `${running}/${configured} онлайн · Связей ${lab.links.length}`;
       }
     } else if (!devicesList.length) {
       pill.className = 'health-pill';
       pill.textContent = `Узлов: ${lab.nodes.length}`;
     } else if (issues.length) {
       pill.className = 'health-pill warn';
-      pill.textContent = `Проблем: ${issues.length} · ${running}/${devicesList.length} CHR`;
+      pill.textContent = `Проблем: ${issues.length} · ${running}/${devicesList.length} устройств`;
     } else if (running === devicesList.length) {
       pill.className = 'health-pill ok';
-      pill.textContent = `${running}/${devicesList.length} CHR готовы · ${lab.links.length} связей`;
+      pill.textContent = `${running}/${devicesList.length} устройств запущено · Связей ${lab.links.length}`;
     } else {
       pill.className = 'health-pill';
-      pill.textContent = `${running}/${devicesList.length} CHR · ${lab.links.length} связей`;
+      pill.textContent = `${running}/${devicesList.length} устройств · Связей ${lab.links.length}`;
     }
   }
   const sub = $('#canvas-subtitle');
@@ -449,7 +474,7 @@ function render() {
   }
   renderBreadcrumbs();
   $('#filter-count-all').textContent = lab.nodes.length;
-  $('#filter-count-running').textContent = activeCount;
+  $('#filter-count-running').textContent = lab.nodes.filter((node) => node.status === 'running').length;
   const issuesCountEl = $('#filter-count-issues');
   issuesCountEl.textContent = issues.length;
   issuesCountEl.closest('.filter-pill')?.classList.toggle('has-issues', issues.length > 0);
@@ -510,7 +535,7 @@ function renderInventory() {
     const expanded = query || inventoryFilter !== 'all' || !collapsedGroups.has(group.id);
     const startIds = nodes.filter((n) => hasPowerControls(n) && canStartNode(n)).map((n) => n.id);
     const stopIds = nodes.filter((n) => hasPowerControls(n) && canStopNode(n)).map((n) => n.id);
-    const groupActions = (startIds.length || stopIds.length) ? `<div class="device-group-actions">
+    const groupActions = canOperateLab() && (startIds.length || stopIds.length) ? `<div class="device-group-actions">
       ${startIds.length ? `<button type="button" class="mini-icon-btn" data-group-power="start" data-group-id="${group.id}" title="Запустить группу (${startIds.length})">${icon('play')}</button>` : ''}
       ${stopIds.length ? `<button type="button" class="mini-icon-btn" data-group-power="stop" data-group-id="${group.id}" title="Остановить группу (${stopIds.length})">${icon('stop')}</button>` : ''}
     </div>` : '';
@@ -537,7 +562,7 @@ function renderInventory() {
             </button>
             <div class="device-row-actions">
               ${node.console ? `<button type="button" class="mini-icon-btn" data-row-action="console" data-node-id="${node.id}" title="Консоль QEMU">${icon('terminal')}</button>` : ''}
-              ${hasPowerControls(node) ? `<button type="button" class="mini-icon-btn" data-row-action="${canStartNode(node) ? 'start' : 'stop'}" data-node-id="${node.id}" title="${canStartNode(node) ? 'Запустить' : 'Остановить'}" ${node.status === 'stopping' ? 'disabled' : ''}>${icon(canStartNode(node) ? 'play' : 'stop')}</button>` : ''}
+              ${canOperateLab() && hasPowerControls(node) ? `<button type="button" class="mini-icon-btn" data-row-action="${canStartNode(node) ? 'start' : 'stop'}" data-node-id="${node.id}" title="${canStartNode(node) ? 'Запустить' : 'Остановить'}" ${node.status === 'stopping' ? 'disabled' : ''}>${icon(canStartNode(node) ? 'play' : 'stop')}</button>` : ''}
             </div>
           </li>`;
         }).join('')}
@@ -977,7 +1002,7 @@ function renderCardHtml(node, opts = {}) {
     ${isReal && realHost ? `<button type="button" data-quick="real-poll" data-id="${node.id}" title="Опросить устройство">${icon('network')}</button>` : ''}
     ${!isReal && node.console ? `<button type="button" data-quick="console" data-id="${node.id}" title="Консоль QEMU">${icon('terminal')}</button>` : ''}
     ${httpUrl ? `<a href="${httpUrl}" target="_blank" rel="noopener noreferrer" title="Открыть WebFig">${icon('external')}</a>` : ''}
-    ${!isReal && hasPowerControls(node) ? `<button type="button" data-quick="${canStartNode(node) ? 'start' : 'stop'}" data-id="${node.id}" title="${canStartNode(node) ? 'Запустить' : 'Остановить'}" ${node.status === 'stopping' ? 'disabled' : ''}>${icon(canStartNode(node) ? 'play' : 'stop')}</button>` : ''}
+    ${canOperateLab() && hasPowerControls(node) ? `<button type="button" data-quick="${canStartNode(node) ? 'start' : 'stop'}" data-id="${node.id}" title="${canStartNode(node) ? 'Запустить' : 'Остановить'}" ${node.status === 'stopping' ? 'disabled' : ''}>${icon(canStartNode(node) ? 'play' : 'stop')}</button>` : ''}
     <button type="button" data-quick="menu" data-id="${node.id}" title="Действия">${icon('more')}</button>
   </div>`;
   const expandBtn = (hiddenCount > 0 || (compactPorts && isExpanded && node.ports.length > 3))
@@ -1378,9 +1403,11 @@ function renderDetails() {
     const st = lab.linkStats?.[link.id] || { pkts: 0, bytes: 0, bps: 0, pps: 0, dropped: 0 };
     const pktData = linkPacketsState.get(link.id);
     const formatRate = (bps) => (bps >= 1e6 ? `${(bps / 1e6).toFixed(2)} Мбит/с` : (bps >= 1000 ? `${(bps / 1000).toFixed(1)} кбит/с` : `${bps} бит/с`));
-    const statusText = link.disabled
-      ? 'Разорван вручную (Link Down)'
-      : (linkUp(link) ? `Активно · ${formatRate(st.bps)} (${st.pps} пак/с)` : 'Неактивно (узел выключен)');
+    const statusText = link.disabled ? 'Кабель отключён в проекте'
+      : workspaceScope === 'personal' ? 'Соединение на личной схеме'
+        : workspaceScope === 'real' ? 'Соединение на схеме мониторинга'
+          : !linkUp(link) ? 'Нет сквозного соединения'
+            : guestShareToken ? 'Соединение активно' : `Активно · ${formatRate(st.bps)} (${st.pps} пак/с)`;
     const framesHtml = pktData?.frames?.length
       ? `<div class="packet-sniffer-list">${[...pktData.frames].reverse().map((f) => {
           const vlanTag = f.vlans?.length ? `<span class="pkt-vlan">VLAN ${f.vlans.join(',')}</span>` : '';
@@ -1397,18 +1424,18 @@ function renderDetails() {
         <li><code>${escapeText(portLabel(link.a))}</code><a href="#node-${aNode.id}" data-focus-node="${aNode.id}">К устройству</a></li>
         <li><code>${escapeText(portLabel(link.b))}</code><a href="#node-${bNode.id}" data-focus-node="${bNode.id}">К устройству</a></li>
       </ul>
-      <p class="form-note" style="margin-top:6px">Всего: ${st.pkts} пак. (${formatBytes(st.bytes)})${st.dropped ? ` · сброшено (loss): ${st.dropped}` : ''}</p>
+      ${canOperateLab() ? `<p class="form-note" style="margin-top:6px">Всего: ${st.pkts} пак. (${formatBytes(st.bytes)})${st.dropped ? ` · сброшено (loss): ${st.dropped}` : ''}</p>` : ''}
       <div class="link-actions-box">
         <div class="action-pair">
-          <button type="button" class="button ${link.disabled ? 'confirm' : 'light'}" data-link-toggle="${escapeText(link.id)}" data-disabled="${!link.disabled}">
+          ${canOperateLab() || (workspaceScope === 'personal' && canEditWorkspace()) ? `<button type="button" class="button ${link.disabled ? 'confirm' : 'light'}" data-link-toggle="${escapeText(link.id)}" data-disabled="${!link.disabled}">
             ${link.disabled ? 'Восстановить (Up)' : 'Разорвать (Down)'}
-          </button>
-          <button type="button" class="button confirm" data-edit-link-meta="${escapeText(link.id)}">Параметры кабеля</button>
+          </button>` : ''}
+          ${canEditWorkspace() ? `<button type="button" class="button confirm" data-edit-link-meta="${escapeText(link.id)}">Параметры кабеля</button>` : ''}
         </div>
         ${(link.media || link.speedMbps || link.label || link.vlans || link.lag) ? `<p class="form-note">
           ${[link.label, link.media && link.media !== 'auto' ? link.media : '', link.speedMbps ? `${link.speedMbps >= 1000 ? `${link.speedMbps / 1000}G` : `${link.speedMbps}M`}` : '', link.lengthM ? `${link.lengthM} м` : '', link.lag ? `LAG: ${link.lag}` : '', link.vlans ? `VLAN: ${link.vlans}` : ''].filter(Boolean).map(escapeText).join(' · ')}
         </p>` : ''}
-        <form data-link-impairment-form="${escapeText(link.id)}">
+        ${canOperateLab() ? `<form data-link-impairment-form="${escapeText(link.id)}">
           <strong style="font-size:12px;color:#274256">Эмуляция WAN / потерь на канале</strong>
           <div class="impairment-grid">
             <label>Задержка, мс<input name="delayMs" type="number" min="0" max="5000" value="${link.delayMs || 0}"></label>
@@ -1431,9 +1458,9 @@ function renderDetails() {
           <a class="button light" href="/api/links/${encodeURIComponent(link.id)}/pcap" download="capture-${escapeText(link.id)}.pcap">Скачать .pcap (${cap.count})</a>
           <button type="button" class="button light" data-link-pcap="clear" data-link-id="${escapeText(link.id)}">Очистить</button>
         </div>` : ''}
-        ${framesHtml}
+        ${framesHtml}` : ''}
       </div>
-      <div class="detail-section"><button class="button delete-action" data-action="unlink">${icon('trash')}Удалить кабель</button></div>`;
+      ${canEditWorkspace() ? `<div class="detail-section"><button class="button delete-action" data-action="unlink">${icon('trash')}Удалить кабель</button></div>` : ''}`;
     return;
   }
   const canStart = canStartNode(node);
@@ -1536,6 +1563,8 @@ function renderDetails() {
     const prof = modelById(node.model) || node.modelInfo || {};
     const hw = prof.hardware || node.modelInfo?.hardware || {};
     const vendor = hw.vendor || 'infra';
+    const hasCli = vendor === 'mikrotik' || vendor === 'unifi' || (vendor === 'eltex' && hw.role !== 'ap')
+      || (vendor === 'tplink' && hw.role === 'switch');
     const poeTotal = hw.poeBudgetWatts || 0;
     const poeBadge = poeTotal > 0 ? `PoE-бюджет: ${poeTotal} Вт` : (hw.poeDrawWatts ? `PoE-потребление: ${hw.poeDrawWatts} Вт` : 'Без PoE');
     root.innerHTML = `<div class="details-banner"><span class="detail-icon device">${icon(hw.role === 'ap' ? 'wifi' : (hw.role === 'router' ? 'router' : 'switch'))}</span>
@@ -1554,8 +1583,8 @@ function renderDetails() {
       </div>
       <div class="detail-section"><h4>Интерфейсы (${node.ports.length})</h4><ul class="port-list">${ports.join('')}</ul>
         <div class="action-pair" style="margin-top:6px">
-          <button type="button" class="button confirm" data-open-portplan="${node.id}">Матрица портов</button>
-          <button type="button" class="button light" data-open-cligen="${node.id}">CLI-конфиг</button>
+          <button type="button" class="button confirm" data-open-portplan="${node.id}">${hw.role === 'patch-panel' ? 'Пары портов' : 'Матрица портов'}</button>
+          ${hasCli ? `<button type="button" class="button light" data-open-cligen="${node.id}">CLI-конфиг</button>` : ''}
         </div>
       </div>
       ${renderRealAccessSection(node)}
@@ -1573,7 +1602,8 @@ function renderDetails() {
       ${kind === 'nat' ? `<div class="detail-section"><h4>Доступ через NAT</h4>
         <ul class="port-list"><li>Подсеть DHCP <code>${escapeText(node.subnet)}</code></li><li>Шлюз <code>${escapeText(node.gateway)}</code></li></ul></div>` : ''}
       <div class="detail-section"><h4>Интерфейсы (${node.ports.length})</h4><ul class="port-list">${ports.join('')}</ul>
-      ${kind === 'switch' ? '<button class="button light details-action" data-action="ports">Настроить порты</button>' : ''}</div>
+      ${kind === 'switch' ? `<button class="button light details-action" data-action="ports">Настроить порты</button>
+        <button class="button light details-action" data-open-portplan="${node.id}">Матрица VLAN</button>` : ''}</div>
       ${renderRealAccessSection(node)}
       ${renderNodeGroupSection(node)}
       <div class="detail-section"><button class="button delete-action" data-action="delete">${icon('trash')}Удалить устройство</button></div>`;
@@ -1678,7 +1708,7 @@ function renderDetails() {
     </div>
     <div class="detail-section">
       <div class="action-pair">
-        <button class="button light details-action" data-action="script">Скрипт запуска</button>
+        <button class="button light details-action" data-action="script" ${workspaceScope === 'shared' ? '' : 'disabled'}>Скрипт запуска</button>
         <button class="button light details-action" data-action="prod-export" ${running ? '' : 'disabled'} title="Экспорт .rsc для физического железа с проверкой Hardware Offload">На железо (.rsc)</button>
       </div>
       ${node.scriptError ? '<p class="script-message"></p>' : ''}

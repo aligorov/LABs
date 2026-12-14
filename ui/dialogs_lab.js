@@ -6,7 +6,7 @@ let devicesToRemove = [];
 function openRemoveDevices(nodes) {
   const group = nodes.length > 1;
   const names = nodes.map((node) => node.name).join(', ');
-  const diskNote = nodes.some((node) => kindOf(node) === 'router') ? ' Файлы дисков CHR останутся в каталоге стенда.' : '';
+  const diskNote = nodes.some((node) => ['router', 'qemu'].includes(kindOf(node))) ? ' Существующие диски сохранятся в каталоге recovery/ на сервере.' : '';
   devicesToRemove = nodes.map((node) => node.id);
   removeDeviceDialog.querySelector('h2').textContent = group ? 'Удалить выделенные устройства?' : 'Удалить устройство?';
   $('#remove-message').textContent = group
@@ -45,24 +45,32 @@ let configurationDropTarget = null;
 let ignoreCatalogClick = false;
 const expandedFolders = new Set(['']);
 
+function canEditProjects() {
+  return workspaceScope === 'shared' && canEditWorkspace();
+}
+
 function renderConfigurationControls() {
   const active = startable().some((node) => !['stopped', 'error'].includes(node.status));
-  const blocked = active || configurationBusy;
+  const editingBlocked = configurationBusy || !canEditProjects();
+  const blocked = active || editingBlocked;
+  const downloadAllowed = canOperateLab();
   $('#configuration-running').hidden = !active;
-  $('#download-configuration').setAttribute('aria-disabled', String(blocked));
+  $('#download-configuration').setAttribute('aria-disabled', String(active || configurationBusy || !downloadAllowed));
   $('#choose-configuration').disabled = blocked;
   $('#save-configuration').disabled = blocked;
-  $('#new-configuration-folder').disabled = configurationBusy;
-  $('#new-folder-form button').disabled = configurationBusy;
+  $('#new-configuration-folder').disabled = editingBlocked;
+  $('#new-folder-form button').disabled = editingBlocked;
   $('#load-catalog-entry').disabled = blocked || !configurationDetails;
-  $('#delete-catalog-entry').disabled = configurationBusy || !configurationSelection;
+  $('#delete-catalog-entry').disabled = editingBlocked || !configurationSelection;
   const folderButton = $('#delete-catalog-folder');
   folderButton.hidden = !configurationFolder || !!configurationSelection;
-  folderButton.disabled = configurationBusy || !emptyConfigurationFolders.has(configurationFolder);
+  folderButton.disabled = editingBlocked || !emptyConfigurationFolders.has(configurationFolder);
   $('#delete-catalog-entry').hidden = !folderButton.hidden;
   $('#load-catalog-entry').hidden = !folderButton.hidden;
-  configurationDestination.disabled = configurationBusy || !configurationSelection;
-  configurationList.querySelectorAll('button').forEach((button) => { button.disabled = configurationBusy; });
+  configurationDestination.disabled = editingBlocked || !configurationSelection;
+  configurationList.querySelectorAll('button').forEach((button) => {
+    button.disabled = configurationBusy || (editingBlocked && button.classList.contains('catalog-rename-button'));
+  });
 }
 
 function configurationStatus(message, failed = false) {
@@ -163,6 +171,8 @@ function renderConfigurationPreview() {
   info.textContent = entry ? configurationDate.format(new Date(entry.created)) :
     (emptyConfigurationFolders.has(configurationFolder) ? 'Папка пуста.' : 'Удалить можно только пустую папку.');
   if (details) info.textContent += ` · Устройств: ${details.nodes.length} · Соединений: ${details.links.length}`;
+  if (details) info.textContent += ` · Дисков: ${details.diskCount || 0}`;
+  if (details?.version === 1) info.textContent += ' · Архив v1 без дисков QEMU и именованных снимков';
   const devices = $('#configuration-devices');
   devices.hidden = !details?.nodes.length;
   const description = $('#configuration-device-list');
@@ -286,7 +296,7 @@ async function refreshConfigurations(selection = configurationSelection) {
 }
 
 async function configurationOperation(message, operation) {
-  if (configurationBusy) return;
+  if (configurationBusy || workspaceScope !== 'shared') return;
   configurationBusy = true;
   writes += 1;
   version += 1;
@@ -304,6 +314,7 @@ async function configurationOperation(message, operation) {
 }
 
 function restoreSnapshot(snapshot) {
+  if (snapshot.scope !== workspaceScope || workspaceScope !== 'shared') return 'Общий стенд загружен.';
   armed = null;
   selected = null;
   nodeSelection.clear();
@@ -314,6 +325,7 @@ function restoreSnapshot(snapshot) {
 }
 
 $('#configurations').addEventListener('click', () => {
+  if (workspaceScope !== 'shared') return;
   configurationDialog.showModal();
   void configurationOperation('Загружаем список…', async () => {
     await refreshConfigurations();
@@ -350,19 +362,32 @@ $('#choose-configuration').addEventListener('click', () => $('#configuration-fil
 $('#configuration-file').addEventListener('change', (event) => {
   const file = event.target.files[0];
   event.target.value = '';
-  if (!file || !window.confirm(`Загрузить «${file.name}» и заменить текущий стенд?`)) return;
+  if (!canEditProjects() || !file || !window.confirm(`Загрузить «${file.name}» и заменить общий стенд со всеми его дисками? Убедитесь, что у вас есть резервная копия.`)) return;
   void configurationOperation('Проверяем архив и загружаем стенд…', async () => {
-    const response = await fetch('/api/lab/archive', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/zip',
-        ...(authState?.csrfToken ? { 'X-CSRF-Token': authState.csrfToken } : {}),
-      },
-      body: file,
-    });
-    const snapshot = await response.json();
-    if (!response.ok) throw new Error(snapshot.error || `HTTP ${response.status}`);
-    return restoreSnapshot(snapshot);
+    const scope = workspaceScope;
+    const session = authState;
+    const upload = async (legacy = false) => {
+      if (scope !== workspaceScope || session !== authState || !session.authenticated) return '';
+      const response = await fetch('/api/lab/archive', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/zip',
+          'X-Workspace': scope,
+          ...(legacy ? { 'X-Allow-Legacy-Archive': '1' } : {}),
+          ...(session.csrfToken ? { 'X-CSRF-Token': session.csrfToken } : {}),
+        },
+        body: file,
+      });
+      const snapshot = await response.json();
+      if (scope !== workspaceScope || session !== authState || !session.authenticated) return '';
+      if (!legacy && response.status === 409 && snapshot.error?.startsWith('Старый архив v1')) {
+        if (window.confirm(snapshot.error)) return upload(true);
+        return 'Загрузка отменена.';
+      }
+      if (!response.ok) throw new Error(snapshot.error || `HTTP ${response.status}`);
+      return restoreSnapshot(snapshot);
+    };
+    return upload();
   });
 });
 
@@ -416,7 +441,7 @@ configurationList.addEventListener('keydown', (event) => {
 });
 
 function beginCatalogRename(button) {
-  if (configurationBusy || !button) return;
+  if (configurationBusy || !canEditProjects() || !button) return;
   const folder = button.dataset.folder;
   const entry = catalogEntry(button);
   if (!folder && !entry) return;
@@ -496,7 +521,7 @@ function clearConfigurationDrag() {
 }
 
 function moveCatalogEntry(entry, folder) {
-  if (!entry || entry.folder === folder) return;
+  if (!canEditProjects() || !entry || entry.folder === folder) return;
   void configurationOperation('Перемещаем конфигурацию…', async () => {
     const moved = await api(configurationPath(entry), 'PATCH', { folder });
     await refreshConfigurations(moved);
@@ -505,7 +530,7 @@ function moveCatalogEntry(entry, folder) {
 }
 
 configurationList.addEventListener('pointerdown', (event) => {
-  if (event.button !== 0 || event.pointerType === 'touch' || configurationBusy) return;
+  if (event.button !== 0 || event.pointerType === 'touch' || configurationBusy || !canEditProjects()) return;
   const button = event.target.closest('[data-configuration]');
   const entry = button && catalogEntry(button);
   if (!entry) return;
@@ -573,9 +598,11 @@ $('#delete-catalog-folder').addEventListener('click', () => {
 
 $('#load-catalog-entry').addEventListener('click', () => {
   const entry = configurationSelection;
-  if (!entry || !window.confirm(`Загрузить «${entry.name}» и заменить текущий стенд?`)) return;
+  if (!entry || !window.confirm(`Загрузить «${entry.name}» и заменить общий стенд со всеми его дисками? Убедитесь, что у вас есть резервная копия.`)) return;
+  const allowLegacy = configurationDetails?.version === 1;
+  if (allowLegacy && !window.confirm('Архив v1 не содержит дисков QEMU и именованных снимков. Продолжить с отдельной резервной копией?')) return;
   void configurationOperation('Проверяем архив и загружаем стенд…', async () =>
-    restoreSnapshot(await api(configurationPath(entry, '/load'), 'POST', {}, 0)));
+    restoreSnapshot(await api(configurationPath(entry, '/load'), 'POST', { allowLegacy }, 0)));
 });
 
 $('#delete-catalog-entry').addEventListener('click', () => {
@@ -589,11 +616,14 @@ $('#delete-catalog-entry').addEventListener('click', () => {
 });
 
 function populateImageSelect(select, selectedId, vendorOnly = false) {
-  const pool = imageState.images.filter((item) => vendorOnly ? item.vendor === 'qemu' : item.vendor !== 'qemu');
+  const pool = imageState.images.filter((item) => vendorOnly ? item.vendor !== 'chr' : item.vendor === 'chr');
   const options = pool.map((item) => {
     const label = `${item.version} (${item.id})${item.isDefault ? ' · по умолчанию' : ''}`;
     return new Option(label, item.id, false, item.id === selectedId);
   });
+  if (selectedId && !pool.some((item) => item.id === selectedId)) {
+    options.unshift(new Option(`${selectedId} · нет в каталоге`, selectedId, true, true));
+  }
   if (!options.length) {
     options.push(new Option(
       vendorOnly ? 'Нет образов ОС — скачайте или загрузите в «Прошивках»' : 'Скачать Stable автоматически при запуске',
@@ -603,7 +633,7 @@ function populateImageSelect(select, selectedId, vendorOnly = false) {
     ));
   }
   select.replaceChildren(...options);
-  if (selectedId && pool.some((item) => item.id === selectedId)) {
+  if (selectedId) {
     select.value = selectedId;
   } else if (!vendorOnly && imageState.default) {
     select.value = imageState.default;
@@ -759,7 +789,7 @@ function setNewKind(choiceValue) {
     populateConfigSelect($('#new-config'));
   } else if (kind === 'qemu') {
     const opts = [new Option(profile?.recommendedFeed ? `Авто (${profile.recommendedFeed})` : 'Выберите образ…', '', true, true)];
-    for (const img of (imageState.images || [])) {
+    for (const img of (imageState.images || []).filter((item) => item.vendor !== 'chr')) {
       opts.push(new Option(`${img.id} (${img.format || 'img'})`, img.id));
     }
     $('#new-image').replaceChildren(...opts);
@@ -1068,16 +1098,63 @@ $('#fit').addEventListener('click', () => {
 });
 new ResizeObserver(() => window.requestAnimationFrame(sizeWorld)).observe(viewport);
 
+let settingsRequest = null;
+
+function currentSettings(request) {
+  return settingsRequest === request && request.auth === authState && authState.authenticated &&
+    request.scope === workspaceScope && $('#node-settings').open;
+}
+
+async function loadScript(request) {
+  const text = $('#script-content');
+  const error = $('#settings-error');
+  const submit = $('#settings-form [type=submit]');
+  const retry = $('#retry-script');
+  submit.disabled = true;
+  text.disabled = true;
+  text.value = '';
+  text.placeholder = 'Загрузка…';
+  error.hidden = true;
+  retry.hidden = true;
+  try {
+    const response = await api(`/api/nodes/${request.id}/script`);
+    if (!currentSettings(request)) return;
+    if (typeof response.script !== 'string' || !response.revision) throw new Error('Неполный ответ сервера');
+    request.revision = response.revision;
+    request.original = response.script;
+    text.value = response.script;
+    text.placeholder = '';
+    text.disabled = false;
+    submit.disabled = false;
+    text.focus();
+  } catch (err) {
+    if (!currentSettings(request)) return;
+    text.placeholder = '';
+    error.textContent = `Не удалось прочитать скрипт. ${err.message}`;
+    error.hidden = false;
+    retry.hidden = false;
+  }
+}
+
+$('#retry-script').addEventListener('click', () => {
+  if (settingsRequest?.mode === 'script' && currentSettings(settingsRequest)) void loadScript(settingsRequest);
+});
+
 async function openSettings(id, mode) {
   const node = nodeById(id);
   const dialog = $('#node-settings');
+  if (!node || (mode === 'script' && workspaceScope !== 'shared')) return;
+  const request = { id, mode, scope: workspaceScope, auth: authState };
+  settingsRequest = request;
+  $('#settings-form [type=submit]').disabled = mode === 'script';
+  $('#retry-script').hidden = true;
   dialog.dataset.id = id;
   dialog.dataset.mode = mode;
   const titles = {
     name: 'Редактировать устройство',
     ports: 'Порты',
     script: 'Скрипт запуска',
-    image: 'Смена прошивки CHR',
+    image: node.kind === 'qemu' ? 'Смена образа ОС' : 'Смена прошивки CHR',
     model: 'Модель MikroTik',
     resources: 'Ресурсы (RAM и vCPU)',
   };
@@ -1093,15 +1170,11 @@ async function openSettings(id, mode) {
   $('#settings-model').hidden = mode !== 'model';
   if ($('#settings-resources')) $('#settings-resources').hidden = mode !== 'resources';
   $('#settings-error').hidden = true;
-  $('#script-content').value = node.script || '';
-  if (mode === 'script' && node.script === undefined && workspaceScope === 'shared') {
-    $('#script-content').value = 'Загрузка…';
-    api(`/api/nodes/${id}/script`).then((res) => {
-      node.script = res.script || '';
-      if ($('#device-settings').open && Number($('#device-settings').dataset.id) === id) {
-        $('#script-content').value = node.script;
-      }
-    }).catch(() => { $('#script-content').value = ''; });
+  $('#script-content').value = '';
+  if (mode === 'script') {
+    dialog.showModal();
+    await loadScript(request);
+    return;
   }
   if (mode === 'ports') {
     const portMax = Math.max(27, ...(node.ports || [1]), 54);
@@ -1120,6 +1193,7 @@ async function openSettings(id, mode) {
       // ignore
     }
     const select = $('#settings-image-select');
+    $('#settings-recreate-disk').checked = false;
     populateImageSelect(select, node.image || node.effectiveImage, node.kind === 'qemu');
     const updateRecreate = () => {
       const changed = select.value && select.value !== (node.image || '');
@@ -1165,6 +1239,7 @@ async function openSettings(id, mode) {
     ram.value = String(node.ram || m?.defaultRam || 256);
     cpus.value = String(node.cpus || m?.defaultCpus || 1);
   }
+  if (request !== settingsRequest || request.auth !== authState || request.scope !== workspaceScope) return;
   dialog.showModal();
   if (mode === 'name') name.select();
 }
@@ -1175,6 +1250,17 @@ $('#settings-form').addEventListener('submit', async (event) => {
   const dialog = $('#node-settings');
   const error = $('#settings-error');
   const submit = event.currentTarget.querySelector('[type=submit]');
+  const request = settingsRequest;
+  if (submit.disabled || !request || !currentSettings(request)) return;
+  if (request.mode === 'script') {
+    if (!request.revision) return;
+    const script = $('#script-content').value;
+    if (script === request.original) {
+      dialog.close();
+      return;
+    }
+    if (request.original && !script.trim() && !window.confirm('Очистить текущий скрипт запуска CHR?')) return;
+  }
   submit.disabled = true;
   error.hidden = true;
   let settings;
@@ -1195,19 +1281,20 @@ $('#settings-form').addEventListener('submit', async (event) => {
       settings = { ram: Number($('#settings-ram-select').value), cpus: Number($('#settings-cpus-select').value) };
       break;
     default:
-      settings = { script: $('#script-content').value };
+      settings = { script: $('#script-content').value, scriptRevision: request.revision };
   }
   try {
     if (settings.script !== undefined && new TextEncoder().encode(settings.script).length > 65536) {
       throw new Error('Скрипт должен занимать до 64 КиБ текста');
     }
-    await change(`/api/nodes/${dialog.dataset.id}/settings`, 'PATCH', settings, false);
-    dialog.close();
+    await change(`/api/nodes/${request.id}/settings`, 'PATCH', settings, false);
+    if (currentSettings(request)) dialog.close();
   } catch (failure) {
+    if (!currentSettings(request)) return;
     error.textContent = failure.message;
     error.hidden = false;
   } finally {
-    submit.disabled = false;
+    if (settingsRequest === request) submit.disabled = false;
   }
 });
 
@@ -1438,7 +1525,7 @@ function renderImagesDialog() {
 
   $('#image-list').innerHTML = (imageState.images || []).map((img) => {
     const hashShort = img.sha256 ? img.sha256.slice(0, 12) + '…' : '—';
-    const isChr = (img.vendor || 'chr') === 'chr';
+    const isChr = img.vendor === 'chr';
     return `<div class="image-card">
       <div>
         <strong>${escapeText(img.version)} ${img.isDefault ? '<span class="badge">По умолчанию</span>' : `<span class="badge live">${escapeText(img.vendor || img.format || 'img')}</span>`}</strong>
@@ -1755,6 +1842,9 @@ function renderCapsmanDialog() {
     body.innerHTML = `<p class="form-error">${escapeText(capsmanState.error)}</p>`;
     return;
   }
+  const failed = capsmanState.errors || {};
+  const warnings = Object.entries(failed).map(([menu, reason]) =>
+    `<li><code>/${escapeText(menu)}</code> · ${escapeText(reason)}</li>`).join('');
   const mgr = capsmanState.capsman || {};
   const cap = capsmanState.cap || {};
   const mgrEnabled = mgr.enabled === true || mgr.enabled === 'true' || mgr.enabled === 'yes';
@@ -1771,6 +1861,7 @@ function renderCapsmanDialog() {
   const node = nodeById(capsmanSlot);
 
   body.innerHTML = `
+    ${warnings ? `<div class="form-error" role="alert">Не удалось прочитать разделы RouterOS. Данные в них неизвестны.<ul>${warnings}</ul></div>` : ''}
     <div class="capsman-hero">
       <div>
         <strong>Контроллер CAPsMAN · ${escapeText(node?.name || `slot ${capsmanSlot}`)}</strong>
@@ -1783,10 +1874,10 @@ function renderCapsmanDialog() {
     <p id="capsman-feedback" class="form-note" hidden style="margin:8px 0"></p>
     <div class="capsman-grid">
       <div class="capsman-card">
-        <h4>CAPsMAN Manager <span class="badge ${mgrEnabled ? '' : 'warn'}">${mgrEnabled ? 'Включён' : 'Выключен'}</span></h4>
+        <h4>CAPsMAN Manager <span class="badge ${mgrEnabled ? '' : 'warn'}">${failed['interface/wifi/capsman'] ? 'Нет данных' : mgrEnabled ? 'Включён' : 'Выключен'}</span></h4>
         <small class="form-note">Интерфейсы: ${escapeText(mgr.interfaces || 'all')} · Сертификат CA: ${escapeText(mgr['ca-certificate'] || 'auto')}</small>
         <div class="action-pair" style="margin-top:8px">
-          <button type="button" class="button ${mgrEnabled ? 'light' : 'confirm'}" data-capsman-mgr="${!mgrEnabled}">
+          <button type="button" class="button ${mgrEnabled ? 'light' : 'confirm'}" data-capsman-mgr="${!mgrEnabled}" ${failed['interface/wifi/capsman'] ? 'disabled' : ''}>
             ${mgrEnabled ? 'Выключить CAPsMAN' : 'Включить CAPsMAN (ca=auto)'}
           </button>
         </div>
@@ -1798,7 +1889,7 @@ function renderCapsmanDialog() {
       </div>
 
       <div class="capsman-card">
-        <h4>CAP Client (Точка доступа) <span class="badge ${capEnabled ? '' : 'warn'}">${capEnabled ? 'CAP активен' : 'Локально'}</span></h4>
+        <h4>CAP Client (Точка доступа) <span class="badge ${capEnabled ? '' : 'warn'}">${failed['interface/wifi/cap'] ? 'Нет данных' : capEnabled ? 'CAP активен' : 'Локально'}</span></h4>
         <small class="form-note">Discovery: ${escapeText(cap['discovery-interfaces'] || '—')} · CAPsMAN IP: ${escapeText(cap['caps-man-addresses'] || 'auto')}</small>
         <form class="capsman-form" data-capsman-form="set_cap">
           <div class="capsman-form-row">
@@ -1810,7 +1901,7 @@ function renderCapsmanDialog() {
             <button type="submit" class="button light" data-cap-enable="false">Отключить CAP</button>
           </div>
         </form>
-        <small class="form-note" style="display:block;margin-top:8px">Локальные радиоинтерфейсы: ${radios.length ? escapeText(radios.map((r) => `${r.name}${r.disabled === 'true' ? ' (off)' : ''}`).join(', ')) : 'нет локального Wi-Fi чипа (CHR — режим CAPsMAN контроллера)'}</small>
+        <small class="form-note" style="display:block;margin-top:8px">Локальные радиоинтерфейсы: ${failed['interface/wifi'] ? 'нет данных' : radios.length ? escapeText(radios.map((r) => `${r.name}${r.disabled === 'true' ? ' (off)' : ''}`).join(', ')) : 'нет локального Wi-Fi чипа (CHR — режим CAPsMAN контроллера)'}</small>
       </div>
 
       <div class="capsman-card">

@@ -13,6 +13,7 @@ import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from lab_store import LabStore
@@ -33,7 +34,8 @@ class GatewayBridge:
         self.lock = threading.RLock()
         self.session_id = None
         self.tools_cache = None
-        self.last_routers = {}
+        self.last_routers = dict.fromkeys(self.store.get('gateway_managed_ids', []))
+        self.next_start = 0.0
         self.ready = False
 
     def _initial_port(self):
@@ -89,15 +91,37 @@ class GatewayBridge:
         found = shutil.which('mikrotik-mcp-gateway')
         return Path(found) if found else None
 
+    def is_ready(self):
+        proc = self.process
+        if not self.ready:
+            return False
+        if proc is not None and proc.poll() is None:
+            return True
+        with self.lock:
+            if self.process is proc:
+                self.ready = False
+                self.session_id = None
+                self.tools_cache = None
+        return False
+
+    def ensure_running(self):
+        if self.is_ready():
+            return True
+        if not self.binary or time.monotonic() < self.next_start:
+            return False
+        return self.start()
+
     def start(self):
         if not self.binary:
             return False
         with self.lock:
             if self.process and self.process.poll() is None:
                 return self.ready
+            self.next_start = time.monotonic() + 30
             self.ready = False
             self.session_id = None
             self.tools_cache = None
+            self.last_routers = dict.fromkeys(self.last_routers)
             snap_dir = self.state_dir / 'gateway-snapshots'
             snap_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             log_path = self.state_dir / 'gateway.log'
@@ -124,6 +148,7 @@ class GatewayBridge:
                     health, _ = self._http_json('/healthz', timeout=0.5)
                     if isinstance(health, dict) and self.process.poll() is None:
                         self.ready = True
+                        self.next_start = 0.0
                         return True
                 except (OSError, ValueError):
                     pass
@@ -170,7 +195,7 @@ class GatewayBridge:
             return (json.loads(raw) if raw.strip() else {}), sid
 
     def _ensure_session(self):
-        if not self.ready:
+        if not self.is_ready():
             return None
         if self.session_id:
             return self.session_id
@@ -195,7 +220,7 @@ class GatewayBridge:
         return sid
 
     def rpc(self, method, params=None, timeout=30):
-        if not self.ready:
+        if not self.is_ready():
             return None
         with self.lock:
             sid = self._ensure_session()
@@ -216,7 +241,7 @@ class GatewayBridge:
                 raise
 
     def list_tools(self):
-        if not self.ready:
+        if not self.is_ready():
             return []
         if self.tools_cache is not None:
             return self.tools_cache
@@ -239,15 +264,20 @@ class GatewayBridge:
 
     def sync_routers(self, active_routers):
         """Sync running CHR routers (id -> {http_port, api_port, password, model, comment}) into gateway."""
-        if not self.ready:
+        if not self.is_ready():
             return
         with self.lock:
+            before = set(self.last_routers)
             to_remove = set(self.last_routers) - set(active_routers)
             for rid in to_remove:
                 try:
-                    self._http_json(f'/api/dashboard/routers/{rid}', 'DELETE', timeout=5)
-                except Exception:
-                    pass
+                    encoded = urllib.parse.quote(rid, safe='')
+                    self._http_json(f'/api/dashboard/routers/{encoded}', 'DELETE', timeout=5)
+                except urllib.error.HTTPError as exc:
+                    if exc.code != 404:
+                        continue
+                except (OSError, ValueError):
+                    continue
                 self.last_routers.pop(rid, None)
 
             for rid, info in active_routers.items():
@@ -273,12 +303,14 @@ class GatewayBridge:
                 try:
                     self._http_json('/api/dashboard/routers', 'POST', payload, timeout=8)
                     self.last_routers[rid] = info
-                except Exception:
-                    pass
+                except (OSError, ValueError):
+                    continue
+            if before != set(self.last_routers):
+                self.store.set('gateway_managed_ids', sorted(self.last_routers))
 
     def proxy_dashboard(self, sub_path, method, headers, body=None):
         """Proxy /gateway/... requests cleanly to mikrotik-mcp-gateway on loopback."""
-        if not self.ready:
+        if not self.is_ready():
             return 503, 'text/plain; charset=utf-8', b'mikrotik-mcp-gateway not running'
         target_path = sub_path or '/dashboard'
         url = f'http://127.0.0.1:{self.port}{target_path}'

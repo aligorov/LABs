@@ -23,6 +23,8 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+from design_engine import parse_vlan_spec, port_vlan_membership
+
 
 PC_NETWORK = {'mode': 'dhcp'}
 PC_HELP = """ip                  показать интерфейсы, IPv4-адреса и маршруты
@@ -465,7 +467,11 @@ class Fabric:
         self.thread.start()
         self.listeners = {}
         self.streams = {}
-        self.domains = {}
+        self.peers = {}
+        self.switches = {}
+        self.routes = {}
+        self.cables = {}
+        self.pending = {}
         self.learned = OrderedDict()
         self.nat = {}
         self.web_servers = {}
@@ -480,46 +486,39 @@ class Fabric:
     def call(self, operation):
         return asyncio.run_coroutine_threadsafe(operation, self.loop).result(timeout=10)
 
-    async def patch(self, links, switches, clouds, link_meta=None, switch_port_plans=None):
-        # A chain of software switches is one Ethernet domain. Collapsing it
-        # also prevents a redundant virtual cable from circulating frames.
-        components = {}
-
-        def join(first, second):
-            connected = components.get(first, {first}) | components.get(second, {second})
-            for endpoint in connected:
-                components[endpoint] = connected
-
-        for first, second in links:
-            join(first, second)
-        for slot, ports in switches.items():
-            for port in ports[1:]:
-                join((slot, ports[0]), (slot, port))
-        self.domains = {}
-        for endpoint, members in components.items():
-            if endpoint not in self.domains and endpoint[0] not in switches:
-                domain = frozenset(member for member in members if member[0] not in switches)
-                self.domains.update(dict.fromkeys(domain, domain))
+    async def patch(self, links, switches, clouds, link_meta=None, switch_port_plans=None, routes=None):
+        # Only an actual cable joins its two endpoints. Switches decide how
+        # to forward each frame and passive panels only connect explicit pairs.
+        self.peers = {a: b for x, y in links for a, b in ((x, y), (y, x))}
+        self.switches = {slot: [(slot, port) for port in ports if (slot, port) in self.peers]
+                         for slot, ports in switches.items()}
+        self.routes = routes or {}
         self.learned.clear()
-
+        previous_cables = self.cables
+        self.cables = {lid: frozenset((tuple(m['a']), tuple(m['b']))) for lid, m in (link_meta or {}).items()}
+        # Preserve in-flight frames on untouched cables when editing another link.
+        for timer, (remote, lid) in list(self.pending.items()):
+            if remote not in self.peers or previous_cables.get(lid) != self.cables.get(lid):
+                timer.cancel()
+                del self.pending[timer]
+        self.last_delivery = {remote: when for remote, when in self.last_delivery.items()
+                              if remote in self.peers and when > self.loop.time()
+                              and previous_cables.get(self.endpoint_links.get(remote)) ==
+                              self.cables.get(self.endpoint_links.get(remote))}
+        for lid in list(self.stats.keys() | self.captures.keys()):
+            if lid not in self.cables or self.cables[lid] != previous_cables.get(lid):
+                self.stats.pop(lid, None)
+                self.captures.pop(lid, None)
+        self.endpoint_links = {end: lid for lid, ends in self.cables.items() for end in ends}
+        self.impairments = {lid: {k: m.get(k, 0) for k in ('delayMs', 'jitterMs', 'lossPct')}
+                            for lid, m in (link_meta or {}).items()}
         self.port_vlan_policies = {}
-        if switch_port_plans:
-            for first, second in links:
-                if first in switch_port_plans and second[0] not in switches:
-                    self.port_vlan_policies[second] = switch_port_plans[first]
-                if second in switch_port_plans and first[0] not in switches:
-                    self.port_vlan_policies[first] = switch_port_plans[second]
-
-        self.endpoint_links = {}
-        self.impairments = {}
-        for lid, meta in (link_meta or {}).items():
-            self.endpoint_links[meta['a']] = lid
-            self.endpoint_links[meta['b']] = lid
-            self.impairments[lid] = {
-                'delayMs': meta.get('delayMs', 0),
-                'jitterMs': meta.get('jitterMs', 0),
-                'lossPct': meta.get('lossPct', 0.0),
-            }
+        plans = switch_port_plans or {}
+        for slot in {end[0] for end in plans}:
+            for end in self.switches.get(slot, []):
+                plan = plans.get(end, {'mode': 'access', 'pvid': 1})
+                meta = (link_meta or {}).get(self.endpoint_links.get(end), {})
+                self.port_vlan_policies[end] = port_vlan_membership(plan, parse_vlan_spec(meta.get('vlans')))
 
         retired = self.nat.keys() - clouds.keys()
         retired.update(slot for slot, (process, _) in self.nat.items() if not process or process.returncode is not None)
@@ -564,112 +563,143 @@ class Fabric:
                        'running' if (slot, 1) in self.streams else 'starting')
                 for slot, (process, _) in self.nat.items()}
 
-    def _deliver_frame(self, endpoint, header, frame):
-        peer = self.streams.get(endpoint)
-        if peer and peer.transport.get_write_buffer_size() < 262144:
-            peer.writelines((header, frame))
-
     def _record_link_traffic(self, lid, frame_len, dropped=False):
         st = self.stats.get(lid)
-        if not st:
-            st = {'pkts': 0, 'bytes': 0, 'dropped': 0, 'window': deque(maxlen=512)}
+        if st is None:
+            st = {'pkts': 0, 'bytes': 0, 'dropped': 0, 'window': deque(maxlen=31)}
             self.stats[lid] = st
-        now_m = time.monotonic()
         if dropped:
             st['dropped'] += 1
-        else:
-            st['pkts'] += 1
-            st['bytes'] += frame_len
-            st['window'].append((now_m, frame_len))
+            return
+        st['pkts'] += 1
+        st['bytes'] += frame_len
+        # Keep 100 ms buckets for a three-second window at any packet rate.
+        tick = int(time.monotonic() * 10)
+        window = st['window']
+        if not window or window[-1][0] != tick:
+            window.append([tick, 0, 0])
+        window[-1][1] += frame_len
+        window[-1][2] += 1
 
     def forward(self, local, header, frame):
-        domain = self.domains.get(local)
-        if not domain:
+        if len(frame) < 14:
             return
-        destinations = domain - {local}
-        if len(domain) > 2:
-            dst, src = frame[:6], frame[6:12]
-            vlan = frame[14:16] if frame[12:14] in (b'\x81\x00', b'\x88\xa8') else b''
-            if vlan:
-                vlan = int.from_bytes(vlan) & 0x0fff
-            now = time.monotonic()
-            if not src[0] & 1:
-                key = (domain, vlan, src)
-                self.learned[key] = (local, now)
-                self.learned.move_to_end(key)
-                if len(self.learned) > 8192:
-                    self.learned.popitem(last=False)
-            known = self.learned.get((domain, vlan, dst))
-            if known and known[0] in self.streams and now - known[1] < 300:
-                destinations = {known[0]} - {local}
+        self._forward_queue(deque([(local, frame)]), set())
 
-        src_lid = self.endpoint_links.get(local)
-        recorded_lids = set()
-        now_m = time.monotonic()
-        in_pol = self.port_vlan_policies.get(local) if self.port_vlan_policies else None
-        is_tagged = len(frame) >= 18 and frame[12:14] in (b'\x81\x00', b'\x88\xa8')
-        frame_vid = (int.from_bytes(frame[14:16], 'big') & 0x0FFF) if is_tagged else None
-        effective_vid = frame_vid
-        if not is_tagged and in_pol and in_pol.get('pvid'):
-            effective_vid = int(in_pol['pvid'])
-        elif is_tagged and in_pol:
-            allowed_in = set(in_pol.get('vlans') or []) | ({in_pol['pvid']} if in_pol.get('pvid') else set())
-            if allowed_in and frame_vid not in allowed_in:
+    def _forward_queue(self, queue, visited):
+        # A panel can connect many pairs. Walk long paths without using
+        # the Python call stack, keeping one loop guard for the whole frame.
+        while queue:
+            local, frame = queue.popleft()
+            self._cross(local, frame, visited, queue)
+
+    def _cross(self, local, frame, visited, queue):
+        """Apply the impairment once, on the actual wire, after egress tagging."""
+        remote = self.peers.get(local)
+        if remote is None or remote in visited or local in visited:
+            return
+        visited.update((remote, local))
+        lid = self.endpoint_links.get(local)
+        imp = self.impairments.get(lid)
+        if imp:
+            if imp['lossPct'] and random.random() * 100 < imp['lossPct']:
+                self._record_link_traffic(lid, len(frame), dropped=True)
+                return
+            jitter = imp['jitterMs']
+            if imp['delayMs'] or jitter:
+                if len(self.pending) >= 8192:
+                    self._record_link_traffic(lid, len(frame), dropped=True)
+                    return
+                delay = imp['delayMs'] + (random.uniform(-jitter, jitter) if jitter else 0)
+                when = self.loop.time() + max(0, delay) / 1000
+                if not jitter:
+                    when = max(when, self.last_delivery.get(remote, 0))
+                self.last_delivery[remote] = when
+                target = self.streams.get(remote)
+
+                def deliver():
+                    self.pending.pop(timer, None)
+                    if self.streams.get(remote) is target:
+                        next_queue = deque()
+                        self._receive(remote, lid, frame, visited, next_queue)
+                        self._forward_queue(next_queue, visited)
+                    else:
+                        self._record_link_traffic(lid, len(frame), dropped=True)
+
+                timer = self.loop.call_at(when, deliver)
+                self.pending[timer] = (remote, lid)
+                return
+        self._receive(remote, lid, frame, visited, queue)
+
+    def _receive(self, remote, lid, frame, visited, queue):
+        slot = remote[0]
+        if slot not in self.switches and remote not in self.routes:
+            peer = self.streams.get(remote)
+            if not peer or peer.transport.get_write_buffer_size() >= 262144:
+                if lid:
+                    self._record_link_traffic(lid, len(frame), dropped=True)
+                return
+            peer.writelines((len(frame).to_bytes(4, 'big'), frame))
+        if lid:
+            self._record_link_traffic(lid, len(frame))
+            cap = self.captures.get(lid)
+            if cap:
+                if not cap['active'] and time.monotonic() - cap['last_peek'] > 25:
+                    cap['peek'] = False
+                if cap['active'] or cap.get('peek'):
+                    cap['frames'].append((time.time(), frame))
+        if remote in self.routes:
+            queue.append((self.routes[remote], frame))
+        elif slot in self.switches and slot not in visited:
+            visited.add(slot)
+            self._switch(remote, frame, visited, queue)
+
+    def _switch(self, incoming, frame, visited, queue):
+        slot = incoming[0]
+        tagged = frame[12:14] in (b'\x81\x00', b'\x88\xa8')
+        if tagged and len(frame) < 18:
+            return
+        vid = (int.from_bytes(frame[14:16], 'big') & 0x0fff) if tagged else None
+        policy = self.port_vlan_policies.get(incoming)
+        if policy:
+            allowed, native = policy
+            if vid:
+                if vid not in allowed:
+                    return
+            elif native:
+                vid = next(iter(native))
+            else:
                 return
 
-        for endpoint in destinations:
-            out_frame = frame
-            out_header = header
-            if self.port_vlan_policies and effective_vid is not None:
-                out_pol = self.port_vlan_policies.get(endpoint)
-                if out_pol:
-                    allowed_out = set(out_pol.get('vlans') or []) | ({out_pol['pvid']} if out_pol.get('pvid') else set())
-                    if allowed_out and effective_vid not in allowed_out:
-                        continue
-                    if out_pol.get('mode') == 'access' and is_tagged and out_pol.get('pvid') == effective_vid:
-                        out_frame = frame[:12] + frame[16:]
-                        out_header = len(out_frame).to_bytes(4, 'big')
-                    elif out_pol.get('mode') == 'trunk' and not is_tagged and out_pol.get('pvid') != effective_vid:
-                        tci = (effective_vid & 0x0FFF).to_bytes(2, 'big')
-                        out_frame = frame[:12] + b'\x81\x00' + tci + frame[12:]
-                        out_header = len(out_frame).to_bytes(4, 'big')
-
-            lid = src_lid or self.endpoint_links.get(endpoint)
-            imp = self.impairments.get(lid) if lid else None
-            if imp:
-                loss = imp.get('lossPct', 0.0)
-                if loss > 0 and random.random() * 100.0 < loss:
-                    if lid and lid not in recorded_lids:
-                        self._record_link_traffic(lid, len(out_frame), dropped=True)
-                        recorded_lids.add(lid)
+        now = time.monotonic()
+        dst, src = frame[:6], frame[6:12]
+        if not src[0] & 1:
+            key = (slot, vid, src)
+            self.learned[key] = (incoming, now)
+            self.learned.move_to_end(key)
+            if len(self.learned) > 8192:
+                self.learned.popitem(last=False)
+        known = self.learned.get((slot, vid, dst))
+        ports = [known[0]] if known and now - known[1] < 300 else self.switches[slot]
+        for endpoint in ports:
+            if endpoint == incoming or endpoint in visited:
+                continue
+            out = frame
+            policy = self.port_vlan_policies.get(endpoint)
+            if policy:
+                allowed, native = policy
+                if vid in native:
+                    if tagged:
+                        out = frame[:12] + frame[16:]
+                elif vid in allowed:
+                    if not tagged:
+                        out = frame[:12] + b'\x81\x00' + vid.to_bytes(2, 'big') + frame[12:]
+                    elif frame[14:16] != vid.to_bytes(2, 'big'):
+                        tci = (frame[14] & 0xf0) << 8 | vid
+                        out = frame[:14] + tci.to_bytes(2, 'big') + frame[16:]
+                else:
                     continue
-                if lid and lid not in recorded_lids:
-                    self._record_link_traffic(lid, len(out_frame), dropped=False)
-                    recorded_lids.add(lid)
-                delay_ms = imp.get('delayMs', 0)
-                jitter_ms = imp.get('jitterMs', 0)
-                if delay_ms > 0 or jitter_ms > 0:
-                    jit = random.uniform(-jitter_ms, jitter_ms) if jitter_ms > 0 else 0.0
-                    delay_s = max(0.0, (delay_ms + jit) / 1000.0)
-                    deliver_at = now_m + delay_s
-                    if jitter_ms == 0:
-                        deliver_at = max(deliver_at, self.last_delivery.get(endpoint, 0.0))
-                    self.last_delivery[endpoint] = deliver_at
-                    self.loop.call_later(max(0.0, deliver_at - now_m), self._deliver_frame, endpoint, out_header, out_frame)
-                    continue
-            elif lid and lid not in recorded_lids:
-                self._record_link_traffic(lid, len(out_frame), dropped=False)
-                recorded_lids.add(lid)
-            self._deliver_frame(endpoint, out_header, out_frame)
-
-        if self.captures:
-            now_wall = time.time()
-            for cap in self.captures.values():
-                if not cap['active'] and cap.get('peek') and now_m - cap.get('last_peek', 0) > 25.0:
-                    cap['peek'] = False
-                    continue
-                if (cap['active'] or cap.get('peek')) and (local in cap['endpoints'] or bool(cap['endpoints'] & destinations)):
-                    cap['frames'].append((now_wall, frame))
+            queue.append((endpoint, out))
 
     async def capture_control(self, link_id, endpoints, action):
         eps = set(endpoints)
@@ -746,11 +776,12 @@ class Fabric:
         for lid, st in self.stats.items():
             recent_bytes = 0
             recent_pkts = 0
-            for ts, sz in st['window']:
-                if now_m - ts <= 3.0:
-                    recent_bytes += sz
-                    recent_pkts += 1
+            for tick, size, packets in st['window']:
+                if int(now_m * 10) - tick < 30:
+                    recent_bytes += size
+                    recent_pkts += packets
             out[lid] = {
+                'attempts': st['pkts'] + st['dropped'],
                 'pkts': st['pkts'],
                 'bytes': st['bytes'],
                 'dropped': st['dropped'],
@@ -841,6 +872,7 @@ class Fabric:
             self.call(self.close_nat(slot))
         for slot in {slot for slot, port in list(self.listeners)} | self.web_servers.keys():
             self.call(self.close_ports(slot))
+        self.call(self.patch([], {}, {}))
         self.loop.call_soon_threadsafe(self.loop.stop)
         self.thread.join()
         self.loop.close()

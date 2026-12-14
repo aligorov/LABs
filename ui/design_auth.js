@@ -133,13 +133,15 @@ function renderBomTab() {
   const headerBar = `<div class="drc-summary">
     <span class="drc-pill">Устройств: ${tot.devices || 0}</span>
     <span class="drc-pill">Кабелей: ${tot.links || 0}</span>
-    <span class="drc-pill">Высота: ${tot.rackUnits || 0}U</span>
+    <span class="drc-pill">По каталогу: ${tot.catalogRackUnits || 0}U</span>
+    <span class="drc-pill">С учётом креплений: ${tot.rackUnits || 0}U</span>
+    <span class="drc-pill">Занято в стойках: ${tot.occupiedRackUnits || 0}U</span>
     <span class="drc-pill">Мощность: ${tot.powerWatts || 0} Вт</span>
     <span class="drc-pill ok">PoE-бюджет: ${tot.poeBudgetWatts || 0} Вт</span>
   </div>`;
   if (bomActiveTab === 'equipment') {
     body.innerHTML = headerBar + `<table class="design-table">
-      <thead><tr><th>Вендор</th><th>Модель</th><th>Кол-во</th><th>Порты (зан./всего)</th><th>Высота</th><th>Мощность</th><th>Устройства</th></tr></thead>
+      <thead><tr><th>Вендор</th><th>Модель</th><th>Кол-во</th><th>Порты (зан./всего)</th><th>С креплениями</th><th>Мощность</th><th>Устройства</th></tr></thead>
       <tbody>${(bomData.equipment || []).map((e) => `<tr>
         <td><span class="vendor-badge v-${escapeText(e.vendor)}">${escapeText(e.vendor)}</span></td>
         <td><strong>${escapeText(e.label)}</strong></td>
@@ -222,10 +224,39 @@ $('#drc-refresh')?.addEventListener('click', () => { void openDrcDialog(); });
 
 // Port Plan Matrix Dialog
 let portPlanNodeId = null;
+let portPlanSession = null;
+let portPlanScope = null;
 async function openPortPlanDialog(nodeId) {
   const node = nodeById(nodeId);
   if (!node) return;
   portPlanNodeId = nodeId;
+  portPlanSession = authState;
+  portPlanScope = workspaceScope;
+  if ((node.modelInfo?.hardware || modelById(node.model)?.hardware)?.role === 'patch-panel') {
+    $('#portplan-title').textContent = `${node.name} · Коммутация портов`;
+    const paired = new Map((node.patchPairs || []).flatMap(([a, b]) => [[a, b], [b, a]]));
+    const rows = node.ports.map((p) => {
+      const cable = linkAt([node.id, p]);
+      const neighbor = cable ? portLabel(farPort(cable, [node.id, p])) : 'Свободен';
+      const options = node.ports.filter((n) => n !== p).map((n) =>
+        `<option value="${n}" ${paired.get(p) === n ? 'selected' : ''}>${escapeText(portName(node, n))}</option>`).join('');
+      return `<tr><td>${escapeText(portName(node, p))}</td><td>${escapeText(neighbor)}</td>
+        <td><select data-panel-port="${p}" aria-label="Пара для порта ${p}"><option value="">Без пары</option>${options}</select></td></tr>`;
+    });
+    const body = $('#portplan-body');
+    body.innerHTML = `<p>Панель передаёт кадры только между двумя портами пары. Новый выбор отсоединяет их прежние пары.</p>
+      <table class="design-table"><thead><tr><th>Порт</th><th>Сосед</th><th>Соединить с</th></tr></thead><tbody>${rows.join('')}</tbody></table>`;
+    const fields = new Map([...body.querySelectorAll('[data-panel-port]')].map((el) => [el.dataset.panelPort, el]));
+    for (const [key, field] of fields) field.onchange = () => {
+      const target = field.value;
+      for (const [other, el] of fields) {
+        if (other !== key && (el.value === key || (target && el.value === target))) el.value = '';
+      }
+      if (target) fields.get(target).value = key;
+    };
+    $('#portplan-dialog').showModal();
+    return;
+  }
   $('#portplan-title').textContent = `${node.name} · Матрица портов и VLAN`;
   const plan = node.portPlan || {};
   const rows = node.ports.map((p) => {
@@ -256,7 +287,7 @@ async function openPortPlanDialog(nodeId) {
 }
 
 $('#portplan-save')?.addEventListener('click', async () => {
-  if (!portPlanNodeId) return;
+  if (!portPlanNodeId || portPlanSession !== authState || portPlanScope !== workspaceScope) return;
   const plan = {};
   for (const row of $('#portplan-body').querySelectorAll('tr[data-pp-port]')) {
     const p = row.dataset.ppPort;
@@ -276,7 +307,10 @@ $('#portplan-save')?.addEventListener('click', async () => {
     }
   }
   try {
-    await change(`/api/nodes/${portPlanNodeId}/settings`, 'PATCH', { portPlan: plan });
+    const ports = [...$('#portplan-body').querySelectorAll('[data-panel-port]')];
+    const data = ports.length ? { patchPairs: ports.map((el) =>
+      [Number(el.dataset.panelPort), Number(el.value)]).filter(([a, b]) => a < b) } : { portPlan: plan };
+    await change(`/api/nodes/${portPlanNodeId}/settings`, 'PATCH', data);
     $('#portplan-dialog').close();
     notify('Матрица портов сохранена');
   } catch {
@@ -285,38 +319,67 @@ $('#portplan-save')?.addEventListener('click', async () => {
 });
 
 // CLI Config Generator Dialog
-let lastGeneratedCli = null;
+let cliRequest = null;
+function activeCliRequest(request) {
+  return request && cliRequest === request && request.session === authState && authState.authenticated
+    && request.scope === workspaceScope && $('#cli-gen-dialog').open;
+}
+
 async function openCliGenDialog(nodeId) {
   const node = nodeById(nodeId);
   if (!node) return;
+  const request = { nodeId, name: node.name, scope: workspaceScope, session: authState };
+  cliRequest = request;
   $('#cli-gen-title').textContent = `${node.name} · Стартовый CLI-конфиг`;
   $('#cli-gen-body').innerHTML = '<p class="form-note">Генерация конфигурации…</p>';
   $('#cli-gen-apply-chr').hidden = true;
+  $('#cli-gen-apply-chr').disabled = true;
+  $('#cli-gen-copy').disabled = true;
   $('#cli-gen-dialog').showModal();
   try {
-    lastGeneratedCli = await api(`/api/nodes/${nodeId}/generate-config`);
-    $('#cli-gen-apply-chr').hidden = !(kindOf(node) === 'router' && lastGeneratedCli.format === 'mikrotik-rsc');
-    $('#cli-gen-apply-chr').dataset.nodeId = String(nodeId);
-    $('#cli-gen-body').innerHTML = `<p class="form-note">Формат: <code>${escapeText(lastGeneratedCli.format)}</code> · Вендор: <strong>${escapeText(lastGeneratedCli.vendor)}</strong></p>
-      <pre class="diff-view" style="margin-top:8px">${escapeText(lastGeneratedCli.config)}</pre>`;
+    const result = await api(`/api/nodes/${nodeId}/generate-config`);
+    if (!activeCliRequest(request)) return;
+    request.result = result;
+    const writable = request.scope === 'shared' && ['admin', 'engineer'].includes(authState.user?.role)
+      && kindOf(node) === 'router' && result.format === 'mikrotik-rsc' && result.scriptRevision;
+    $('#cli-gen-apply-chr').hidden = !writable;
+    $('#cli-gen-apply-chr').disabled = !writable;
+    $('#cli-gen-copy').disabled = !result.config;
+    $('#cli-gen-body').innerHTML = `<p class="form-note">Формат: <code>${escapeText(result.format)}</code> · Вендор: <strong>${escapeText(result.vendor)}</strong></p>
+      <pre class="diff-view" style="margin-top:8px">${escapeText(result.config)}</pre>`;
   } catch (err) {
-    $('#cli-gen-body').innerHTML = `<p class="failure">${escapeText(err.message)}</p>`;
+    if (activeCliRequest(request)) $('#cli-gen-body').innerHTML = `<p class="failure">${escapeText(err.message)}</p>`;
   }
 }
 
 $('#cli-gen-copy')?.addEventListener('click', () => {
-  if (lastGeneratedCli?.config) void copyText(lastGeneratedCli.config, 'Конфигурация скопирована');
+  if (activeCliRequest(cliRequest) && cliRequest.result?.config) void copyText(cliRequest.result.config, 'Конфигурация скопирована');
 });
 
 $('#cli-gen-apply-chr')?.addEventListener('click', async () => {
-  const nid = Number($('#cli-gen-apply-chr').dataset.nodeId);
-  if (!nid || !lastGeneratedCli?.config) return;
-  await change(`/api/nodes/${nid}/settings`, 'PATCH', { script: lastGeneratedCli.config });
-  notify('Конфигурация записана в скрипт запуска CHR');
+  const request = cliRequest;
+  if (!activeCliRequest(request) || workspaceScope !== 'shared' || !request.result?.scriptRevision) return;
+  if (!window.confirm(`Заменить скрипт запуска «${request.name}» на общем стенде?`)) return;
+  $('#cli-gen-apply-chr').disabled = true;
+  try {
+    await change(`/api/nodes/${request.nodeId}/settings`, 'PATCH', {
+      script: request.result.config, scriptRevision: request.result.scriptRevision, generated: true,
+    });
+    if (activeCliRequest(request)) {
+      $('#cli-gen-dialog').close();
+      notify('Конфигурация записана в скрипт запуска CHR');
+    }
+  } catch {
+    if (activeCliRequest(request)) $('#cli-gen-apply-chr').disabled = false;
+  }
 });
 
 // ======================== Auth, RBAC, Personal Graph, Share & AI Chat ========================
 function showAuthScreen() {
+  stopPolling();
+  for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close();
+  cliRequest = null;
+  portPlanSession = null;
   resetAiChat();
   cliState.clear();
   workspaceCache.clear();
@@ -402,26 +465,33 @@ $('#auth-form')?.addEventListener('submit', async (event) => {
 });
 
 async function startAuthenticatedSession() {
-  if (authState.user?.role === 'monitor') {
-    workspaceScope = 'real';
-    uiMode = 'design';
-    document.body.classList.add('is-real-scope');
-    syncUiModeClasses();
-    for (const b of $('#workspace-switch').querySelectorAll('.mode-btn')) {
-      b.classList.toggle('is-active', b.dataset.wsScope === 'real');
-    }
+  const session = authState;
+  const monitoring = session.user?.role === 'monitor';
+  workspaceScope = monitoring ? 'real' : 'shared';
+  document.body.classList.toggle('is-real-scope', monitoring);
+  for (const b of $('#workspace-switch').querySelectorAll('.mode-btn')) {
+    b.classList.toggle('is-active', b.dataset.wsScope === workspaceScope);
   }
+  $('#bom-csv-download').href = `/api/design/bom?format=csv&scope=${workspaceScope}`;
+  currentGroupId = null;
+  selected = null;
+  nodeSelection.clear();
+  autoFit = true;
+  uiModeLockUntil = 0;
+  if (monitoring) {
+    uiMode = 'design';
+    syncUiModeClasses();
+  }
+  schedulePoll(1200);
   await Promise.all([
     refreshModels().catch(() => {}),
     refreshImages(false).catch(() => {}),
   ]);
+  if (authState !== session || !session.authenticated) return;
   const snap = await api('/api/lab');
+  if (authState !== session || !session.authenticated || snap.scope !== workspaceScope) return;
   hasLoaded = false;
   apply(snap);
-  if (!pollStarted) {
-    pollStarted = true;
-    window.setTimeout(poll, 1200);
-  }
 }
 
 // Workspace switch: shared vs personal vs real production network
@@ -432,6 +502,7 @@ $('#workspace-switch')?.addEventListener('click', async (event) => {
   if (nextScope === workspaceScope) return;
   version += 1;
   workspaceScope = nextScope;
+  resetAiChat();
   const reqScope = nextScope;
   document.body.classList.toggle('is-real-scope', workspaceScope === 'real');
   if (workspaceScope === 'real' && uiMode !== 'design') {
@@ -1112,6 +1183,9 @@ $('#clone-shared-btn')?.addEventListener('click', async () => {
   try {
     await api('/api/workspace/clone-from-shared', 'POST', {});
     workspaceScope = 'personal';
+    resetAiChat();
+    document.body.classList.remove('is-real-scope');
+    $('#bom-csv-download').href = '/api/design/bom?format=csv&scope=personal';
     for (const b of $('#workspace-switch').querySelectorAll('.mode-btn')) {
       b.classList.toggle('is-active', b.dataset.wsScope === 'personal');
     }
@@ -1164,7 +1238,7 @@ async function renderShareDialog() {
         const url = `${location.origin}/?share=${encodeURIComponent(s.token)}`;
         return `<tr>
           <td><strong>${escapeText(s.title)}</strong><br><small><code>${escapeText(url)}</code></small></td>
-          <td>${s.scope === 'personal' ? '👤 Личный' : '🌐 Общий'}</td>
+          <td>${s.scope === 'personal' ? '👤 Личный' : s.scope === 'real' ? '📡 Мониторинг' : '🌐 Общий'}</td>
           <td>${s.permission === 'comment' ? '💬 Просмотр + замечания' : '👁 Только просмотр'}</td>
           <td><button type="button" class="button light" data-share-comments="${escapeText(s.token)}">💬 ${s.openComments} / ${s.commentsCount}</button></td>
           <td>
@@ -1263,6 +1337,7 @@ async function startGuestShareMode() {
     const permTxt = view.share.permission === 'comment' ? 'Просмотр и замечания' : 'Только просмотр';
     $('#share-guest-info').textContent = `🔗 «${view.share.title}» · Автор: ${view.share.ownerName} · ${permTxt}`;
     $('#guest-comments-count').textContent = String((view.comments || []).length);
+    workspaceScope = view.lab.scope;
     apply(view.lab);
     status.textContent = 'Гостевой просмотр по ссылке';
   } catch (err) {
@@ -1415,14 +1490,23 @@ $('#ai-test-btn')?.addEventListener('click', async () => {
 function renderAiChatMessages() {
   const box = $('#ai-chat-messages');
   if (!aiChatHistory.length) {
-    box.innerHTML = '<p class="form-note">Задайте вопрос ИИ-инженеру. Он автоматически вызовет локальные MCP-инструменты (с учётом вашей роли).</p>';
+    const target = { shared: 'Общий стенд', personal: 'Мой граф · только чтение', real: 'Мониторинг · только чтение' }[workspaceScope];
+    box.innerHTML = `<p class="form-note">Выбран граф «${target}». ИИ использует доступные для вашей роли инструменты этого графа.</p>`;
     return;
   }
   box.innerHTML = aiChatHistory.map((m) => {
     const toolsHtml = m.toolCalls?.length
       ? `<div class="ai-tools-log">🔧 MCP: ${escapeText(m.toolCalls.map((t) => `${t.name}(${t.ok ? 'ok' : 'err'})`).join(', '))}</div>`
       : '';
-    return `<div class="ai-msg ${m.role}">${escapeText(m.content)}${toolsHtml}</div>`;
+    const p = m.proposal;
+    const review = p && p.scope === workspaceScope ? `<section class="ai-review">
+      <strong>Общий стенд · ${escapeText(p.target || p.tool)}</strong>
+      <p>Сейчас</p><pre>${escapeText(JSON.stringify(p.before, null, 2))}</pre>
+      <p>Предложено · ${escapeText(p.tool)}</p><pre>${escapeText(JSON.stringify(p.requested, null, 2))}</pre>
+      <div class="dialog-actions"><button type="button" class="button confirm" data-ai-apply="${escapeText(p.id)}">Применить</button>
+      <button type="button" class="button light" data-ai-cancel="${escapeText(p.id)}">Отклонить</button></div>
+    </section>` : '';
+    return `<div class="ai-msg ${m.role}">${escapeText(m.content)}${toolsHtml}${review}</div>`;
   }).join('');
   box.scrollTop = box.scrollHeight;
 }
@@ -1438,10 +1522,11 @@ async function sendAiPrompt(text) {
   $('#ai-chat-input').disabled = true;
   try {
     const res = await api('/api/ai/chat', 'POST', {
+      requestId: Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-'),
       messages: aiChatHistory.map((m) => ({ role: m.role, content: m.content })),
     }, 65000);
     if (aiChatRequest === request) {
-      aiChatHistory.push({ role: 'assistant', content: res.reply || '(пустой ответ)', toolCalls: res.toolCalls || [] });
+      aiChatHistory.push({ role: 'assistant', content: res.reply || '(пустой ответ)', toolCalls: res.toolCalls || [], proposal: res.proposal });
     }
   } catch (err) {
     if (aiChatRequest === request) {
@@ -1457,6 +1542,32 @@ async function sendAiPrompt(text) {
     }
   }
 }
+
+$('#ai-chat-messages')?.addEventListener('click', async (event) => {
+  const button = event.target.closest('[data-ai-apply], [data-ai-cancel]');
+  if (!button || workspaceScope !== 'shared' || !authState.authenticated) return;
+  const id = button.dataset.aiApply || button.dataset.aiCancel;
+  const entry = aiChatHistory.find((m) => m.proposal?.id === id);
+  if (!entry) return;
+  if (button.dataset.aiCancel) {
+    delete entry.proposal;
+    entry.content = 'Предложение отклонено.';
+    renderAiChatMessages();
+    return;
+  }
+  const session = authState;
+  for (const btn of button.closest('.ai-review').querySelectorAll('button')) btn.disabled = true;
+  try {
+    await api('/api/ai/confirm', 'POST', { id }, 20000);
+    delete entry.proposal;
+    entry.content = 'Изменение общего стенда применено.';
+    if (session === authState && workspaceScope === 'shared') await refreshLab();
+  } catch (err) {
+    if (session === authState) notify(err.message);
+  } finally {
+    if (session === authState) renderAiChatMessages();
+  }
+});
 
 $('#ai-chat-form')?.addEventListener('submit', (event) => {
   event.preventDefault();

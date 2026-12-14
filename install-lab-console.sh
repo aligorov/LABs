@@ -130,6 +130,13 @@ def main():
         print(f'  Адрес панели {bind} отсутствует на интерфейсах CT.')
 
     state_names = {'active': 'запущен', 'activating': 'запускается', 'inactive': 'остановлен', 'failed': 'ошибка'}
+    try:
+        manifest = json.loads(Path('/opt/mikrotik-lab-web/build.json').read_text())
+        print(f'  Версия приложения  {manifest["revision"][:12]}')
+        if manifest.get('gatewaySha256'):
+            print(f'  Gateway SHA-256    {manifest["gatewaySha256"][:12]}…')
+    except (KeyError, ValueError, TypeError, OSError):
+        pass
     print(f'  Сервис             {state_names.get(state, state or "статус недоступен")}')
     print(f'  Веб-панель         {panel}')
     print(f'  MCP Gateway        {gateway}')

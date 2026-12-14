@@ -1,4 +1,4 @@
-"""Physical production network topology, encrypted-at-rest device access profiles, and live port/SNMP/REST monitoring."""
+"""Physical production network topology, device access profiles, and live port/SNMP/REST monitoring."""
 
 import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -18,9 +18,11 @@ import urllib.request
 from auth_notify import AuthError
 from design_catalog import DESIGN_MODELS
 from design_engine import (
+    new_link,
     validate_design_link_fields,
     validate_design_node_fields,
 )
+from mcp_server import run_password_ssh
 from models_catalog import MIKROTIK_MODELS, VENDOR_MODELS
 from racks import detach_rack_nodes, is_rack, mutate_racks, preserve_rack_position, rack_inventory
 from real_discovery import (
@@ -220,6 +222,11 @@ class RealNetworkManager:
 
     def close(self):
         self._stop.set()
+        self._bg.join(timeout=10)
+
+    def _commit_graph(self, graph):
+        self.store.set('real_graph', graph)
+        self.graph = graph
 
     def _save_locked(self):
         self.store.set('real_graph', self.graph)
@@ -230,8 +237,7 @@ class RealNetworkManager:
                 return rack_inventory(self.graph)
             graph, selected = mutate_racks(self.graph, request)
             inventory = rack_inventory(graph)
-            self.store.set('real_graph', graph)
-            self.graph = graph
+            self._commit_graph(graph)
             return {**inventory, 'selectedRackId': selected, 'snapshot': self.snapshot()}
 
     @staticmethod
@@ -363,12 +369,13 @@ class RealNetworkManager:
     # ---------- CRUD ----------
     def add_node(self, data):
         with self.lock:
+            graph = self.get_graph()
             kind = data.get('kind', 'device')
             model_id = data.get('model')
             prof = MIKROTIK_MODELS.get(model_id) or VENDOR_MODELS.get(model_id) or DESIGN_MODELS.get(model_id)
             ports_cnt = max(1, min(54, int(data.get('ports') or (prof['ports'] if prof else 4))))
-            slot = int(self.graph.get('next_id', 1))
-            while any(n['id'] == slot for n in self.graph['nodes']):
+            slot = int(graph.get('next_id', 1))
+            while any(n['id'] == slot for n in graph['nodes']):
                 slot += 1
             name = str(data.get('name') or f'REAL-{slot}').strip()[:32]
             if not name:
@@ -406,9 +413,9 @@ class RealNetworkManager:
             for k, v in df.items():
                 if v is not None:
                     node[k] = v
-            self.graph['nodes'].append(node)
-            self.graph['next_id'] = slot + 1
-            self._save_locked()
+            graph['nodes'].append(node)
+            graph['next_id'] = slot + 1
+            self._commit_graph(graph)
         return self.snapshot()
 
     def edit_node(self, slot, data):
@@ -416,6 +423,8 @@ class RealNetworkManager:
             node = next((n for n in self.graph['nodes'] if n['id'] == slot), None)
             if not node:
                 raise AuthError('Устройство не найдено', 404)
+            before = node
+            node = dict(node)
             if 'name' in data and str(data['name']).strip():
                 node['name'] = str(data['name']).strip()[:32]
             if 'comment' in data:
@@ -442,7 +451,6 @@ class RealNetworkManager:
                     if data['realAccess'].get('snmpCommunity') in (None, '', '********') and old.get('snmpCommunity'):
                         acc['snmpCommunity'] = old['snmpCommunity']
                     node['realAccess'] = acc
-                self._clear_changed_target(slot, old, node.get('realAccess') or {})
             if 'realAlerts' in data:
                 if data['realAlerts'] is None:
                     node.pop('realAlerts', None)
@@ -457,28 +465,33 @@ class RealNetworkManager:
                     node.pop(k, None)
                 else:
                     node[k] = v
-            self._save_locked()
+            graph = {**self.graph, 'nodes': [node if n is before else n for n in self.graph['nodes']]}
+            self._commit_graph(graph)
+            if 'realAccess' in data:
+                self._clear_changed_target(slot, old, node.get('realAccess') or {})
         return self.snapshot()
 
     def move_nodes(self, positions):
         with self.lock:
-            by_id = {n['id']: n for n in self.graph['nodes']}
+            graph = self.get_graph()
+            by_id = {n['id']: n for n in graph['nodes']}
             for item in (positions or []):
                 nid = item.get('id')
                 if nid in by_id:
                     by_id[nid]['x'] = max(0, min(16384, int(item.get('x', 0))))
                     by_id[nid]['y'] = max(0, min(16384, int(item.get('y', 0))))
-            self._save_locked()
+            self._commit_graph(graph)
         return self.snapshot()
 
     def delete_nodes(self, ids):
         id_set = set(ids or [])
         with self.lock:
-            self.graph['nodes'] = [n for n in self.graph['nodes'] if n['id'] not in id_set]
-            self.graph['links'] = [l for l in self.graph['links'] if l['a'][0] not in id_set and l['b'][0] not in id_set]
+            graph = self.get_graph()
+            graph['nodes'] = [n for n in graph['nodes'] if n['id'] not in id_set]
+            graph['links'] = [l for l in graph['links'] if l['a'][0] not in id_set and l['b'][0] not in id_set]
+            self._commit_graph(graph)
             for sid in id_set:
                 self._clear_poll_state(sid)
-            self._save_locked()
         return self.snapshot()
 
     def _clear_poll_state(self, slot):
@@ -494,23 +507,19 @@ class RealNetworkManager:
 
     def add_link(self, data):
         with self.lock:
-            a, b = data.get('a'), data.get('b')
-            if not (isinstance(a, list) and isinstance(b, list) and len(a) == 2 and len(b) == 2) or a[0] == b[0]:
-                raise AuthError('Укажите два разных устройства и порта')
-            for l in self.graph['links']:
-                if l['a'] in (a, b) or l['b'] in (a, b):
-                    raise AuthError('Один из портов уже занят', 409)
-            self.graph['links'].append({'id': secrets.token_hex(6), 'a': a, 'b': b})
-            self._save_locked()
+            link = new_link(self.graph, data, AuthError)
+            graph = {**self.graph, 'links': [*self.graph['links'], link]}
+            self._commit_graph(graph)
         return self.snapshot()
 
     def edit_link(self, link_id, data):
         with self.lock:
-            link = next((l for l in self.graph['links'] if l['id'] == link_id), None)
+            graph = self.get_graph()
+            link = next((l for l in graph['links'] if l['id'] == link_id), None)
             if not link:
                 raise AuthError('Кабель не найден', 404)
             try:
-                upd = validate_design_link_fields(data)
+                upd = validate_design_link_fields(data, include_state=True)
             except ValueError as exc:
                 raise AuthError(str(exc)) from exc
             for k, v in upd.items():
@@ -518,17 +527,21 @@ class RealNetworkManager:
                     link.pop(k, None)
                 else:
                     link[k] = v
-            self._save_locked()
+            self._commit_graph(graph)
         return self.snapshot()
 
     def delete_link(self, link_id):
         with self.lock:
-            self.graph['links'] = [l for l in self.graph['links'] if l['id'] != link_id]
-            self._save_locked()
+            graph = self.get_graph()
+            graph['links'] = [l for l in graph['links'] if l['id'] != link_id]
+            if len(graph['links']) == len(self.graph['links']):
+                raise AuthError('Кабель не найден', 404)
+            self._commit_graph(graph)
         return self.snapshot()
 
     def add_note(self, data):
         with self.lock:
+            graph = self.get_graph()
             text = str(data.get('text') or '').strip()[:400]
             if not text:
                 raise AuthError('Введите текст заметки')
@@ -539,13 +552,14 @@ class RealNetworkManager:
                 'x': max(0, min(16384, int(data.get('x', 120)))),
                 'y': max(0, min(16384, int(data.get('y', 120)))),
             }
-            self.graph.setdefault('notes', []).append(note)
-            self._save_locked()
+            graph.setdefault('notes', []).append(note)
+            self._commit_graph(graph)
             return note, self.snapshot()
 
     def edit_note(self, nid, data):
         with self.lock:
-            note = next((n for n in self.graph.get('notes', []) if n['id'] == nid), None)
+            graph = self.get_graph()
+            note = next((n for n in graph.get('notes', []) if n['id'] == nid), None)
             if not note:
                 raise AuthError('Заметка не найдена', 404)
             if 'text' in data and str(data['text']).strip():
@@ -555,24 +569,27 @@ class RealNetworkManager:
             if 'x' in data and 'y' in data:
                 note['x'] = max(0, min(16384, int(data['x'])))
                 note['y'] = max(0, min(16384, int(data['y'])))
-            self._save_locked()
+            self._commit_graph(graph)
         return self.snapshot()
 
     def delete_note(self, nid):
         with self.lock:
-            self.graph['notes'] = [n for n in self.graph.get('notes', []) if n['id'] != nid]
-            self._save_locked()
+            graph = self.get_graph()
+            graph['notes'] = [n for n in graph.get('notes', []) if n['id'] != nid]
+            self._commit_graph(graph)
         return self.snapshot()
 
     def set_ui_mode(self, mode):
         with self.lock:
-            self.graph['uiMode'] = mode if mode in ('lab', 'design') else 'design'
-            self._save_locked()
+            graph = self.get_graph()
+            graph['uiMode'] = mode if mode in ('lab', 'design') else 'design'
+            self._commit_graph(graph)
         return self.snapshot()
 
     def edit_group(self, gid, data):
         with self.lock:
-            grp = next((g for g in self.graph.get('groups', []) if g['id'] == gid), None)
+            graph = self.get_graph()
+            grp = next((g for g in graph.get('groups', []) if g['id'] == gid), None)
             if not grp:
                 raise AuthError('Подкарта не найдена', 404)
             if 'name' in data and str(data['name']).strip():
@@ -586,28 +603,30 @@ class RealNetworkManager:
                 grp['y'] = max(0, min(16384, int(data['y'])))
             if 'expanded' in data:
                 grp['expanded'] = bool(data['expanded'])
-            self._save_locked()
+            self._commit_graph(graph)
         return self.snapshot()
 
     def delete_group(self, gid):
         with self.lock:
-            grp = next((g for g in self.graph.get('groups', []) if g['id'] == gid), None)
+            graph = self.get_graph()
+            grp = next((g for g in graph.get('groups', []) if g['id'] == gid), None)
             if not grp:
                 raise AuthError('Подкарта не найдена', 404)
             parent = grp.get('parentId')
-            self.graph['nodes'] = detach_rack_nodes(self.graph, gid)
-            self.graph['groups'] = [g for g in self.graph.get('groups', []) if g['id'] != gid]
-            for n in self.graph.get('nodes', []):
+            graph['nodes'] = detach_rack_nodes(graph, gid)
+            graph['groups'] = [g for g in graph.get('groups', []) if g['id'] != gid]
+            for n in graph.get('nodes', []):
                 if n.get('groupId') == gid:
                     if parent:
                         n['groupId'] = parent
                     else:
                         n.pop('groupId', None)
-            self._save_locked()
+            self._commit_graph(graph)
         return self.snapshot()
 
     def add_group(self, data):
         with self.lock:
+            graph = self.get_graph()
             name = str(data.get('name') or '').strip()[:48]
             if not name:
                 raise AuthError('Укажите название шкафа / узла связи')
@@ -619,13 +638,13 @@ class RealNetworkManager:
                 'y': max(0, min(16384, int(data.get('y', 200)))),
                 'kind': 'submap',
             }
-            self.graph.setdefault('groups', []).append(grp)
+            graph.setdefault('groups', []).append(grp)
             for nid in (data.get('nodeIds') or []):
-                for n in self.graph['nodes']:
+                for n in graph['nodes']:
                     if n['id'] == nid:
-                        n.update(preserve_rack_position(n, self.graph['groups']))
+                        n.update(preserve_rack_position(n, graph['groups']))
                         n['groupId'] = grp['id']
-            self._save_locked()
+            self._commit_graph(graph)
             return grp, self.snapshot()
 
     # ---------- Live Hardware Monitoring (MikroTik REST / SNMP v2c / TCP+ICMP) ----------
@@ -749,20 +768,19 @@ class RealNetworkManager:
     def _mikrotik_ssh(acc, cmd):
         pw = acc.get('password') or ''
         argv = [
-            'sshpass', '-e', 'ssh',
+            'ssh',
             '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
             '-o', 'PubkeyAuthentication=no', '-o', 'PreferredAuthentications=password',
             '-o', 'ConnectTimeout=4', '-p', str(int(acc.get('port') or 22)),
             f"{acc.get('username', 'admin')}@{acc['host']}", cmd,
         ]
-        env = {'PATH': '/usr/bin:/bin:/usr/local/bin', 'SSHPASS': pw}
         try:
-            res = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=8)
+            res = run_password_ssh(argv, pw, timeout=8)
         except FileNotFoundError as exc:
             raise RuntimeError('Пакет sshpass не установлен на сервере') from exc
         if res.returncode != 0:
-            raise RuntimeError((res.stderr or res.stdout).decode('utf-8', errors='replace').strip() or f'SSH code {res.returncode}')
-        return res.stdout.decode('utf-8', errors='replace')
+            raise RuntimeError((res.stderr or res.stdout).strip() or f'SSH code {res.returncode}')
+        return res.stdout
 
     @staticmethod
     def _parse_mem_pct(total_raw, free_raw):

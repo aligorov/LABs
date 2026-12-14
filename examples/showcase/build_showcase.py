@@ -8,28 +8,12 @@
       == trunk ==> ACCESS (CRS354 54п, VLAN 10/20/911/99, RSTP)
       -> CAP-1 (cAP-ax), HAP-1 (hAP-ax3), PC-STAFF, PC-SRV, PC-WIFI
 
-Usage:  python3 build_showcase.py http://LAB_HOST:8088 [--no-start]
+Usage:  python3 build_showcase.py http://LAB_HOST:8088 [--username admin] [--setup-admin] [--no-start]
 """
-import json
-import sys
-import time
-import urllib.error
-import urllib.request
-
-BASE = (sys.argv[1] if len(sys.argv) > 1 and sys.argv[1].startswith('http') else 'http://127.0.0.1:8088').rstrip('/')
-START = '--no-start' not in sys.argv
-
-
-def api(path, method='GET', body=None, timeout=60):
-    data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(BASE + path, data=data, method=method,
-                                 headers={'Content-Type': 'application/json'})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
-            return json.loads(raw) if raw else {}
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(f'{method} {path} -> HTTP {exc.code}: {exc.read().decode(errors="replace")}') from None
+if __package__:
+    from .lab_client import run
+else:
+    from lab_client import run
 
 
 def ros(lines):
@@ -185,43 +169,14 @@ PC_NET = {
 }
 
 
-def main():
-    lab = api('/api/lab')
-    if lab['nodes']:
-        sys.exit(f'Стенд не пуст ({len(lab["nodes"])} устройств). Очистите холст и запустите снова.')
-    ids = {}
-    for name, kind, model, ports, x, y, comment, script in NODES:
-        body = {'name': name, 'kind': kind, 'ports': ports, 'x': x, 'y': y, 'comment': comment}
-        if model:
-            body['model'] = model
-        snap = api('/api/nodes', 'POST', body)
-        ids[name] = next(n['id'] for n in snap['nodes'] if n['name'] == name)
-        if script:
-            api(f'/api/nodes/{ids[name]}/settings', 'PATCH', {'script': script})
-        if name in PC_NET:
-            api(f'/api/nodes/{ids[name]}/settings', 'PATCH', {'network': PC_NET[name]})
-        print(f'+ {name:9} slot {ids[name]:>3}  {model or kind}')
-    for a, pa, b, pb in LINKS:
-        api('/api/links', 'POST', {'a': [ids[a], pa], 'b': [ids[b], pb]})
-    print(f'+ {len(LINKS)} кабелей')
-    if not START:
-        return
-    for name, kind, *_ in NODES:
-        if kind in ('router', 'pc'):
-            api(f'/api/nodes/{ids[name]}/start', 'POST', {})
-    print('Запуск…')
-    deadline = time.monotonic() + 600
-    while time.monotonic() < deadline:
-        time.sleep(10)
-        nodes = api('/api/lab')['nodes']
-        pend = [n['name'] for n in nodes if n.get('kind', 'router') in ('router', 'pc') and n['status'] != 'running']
-        print(f'  ожидают: {pend or "—"}')
-        if not pend:
-            break
+def setup_wifi(api, ids):
     print('Разворачиваю CAPsMAN (Сквозной Wi-Fi) на CORE1…')
     api(f'/api/nodes/{ids["CORE1"]}/capsman', 'POST', {'action': 'preset_enterprise_wifi'}, timeout=120)
     api(f'/api/nodes/{ids["CORE1"]}/capsman', 'POST', {'action': 'set_capsman', 'interfaces': 'all'}, timeout=60)
-    print('Готово. Откройте', BASE)
+
+
+def main():
+    run(NODES, LINKS, PC_NET, after_start=setup_wifi)
 
 
 if __name__ == '__main__':

@@ -16,7 +16,7 @@ import urllib.request
 
 from auditor import run_failover_test, run_network_audit
 from capsman import apply_wifi_action, get_wifi_state
-from design_engine import build_design_bom, generate_node_cli, run_design_audit
+from design_engine import build_design_bom, generate_node_cli, is_switch, patch_routes, run_design_audit
 from lab_store import LabStore, legacy_json
 from rsc_adapt import adapt_rsc_for_chr
 
@@ -34,7 +34,7 @@ def run_password_ssh(command, password, timeout):
 TOOLS = [
     {
         'name': 'lab_topology',
-        'description': 'Get the full MikroTik Lab topology in AI-friendly format: devices, readable port-to-port wiring (e.g. CHR1:ether2 <-> CHR2:ether2), collapsed L2 broadcast domains across switches, NAT subnets, external ports, and optional live L3 addresses/routes/neighbors from running CHRs.',
+        'description': 'Get the full MikroTik Lab topology in AI-friendly format: devices, readable port-to-port wiring (e.g. CHR1:ether2 <-> CHR2:ether2), physical L2 segments before VLAN filtering, NAT subnets, external ports, and optional live L3 addresses/routes/neighbors from running CHRs.',
         'inputSchema': {
             'type': 'object',
             'properties': {
@@ -301,7 +301,7 @@ TOOLS = [
             'properties': {
                 'action': {'type': 'string', 'enum': ['add', 'update', 'delete', 'get_script', 'set_script']},
                 'node': {'type': ['string', 'integer'], 'description': 'Target node name or slot ID (required except for add)'},
-                'data': {'type': 'object', 'description': 'Fields: name, kind, model, ports, comment, x, y, mgmtIp, mgmtVlan, rackUnit, vlans ([{id,name,comment,subnet}]), portPlan, groupId, script'},
+                'data': {'type': 'object', 'description': 'Fields: name, kind, model, ports, comment, x, y, mgmtIp, mgmtVlan, vlans ([{id,name,comment,subnet}]), portPlan, patchPairs, groupId, script. Use lab_racks for physical placement.'},
             },
             'required': ['action'],
             'additionalProperties': False,
@@ -338,12 +338,38 @@ TOOLS = [
         },
     },
     {
-        'name': 'lab_sync_from_router',
-        'description': 'Sync live RouterOS VLANs, comments, and subnets from one or all running CHR routers directly into the NetForge Studio project UI (updates node.vlans so the VLAN filter dropdown and BOM reflect actual router configs). Optionally also saves exported .rsc to startup script.',
+        'name': 'lab_racks',
+        'description': 'List or edit shared racks. Mount moves a device, with automatic placement when rackUnit is omitted. Use rackHeight for desktop devices. Unmount keeps the device.',
         'inputSchema': {
             'type': 'object',
             'properties': {
-                'router': {'type': ['string', 'integer'], 'description': 'Optional router name or slot ID; omit to sync all running CHR routers'},
+                'action': {'type': 'string', 'enum': ['list', 'create', 'update', 'delete', 'mount', 'unmount']},
+                'rackId': {'type': 'string'},
+                'groupId': {'type': 'string', 'description': 'Existing submap to convert on create'},
+                'nodeId': {'type': 'integer'},
+                'name': {'type': 'string'},
+                'location': {'type': 'string'},
+                'comment': {'type': 'string'},
+                'rackUnits': {'type': 'integer', 'minimum': 1, 'maximum': 60},
+                'rackUnit': {'type': ['integer', 'null']},
+                'rackHeight': {'type': ['integer', 'null']},
+                'depthMm': {'type': ['integer', 'null']},
+                'powerBudgetW': {'type': ['number', 'null']},
+                'x': {'type': 'integer'},
+                'y': {'type': 'integer'},
+            },
+            'required': ['action'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'lab_sync_from_router',
+        'description': 'Merge VLANs, comments and subnets from CHR routers or their saved startup scripts. Missing entries and fields are preserved by default.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'router': {'type': ['string', 'integer'], 'description': 'Optional router name or slot ID; omit to sync all CHR routers'},
+                'replace_vlans': {'type': 'boolean', 'default': False, 'description': 'Remove missing VLANs only with a nonempty live result'},
                 'sync_script': {'type': 'boolean', 'default': False, 'description': 'Also export running /export config into node startup script'},
             },
             'additionalProperties': False,
@@ -371,6 +397,7 @@ TOOLS = [
                 'name': {'type': 'string', 'description': 'Snapshot name for save'},
                 'folder': {'type': 'string', 'default': ''},
                 'id': {'type': 'string', 'description': 'Snapshot ID for load'},
+                'allowLegacy': {'type': 'boolean', 'description': 'Confirm incomplete v1 archive after separate backup'},
             },
             'required': ['action'],
             'additionalProperties': False,
@@ -610,7 +637,7 @@ class McpServer:
             a, b = tuple(link['a']), tuple(link['b'])
             if not link.get('disabled'):
                 join(a, b)
-            up = (not link.get('disabled')) and by_id.get(a[0], {}).get('status') == 'running' and by_id.get(b[0], {}).get('status') == 'running'
+            up = link.get('linkUp', False)
             conn = {
                 'id': link['id'],
                 'from': ep_label(a),
@@ -630,7 +657,11 @@ class McpServer:
             if b[0] in wiring:
                 wiring[b[0]][port_label(by_id.get(b[0]), b[1])] = ep_label(a)
 
-        switches = {n['id'] for n in nodes if n.get('kind') == 'switch'}
+        switches = {n['id'] for n in nodes if is_switch(n)}
+        routes = patch_routes(nodes)
+        for a, b in routes.items():
+            if a < b:
+                join(a, b)
         for n in nodes:
             if n['id'] in switches and len(n['ports']) > 1:
                 first = (n['id'], n['ports'][0])
@@ -640,13 +671,13 @@ class McpServer:
         seen_domains = set()
         l2_domains = []
         for ep, members in components.items():
-            if ep[0] in switches:
+            if ep[0] in switches or ep in routes:
                 continue
-            endpoints = frozenset(m for m in members if m[0] not in switches)
+            endpoints = frozenset(m for m in members if m[0] not in switches and m not in routes)
             if not endpoints or endpoints in seen_domains:
                 continue
             seen_domains.add(endpoints)
-            domain_info = {'endpoints': sorted(ep_label(m) for m in endpoints)}
+            domain_info = {'endpoints': sorted(ep_label(m) for m in endpoints), 'vlanFilteringApplied': False}
             nat_nodes = [by_id[m[0]] for m in endpoints if by_id.get(m[0], {}).get('kind') == 'nat']
             if nat_nodes:
                 domain_info['nat'] = [{'name': nat['name'], 'subnet': nat.get('subnet'), 'gateway': nat.get('gateway')} for nat in nat_nodes]
@@ -777,8 +808,18 @@ class McpServer:
                     dhcp_by_gw.setdefault(gw, net)
         vlans_out = []
         seen = set()
+        in_vlan = False
         for line in cls._unfold_rsc(vlan_text).splitlines():
-            m_vid = re.search(r'vlan-id=(\d+)', line)
+            line = line.strip()
+            if line.startswith('/'):
+                prefix = re.match(r'^/interface(?:/|\s+)vlan(?:\s+|/|$)', line)
+                in_vlan = bool(prefix)
+                if not in_vlan:
+                    continue
+                line = line[prefix.end():].lstrip()
+            if not in_vlan or not re.match(r'^(add|set)\s', line):
+                continue
+            m_vid = re.search(r'\bvlan-id=(\d+)\b', line)
             if not m_vid:
                 continue
             vid = int(m_vid.group(1))
@@ -801,9 +842,11 @@ class McpServer:
         vlans_out.sort(key=lambda x: x['id'])
         return vlans_out
 
-    def _sync_router_to_ui(self, slot, sync_script=False):
-        node = self._resolve_node(slot, expected_kind='router')
-        vlans_out = None
+    def _sync_router_to_ui(self, slot, sync_script=False, replace_vlans=False):
+        with self.lab.lock:
+            node = self._resolve_node(slot, expected_kind='router')
+            original = self.lab.lookup(node['id'])
+        vlans_out = []
         source = 'script'
         patch = {}
         if node['status'] == 'running':
@@ -846,14 +889,23 @@ class McpServer:
                 if rsc.strip():
                     patch['script'] = rsc
         else:
-            raw_script = self.lab.lookup(node['id']).get('script', '')
+            raw_script = original.get('script', '')
             if raw_script.strip():
                 vlans_out = self._extract_vlans_from_text(raw_script, raw_script, raw_script)
-            else:
-                vlans_out = list(node.get('vlans') or [])
+            if not vlans_out:
                 source = 'cached'
-        patch['vlans'] = vlans_out
-        self.lab.edit_node(node['id'], patch)
+        with self.lab.lock:
+            if self.lab.lookup(node['id']) is not original:
+                raise McpError(-32000, 'Узел изменился во время синхронизации. Повторите запрос.')
+            if vlans_out:
+                previous = {v['id']: v for v in original.get('vlans', [])}
+                merged = {} if replace_vlans and source in ('rest', 'ssh') else previous.copy()
+                for vlan in vlans_out:
+                    vid = vlan['id']
+                    merged[vid] = {**previous.get(vid, {}), **vlan}
+                patch['vlans'] = [merged[key] for key in sorted(merged)]
+            if patch:
+                self.lab.edit_node(node['id'], patch)
         return {'router': node['name'], 'slot': node['id'], 'source': source, 'vlans_synced': len(vlans_out), 'script_synced': bool(patch.get('script'))}
 
     def _router_auth(self, router_ref):
@@ -1090,8 +1142,11 @@ class McpServer:
                 act = args.get('action')
                 data = args.get('data') or {}
                 if act == 'add':
-                    self.lab.add_node(data)
-                    return self._text_result({'ok': True, 'action': 'add', 'nodes_count': len(self.lab.graph['nodes'])})
+                    with self.lab.lock:
+                        self.lab.add_node(data)
+                        added = self.lab.graph['nodes'][-1]
+                        return self._text_result({'ok': True, 'action': 'add', 'slot': added['id'],
+                                                  'name': added['name'], 'nodes_count': len(self.lab.graph['nodes'])})
                 node = self._resolve_node(args.get('node'))
                 slot = node['id']
                 if act == 'delete':
@@ -1100,7 +1155,9 @@ class McpServer:
                 if act == 'get_script':
                     return self._text_result({'slot': slot, 'name': node['name'], 'script': self.lab.lookup(slot).get('script', '')})
                 if act == 'set_script':
-                    self.lab.edit_node(slot, {'script': str(data.get('script') or '')})
+                    if not isinstance(data.get('script'), str):
+                        raise McpError(-32602, 'Укажите текст скрипта')
+                    self.lab.edit_node(slot, {'script': data['script']})
                     return self._text_result({'ok': True, 'slot': slot, 'name': node['name']})
                 if act == 'update':
                     self.lab.edit_node(slot, data)
@@ -1113,14 +1170,12 @@ class McpServer:
                 if act == 'add':
                     ep_a = args.get('a') or {}
                     ep_b = args.get('b') or {}
-                    na = self._resolve_node(ep_a.get('node'))
-                    nb = self._resolve_node(ep_b.get('node'))
-                    pa = self._resolve_port_num(na, ep_a.get('port'))
-                    pb = self._resolve_port_num(nb, ep_b.get('port'))
-                    self.lab.update_link({'a': [na['id'], pa], 'b': [nb['id'], pb]})
-                    created_link = self.lab.graph['links'][-1]
-                    if data:
-                        self.lab.update_link_meta(created_link['id'], data)
+                    with self.lab.lock:
+                        na = self._resolve_node(ep_a.get('node'))
+                        nb = self._resolve_node(ep_b.get('node'))
+                        pa = self._resolve_port_num(na, ep_a.get('port'))
+                        pb = self._resolve_port_num(nb, ep_b.get('port'))
+                        created_link = self.lab.update_link({**data, 'a': [na['id'], pa], 'b': [nb['id'], pb]})
                     return self._text_result({'ok': True, 'link': created_link})
                 lid = str(args.get('link_id') or '').strip()
                 if not lid:
@@ -1129,13 +1184,14 @@ class McpServer:
                     self.lab.update_link(lid, delete=True)
                     return self._text_result({'ok': True, 'deleted': lid})
                 if act == 'update':
-                    if 'disabled' in data:
-                        self.lab.update_link_state(lid, {'disabled': bool(data['disabled'])})
-                    meta_fields = {k: v for k, v in data.items() if k != 'disabled'}
-                    if meta_fields:
-                        self.lab.update_link_meta(lid, meta_fields)
-                    return self._text_result({'ok': True, 'link_id': lid})
+                    link = self.lab.update_link_meta(lid, data, include_state=True)
+                    return self._text_result({'ok': True, 'link_id': lid, 'link': link})
                 raise McpError(-32602, f'Unsupported action: {act}')
+
+            if name == 'lab_racks':
+                inventory = self.lab.rack_view(None if args.get('action') == 'list' else args)
+                inventory.pop('snapshot', None)
+                return self._text_result(inventory)
 
             if name == 'lab_manage_groups_notes':
                 act = args.get('action')
@@ -1162,15 +1218,16 @@ class McpServer:
                 raise McpError(-32602, f'Unsupported action: {act}')
 
             if name == 'lab_sync_from_router':
-                sync_scr = bool(args.get('sync_script', False))
+                sync_scr = args.get('sync_script') is True
+                replace = args.get('replace_vlans') is True
                 if args.get('router') is not None:
-                    res = self._sync_router_to_ui(args['router'], sync_script=sync_scr)
+                    res = self._sync_router_to_ui(args['router'], sync_script=sync_scr, replace_vlans=replace)
                     return self._text_result({'synced': [res]})
                 synced = []
                 for nd in self.lab.snapshot(include_scripts=False)['nodes']:
                     if nd.get('kind', 'router') == 'router':
                         try:
-                            synced.append(self._sync_router_to_ui(nd['id'], sync_script=sync_scr))
+                            synced.append(self._sync_router_to_ui(nd['id'], sync_script=sync_scr, replace_vlans=replace))
                         except Exception as exc:
                             synced.append({'router': nd['name'], 'slot': nd['id'], 'error': str(exc)})
                 return self._text_result({'synced': synced})
@@ -1186,7 +1243,7 @@ class McpServer:
                 if act == 'save':
                     return self._text_result(self.lab.save_configuration(args.get('name'), args.get('folder', '')))
                 if act == 'load':
-                    self.lab.load_configuration(args.get('id'), args.get('folder', ''))
+                    self.lab.load_configuration(args.get('id'), args.get('folder', ''), allow_legacy=args.get('allowLegacy') is True)
                     return self._text_result({'ok': True, 'loaded': args.get('id')})
                 raise McpError(-32602, f'Unsupported action: {act}')
 

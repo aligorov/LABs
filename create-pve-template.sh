@@ -117,6 +117,16 @@ git -C "$checkout" fetch --depth 1 https://github.com/aligorov/LABs.git "$1"
 git -C "$checkout" checkout --quiet --detach FETCH_HEAD
 printf 'MikroTik Lab commit: %s\n' "$(git -C "$checkout" rev-parse HEAD)"
 bash "$checkout/install.sh" --bind 127.0.0.1 --port "$2" --topology empty
+python3 -B - "$(git -C "$checkout" rev-parse HEAD)" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+app = Path('/opt/mikrotik-lab-web')
+build = json.loads((app / 'build.json').read_bytes())
+if build.get('revision') != sys.argv[1]:
+    raise SystemExit('Установленная ревизия не соответствует выбранному коммиту')
+if build.get('gatewaySha256') != hashlib.sha256((app / 'bin/mikrotik-mcp-gateway').read_bytes()).hexdigest():
+    raise SystemExit('Не совпала контрольная сумма Gateway')
+PY
 if [[ -f "$checkout/install-lab-console.sh" ]]; then
   bash "$checkout/install-lab-console.sh" --install-only
 fi
@@ -190,6 +200,12 @@ if 'setupRequired' in health:
     setup = api('/api/auth/setup', {'username': 'template-check', 'password': secrets.token_urlsafe(32)})
     csrf = setup['csrfToken']
 
+with open('/opt/mikrotik-lab-web/build.json') as version:
+    build = json.load(version)
+if health.get('revision') != build['revision']:
+    raise SystemExit('Веб-панель запущена из другой версии приложения')
+if 'racks' not in api('/api/design/racks') or 'nodes' not in api('/api/lab?scope=real'):
+    raise SystemExit('Не прошла проверка стоек и мониторинга')
 models = api('/api/models')
 for _ in range(60):
     try:

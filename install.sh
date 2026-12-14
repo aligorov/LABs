@@ -217,12 +217,10 @@ if [[ -f "$SRC_DIR/bin/mikrotik-mcp-gateway-linux-amd64" ]]; then
   install -m 755 "$SRC_DIR/bin/mikrotik-mcp-gateway-linux-amd64" "$GW_BIN"
 elif [[ "$(uname -m)" == "x86_64" ]]; then
   GW_ASSET="mikrotik-mcp-gateway-linux-amd64"
-  RELEASE_API="https://api.github.com/repos/$REPO/releases/latest"
-  if curl -fsSL --max-time 20 "$RELEASE_API" -o "$TMP_DIR/release.json" &&
-    GW_DIGEST="$(python3 -c 'import json, sys; print(next((a.get("digest") for a in json.load(open(sys.argv[1]))["assets"] if a["name"] == sys.argv[2]), ""))' "$TMP_DIR/release.json" "$GW_ASSET")" &&
-    [[ "$GW_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] &&
-    curl -fsSL --max-time 60 "https://github.com/$REPO/releases/latest/download/$GW_ASSET" -o "$TMP_DIR/gateway" &&
-    printf '%s  %s\n' "${GW_DIGEST#sha256:}" "$TMP_DIR/gateway" | sha256sum --check --status; then
+  GW_TAG="v1.1.0"
+  GW_DIGEST="4e6678f63f114aba094b9069917cefe0edb5a5e11b30fc7e2209a6d73a3c28e3"
+  if curl -fsSL --max-time 60 "https://github.com/$REPO/releases/download/$GW_TAG/$GW_ASSET" -o "$TMP_DIR/gateway" &&
+    printf '%s  %s\n' "$GW_DIGEST" "$TMP_DIR/gateway" | sha256sum --check --status; then
     install -m 755 "$TMP_DIR/gateway" "$GW_BIN"
   elif [[ -x "$INSTALL_DIR/bin/mikrotik-mcp-gateway" ]]; then
     install -m 755 "$INSTALL_DIR/bin/mikrotik-mcp-gateway" "$GW_BIN"
@@ -232,9 +230,42 @@ elif [[ "$(uname -m)" == "x86_64" ]]; then
   fi
 fi
 
+REVISION=""
+if [[ -d "$SRC_DIR/.git" || -f "$SRC_DIR/.git" ]] && command -v git >/dev/null; then
+  if git -C "$SRC_DIR" diff --quiet HEAD --; then
+    REVISION="$(git -C "$SRC_DIR" rev-parse HEAD)"
+  fi
+elif [[ -f "$TMP_DIR/labs.tar.gz" ]]; then
+  REVISION="$(python3 -B -c 'import tarfile, sys
+with tarfile.open(sys.argv[1]) as tar:
+    print(tar.pax_headers.get("comment", ""))' "$TMP_DIR/labs.tar.gz")"
+fi
+python3 -B - "$RELEASE" "$REVISION" <<'PY'
+import hashlib, json, re, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+gateway = root / 'bin/mikrotik-mcp-gateway'
+files = [*root.glob('*.py'), *root.glob('ui/**/*'), *root.glob('examples/**/*'), root / 'topology.json']
+tree = hashlib.sha256()
+for file in sorted(files):
+    if file.is_file() and '__pycache__' not in file.parts:
+        tree.update(file.relative_to(root).as_posix().encode() + b'\0' + hashlib.sha256(file.read_bytes()).digest())
+revision = sys.argv[2] if re.fullmatch('[a-f0-9]{40}', sys.argv[2]) else 'tree-' + tree.hexdigest()
+(root / 'build.json').write_text(json.dumps({
+    'revision': revision, 'gatewaySha256': hashlib.sha256(gateway.read_bytes()).hexdigest() if gateway.is_file() else None,
+}))
+PY
+
 chown -R root:root "$RELEASE"
 chmod 755 "$RELEASE" "$RELEASE/start-web.sh"
 install -d -m 700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$DATA_DIR"
+log "Checking existing RouterOS templates and topology..."
+python3 -B "$RELEASE/template_store.py" --state "$DATA_DIR" --previous "$INSTALL_DIR" --preset "$TOPOLOGY_PRESET"
+if [[ -d "$RELEASE/configs" ]]; then
+  chown -R root:"$(id -gn "$SERVICE_USER")" "$RELEASE/configs"
+  chmod 750 "$RELEASE/configs"
+  find "$RELEASE/configs" -type f -exec chmod 640 {} +
+fi
 DEFAULT_BIND="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1; i<NF; i++) if ($i=="src") {print $(i+1); exit}}' || true)"
 if [[ -z "$DEFAULT_BIND" ]]; then
   DEFAULT_BIND="127.0.0.1"
@@ -325,7 +356,10 @@ cat <<EOF
   Каталог:     ${INSTALL_DIR}
   Данные ВМ:   ${DATA_DIR}
   Сервис:      systemctl status mikrotik-lab-web.service
-  Сброс адм.:  runuser -u ${SERVICE_USER} -- python3 ${INSTALL_DIR}/lab.py --state "${DATA_DIR}" --reset-admin admin NEWPASS
+  Восстановление администратора при остановленном сервисе:
+    systemctl stop $UNIT
+    runuser -u ${SERVICE_USER} -- python3 ${INSTALL_DIR}/lab.py --state "${DATA_DIR}" --reset-admin admin
+    systemctl start $UNIT
   Логи:        journalctl -u mikrotik-lab-web.service -f
 ============================================================
 EOF

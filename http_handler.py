@@ -51,6 +51,13 @@ class Handler(BaseHTTPRequestHandler):
     def json_reply(self, data, status=200, extra_headers=None):
         self.reply(json.dumps(data, ensure_ascii=False).encode(), 'application/json; charset=utf-8', status, extra_headers=extra_headers)
 
+    @staticmethod
+    def _generate_config(graph, slot):
+        try:
+            return generate_node_cli(graph, slot)
+        except ValueError as exc:
+            raise RequestError(str(exc), 404) from exc
+
     def _session_cookie_header(self, sid, clear=False):
         jar = http.cookies.SimpleCookie()
         jar['nf_session'] = '' if clear else sid
@@ -92,7 +99,7 @@ class Handler(BaseHTTPRequestHandler):
                 return 'operator'
             return 'viewer'
         # Mutating endpoints
-        if path in ('/api/ai/chat', '/api/auth/password', '/api/auth/token', '/api/workspace/clone-from-shared', '/api/real/clone-to-personal') or path.startswith('/api/shares'):
+        if path in ('/api/ai/chat', '/api/ai/confirm', '/api/auth/password', '/api/auth/token', '/api/workspace/clone-from-shared', '/api/real/clone-to-personal') or path.startswith('/api/shares'):
             return 'viewer'
         if path in ('/api/real/poll', '/api/real/cli', '/api/real/scan', '/api/real/snmp-inspect'):
             return 'monitor'
@@ -157,6 +164,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise RequestError('Выберите ZIP-архив конфигурации', 415)
                 with lab.lock:
                     lab.require_stopped()
+                    expected_graph = lab.graph
                 try:
                     remaining = int(self.headers.get('Content-Length', '0'))
                 except ValueError:
@@ -172,8 +180,9 @@ class Handler(BaseHTTPRequestHandler):
                         file.write(block)
                         remaining -= len(block)
                     file.seek(0)
-                    lab.restore(file)
-                self.json_reply(lab.snapshot())
+                    lab.restore(file, allow_legacy=self.headers.get('X-Allow-Legacy-Archive') == '1',
+                                expected_graph=expected_graph)
+                self.json_reply(lab.snapshot(include_scripts=False))
                 return
         if path == '/api/configurations':
             if method == 'GET':
@@ -210,9 +219,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_reply(update)
                 return
             if method == 'POST' and load:
-                self.read_json()
-                lab.load_configuration(identifier, folder)
-                self.json_reply(lab.snapshot())
+                options = self.read_json()
+                lab.load_configuration(identifier, folder, allow_legacy=options.get('allowLegacy') is True)
+                self.json_reply(lab.snapshot(include_scripts=False))
                 return
             if method == 'DELETE' and not load:
                 self.read_json()
@@ -270,7 +279,8 @@ class Handler(BaseHTTPRequestHandler):
         img_match = re.fullmatch(r'/api/images/([A-Za-z0-9._-]+)', path)
         if img_match and method == 'DELETE':
             self.read_json()
-            lab.images.delete_image(img_match[1], used_images=lab.used_images())
+            with lab.lock:
+                lab.images.delete_image(img_match[1], used_images=lab.used_images())
             self.json_reply(lab.images.list_state(used_images=lab.used_images()))
             return
         raise RequestError('Операция с прошивками не найдена', 404)
@@ -295,14 +305,14 @@ class Handler(BaseHTTPRequestHandler):
             raise RequestError('Операция MCP не найдена', 404)
 
         cfg = lab.mcp.get_config()
-        gw_tools = lab.gateway.list_tools() if lab.gateway.ready else []
+        gw_tools = lab.gateway.list_tools() if lab.gateway.is_ready() else []
         self.json_reply({
             'enabled': cfg['enabled'],
             'require_auth': cfg['require_auth'],
             **({'token': cfg['token']} if current_user['role'] == 'admin' else {}),
-            'gatewayReady': lab.gateway.ready,
+            'gatewayReady': lab.gateway.is_ready(),
             'gatewayToolsCount': len(gw_tools),
-            'gatewayDashboardUrl': '/gateway/dashboard' if lab.gateway.ready else None,
+            'gatewayDashboardUrl': '/gateway/dashboard' if lab.gateway.is_ready() else None,
         })
 
     def mcp_protocol_request(self, lab, path, method):
@@ -436,14 +446,18 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(file.read_bytes(), mimetypes.guess_type(file)[0])
                 return
             if method == 'GET' and path == '/api/health':
-                self.json_reply({'ok': True, 'setupRequired': not lab.auth.has_users(), 'gatewayReady': lab.gateway.ready})
+                health = {'ok': True, 'setupRequired': not lab.auth.has_users(), 'gatewayReady': lab.gateway.is_ready()}
+                if lab.build.get('revision'):
+                    health['revision'] = lab.build['revision']
+                    health['gatewaySha256'] = lab.build.get('gatewaySha256')
+                self.json_reply(health)
                 return
             # Public guest share link endpoints (no login required)
             share_m = re.fullmatch(r'/api/share/([A-Za-z0-9_-]{8,64})(?:/(comments))?', path)
             if share_m:
                 stoken = share_m[1]
                 if method == 'GET' and share_m[2] is None:
-                    self.json_reply(lab.ws.get_shared_view(stoken, lab.graph, real_mgr=lab.real))
+                    self.json_reply(lab.ws.get_shared_view(stoken, lab.guest_graph, real_mgr=lab.real))
                     return
                 if method == 'POST' and share_m[2] == 'comments':
                     data = self.read_json()
@@ -454,7 +468,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/models' and method == 'GET' and parse_qs(urlsplit(self.path).query).get('share'):
                 # Allow guest share view to load hardware specs catalog
                 stoken = parse_qs(urlsplit(self.path).query)['share'][0]
-                lab.ws.get_shared_view(stoken, lab.graph, real_mgr=lab.real)
+                lab.ws.get_shared_view(stoken, lab.guest_graph, real_mgr=lab.real)
                 self.json_reply({
                     'models': list(MIKROTIK_MODELS.values()),
                     'vendorModels': list(VENDOR_MODELS.values()),
@@ -526,6 +540,9 @@ class Handler(BaseHTTPRequestHandler):
                 current_user = user
             else:
                 current_user = self._check_auth(lab, path, method)
+            if scope != 'shared' and (path in ('/api/lab/archive', '/api/configurations')
+                                      or path.startswith('/api/configurations/')):
+                raise AuthError('Архивы и проекты доступны только в «Общем» стенде.', 403)
 
             if path == '/api/design/racks':
                 if method not in ('GET', 'POST'):
@@ -647,7 +664,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 rgen = re.fullmatch(r'/api/nodes/(\d+)/generate-config', path)
                 if method == 'GET' and rgen:
-                    self.json_reply(generate_node_cli(lab.real.get_graph(), int(rgen[1])))
+                    self.json_reply(self._generate_config(lab.real.get_graph(), int(rgen[1])))
                     return
                 if method == 'POST' and path == '/api/nodes':
                     self.json_reply(lab.real.add_node(self.read_json()))
@@ -728,7 +745,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 pgen = re.fullmatch(r'/api/nodes/(\d+)/generate-config', path)
                 if method == 'GET' and pgen:
-                    self.json_reply(generate_node_cli(lab.ws.get_user_graph(uid), int(pgen[1])))
+                    self.json_reply(self._generate_config(lab.ws.get_user_graph(uid), int(pgen[1])))
                     return
                 if method == 'PATCH' and path == '/api/lab/mode':
                     data = self.read_json()
@@ -854,10 +871,22 @@ class Handler(BaseHTTPRequestHandler):
                 self.read_json(allow_empty=True)
                 self.json_reply(lab.ai.test_connection())
                 return
+            if path == '/api/ai/confirm' and method == 'POST':
+                token = self.read_json().get('id')
+                try:
+                    result = lab.ai.confirm(token, current_user, scope)
+                except AuthError:
+                    lab.auth.record_audit(current_user['username'], 'ai_change', scope, ip=ip, ok=False)
+                    raise
+                if not result['duplicate']:
+                    lab.auth.record_audit(current_user['username'], 'ai_change', f"{scope} {result['tool']}", ip=ip)
+                self.json_reply(result)
+                return
             if path == '/api/ai/chat' and method == 'POST':
                 data = self.read_json(limit=256 * 1024)
                 try:
-                    res = lab.ai.chat(data.get('messages'), user_role=current_user['role'])
+                    res = lab.ai.chat(data.get('messages'), user_role=current_user['role'],
+                                      scope=scope, user_id=current_user['id'], request_id=data.get('requestId'))
                 except RuntimeError as exc:
                     self.json_reply({'error': str(exc)}, 502)
                     return
@@ -902,7 +931,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 scr_match = re.fullmatch(r'/api/nodes/(\d+)/script', path)
                 if scr_match:
-                    self.json_reply({'script': lab.lookup(int(scr_match[1])).get('script', '')})
+                    self.json_reply(lab.script_state(int(scr_match[1])))
                     return
                 if path == '/api/lab/audit':
                     self.json_reply(run_network_audit(lab))
@@ -922,10 +951,11 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 gen_match = re.fullmatch(r'/api/nodes/(\d+)/generate-config', path)
                 if gen_match:
-                    try:
-                        res = generate_node_cli(lab.graph, int(gen_match[1]))
-                    except ValueError as exc:
-                        raise RequestError(str(exc), 404) from exc
+                    with lab.lock:
+                        slot = int(gen_match[1])
+                        res = self._generate_config(lab.graph, slot)
+                        if lab.lookup(slot).get('kind', 'router') == 'router':
+                            res['scriptRevision'] = lab.script_state(slot)['revision']
                     self.json_reply(res)
                     return
                 if path == '/api/lab/diff':

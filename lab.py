@@ -1,8 +1,13 @@
 """Run and connect virtual MikroTik RouterOS CHR & multi-vendor QEMU nodes in a web topology."""
 
 import argparse
+import base64
+import binascii
+import errno
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
+from getpass import getpass
+import hashlib
 from http.server import ThreadingHTTPServer
 import ipaddress
 import json
@@ -15,12 +20,13 @@ import shutil
 import signal
 import socket
 import sqlite3
+import ssl
 import subprocess
 import tempfile
 import threading
 import time
 import unicodedata
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 from ai_agent import AiAssistant
 from archive_store import (
@@ -28,6 +34,7 @@ from archive_store import (
     MAX_GRAPH,
     RESTORE,
     ArchiveError,
+    LegacyArchive,
     configuration_name,
     create_archive,
     describe,
@@ -50,7 +57,8 @@ from config_export import (
     manage_node_snapshot,
 )
 from design_catalog import DESIGN_MODELS
-from design_engine import resolve_model_profile, validate_design_link_fields, validate_design_node_fields
+from design_engine import (generate_node_cli, is_switch, new_link, patch_routes, resolve_model_profile,
+                           validate_design_link_fields, validate_design_node_fields, wired_endpoints)
 from fabric import PC_NETWORK, Fabric, TestPc
 from gateway_bridge import GatewayBridge
 from graph_schema import (
@@ -93,7 +101,9 @@ from models_catalog import MIKROTIK_MODELS, VENDOR_MODELS
 from racks import detach_rack_nodes, is_rack, mutate_racks, preserve_rack_position, rack_inventory
 from real_network import RealNetworkManager
 from routeros import RouterConsole, qmp
+from runtime_store import commit_disks, recover_disks
 from serial_console import SerialSession
+from template_store import KEY as TEMPLATE_KEY, TEMPLATE_NAME, import_templates
 from workspaces_share import WorkspaceShareManager
 
 
@@ -111,16 +121,20 @@ class Lab:
         try:
             fcntl.flock(self.instance, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
+            self.instance.close()
             raise RuntimeError('This lab state is already open by another server') from exc
 
         self.store = LabStore(state)
+        self.build = legacy_json(ASSET / 'build.json', {})
         recover_restore(state, self.store.get('restore_id'))
         self.runtime.mkdir(mode=0o700, exist_ok=True)
+        recover_disks(state, self.store.get('disk_commit'))
         self.catalog = state / 'configurations'
         self.catalog.mkdir(mode=0o700, exist_ok=True)
         self.catalog_lock = threading.Lock()
         self.lock = threading.RLock()
         self.image_lock = threading.Lock()
+        self.templates = import_templates(self.store, ASSET / 'configs')
         self.images = ImageManager(state, image, store=self.store)
         self.gateway = GatewayBridge(ASSET, state, store=self.store)
         self.notifier = NotificationManager(self.store)
@@ -140,7 +154,7 @@ class Lab:
                 return legacy
             if preset == 'enterprise':
                 seed = ASSET / 'examples/enterprise-21-topology.json'
-                return archive_graph(json.loads(seed.read_text(encoding='utf-8')))
+                return archive_graph(json.loads(seed.read_text(encoding='utf-8')), self.templates)
             return json.loads((ASSET / 'topology.json').read_text(encoding='utf-8'))
 
         self.graph = self.store.seed('topology', initial_topology)
@@ -177,24 +191,19 @@ class Lab:
                 'delayMs': link.get('delayMs', 0),
                 'jitterMs': link.get('jitterMs', 0),
                 'lossPct': link.get('lossPct', 0.0),
+                'vlans': link.get('vlans'),
             }
-            for link in self.graph['links'] if not link.get('disabled')
+            for link in self.graph['links']
         }
-        switches = {}
-        switch_port_plans = {}
-        for node in self.graph['nodes']:
-            kind = node.get('kind')
-            if kind == 'switch':
-                switches[node['id']] = node['ports']
-            elif kind == 'device':
-                role = (resolve_model_profile(node).get('hardware') or {}).get('role')
-                if role in ('switch', 'patch-panel'):
-                    switches[node['id']] = node['ports']
-                    for p_str, p_entry in (node.get('portPlan') or {}).items():
-                        if str(p_str).isdigit():
-                            switch_port_plans[(node['id'], int(p_str))] = p_entry
+        switches = {n['id']: n['ports'] for n in self.graph['nodes'] if is_switch(n)}
+        switch_port_plans = {
+            (n['id'], int(port)): plan
+            for n in self.graph['nodes'] if n['id'] in switches
+            for port, plan in (n.get('portPlan') or {}).items()
+        }
         clouds = {node['id']: self.path(node['id'], 'qmp') for node in self.graph['nodes'] if node.get('kind') == 'nat'}
-        self.fabric.call(self.fabric.patch(links, switches, clouds, link_meta=link_meta, switch_port_plans=switch_port_plans))
+        self.fabric.call(self.fabric.patch(links, switches, clouds, link_meta=link_meta,
+                                           switch_port_plans=switch_port_plans, routes=patch_routes(self.graph['nodes'])))
 
     def set_ui_mode(self, mode):
         if mode not in ('lab', 'design'):
@@ -202,13 +211,13 @@ class Lab:
         with self.lock:
             self.commit({**self.graph, 'uiMode': mode})
 
-    def update_link_meta(self, link_id, data):
+    def update_link_meta(self, link_id, data, *, include_state=False):
         with self.lock:
             links = self.graph['links']
             found = False
             new_links = []
             try:
-                updates = validate_design_link_fields(data)
+                updates = validate_design_link_fields(data, include_state=include_state)
             except ValueError as exc:
                 raise RequestError(str(exc)) from exc
             for link in links:
@@ -226,6 +235,10 @@ class Lab:
             if not found:
                 raise RequestError('Соединение не найдено', 404)
             self.commit({**self.graph, 'links': new_links})
+            if 'disabled' in updates or 'vlans' in updates:
+                self.patch_fabric()
+                self.wake_carrier.set()
+            return updated
 
     def update_link_state(self, link_id, data):
         with self.lock:
@@ -292,13 +305,9 @@ class Lab:
                     if run.process and run.process.poll() is None and not run.cancelled.is_set()
                 }
                 nat = self.fabric.call(self.fabric.nat_status())
-                attached = slots | {node['id'] for node in self.graph['nodes'] if node.get('kind') in ('switch', 'device')}
+                attached = slots | {node['id'] for node in self.graph['nodes'] if is_switch(node)}
                 attached.update(slot for slot, status in nat.items() if status == 'running')
-                wired = {
-                    tuple(endpoint) for link in self.graph['links']
-                    if not link.get('disabled') and link['a'][0] in attached and link['b'][0] in attached
-                    for endpoint in (link['a'], link['b'])
-                }
+                wired = wired_endpoints(self.graph['nodes'], self.graph['links'], attached)
                 desired = {
                     (node['id'], port): (node['id'], port) in wired
                     for node in self.graph['nodes'] if node['id'] in slots and node.get('kind', 'router') in ('router', 'qemu')
@@ -323,9 +332,24 @@ class Lab:
     def path(self, slot, kind):
         return self.runtime / f'{slot}.{kind}'
 
-    def commit(self, graph):
-        self.store.set('topology', graph)
+    def commit(self, graph, *, retire_slots=()):
+        if retire_slots:
+            commit_disks(self.state, self.store, graph, retire_slots)
+        else:
+            self.store.set('topology', graph)
         self.graph = graph
+
+    def allocate_slots(self, count):
+        """Prefer fresh IDs, then recycle free slots after the high-water mark."""
+        start = self.graph['next_id']
+        used = {node['id'] for node in self.graph['nodes']} | set(self.runs)
+        if count < 0 or len(self.graph['nodes']) + count > MAX_DEVICES:
+            raise RequestError('Достигнут предел размера этого стенда')
+        candidates = [*range(start, MAX_SLOTS + 1), *range(1, start)]
+        slots = [slot for slot in candidates if slot not in used][:count]
+        if len(slots) != count:
+            raise RequestError('Недостаточно свободных слотов', 409)
+        return slots, max(start, max(slots, default=0) + 1)
 
     def rack_view(self, request=None):
         with self.lock:
@@ -351,12 +375,12 @@ class Lab:
 
     def require_stopped(self):
         if self.children or any(run.status not in ('stopped', 'error') for run in self.runs.values()):
-            raise RequestError('Остановите все CHR и тестовые ПК перед сохранением или загрузкой стенда', 409)
+            raise RequestError('Остановите CHR, виртуальные машины и тестовые ПК перед сохранением или загрузкой стенда', 409)
 
     def archive(self, destination, name):
         with self.lock:
             self.require_stopped()
-            return create_archive(destination, self.graph, self.runtime, name)
+            return create_archive(destination, self.graph, self.runtime, name, self.templates)
 
     def configuration_folder(self, folder):
         if not isinstance(folder, str):
@@ -515,13 +539,13 @@ class Lab:
                 path.unlink(missing_ok=True)
         return {'id': identifier, 'folder': folder, **info}
 
-    def load_configuration(self, identifier, folder=''):
+    def load_configuration(self, identifier, folder='', *, allow_legacy=False):
         try:
             file = self.configuration_path(identifier, folder).open('rb')
         except FileNotFoundError as exc:
             raise RequestError('Конфигурация не найдена', 404) from exc
         with file:
-            self.restore(file)
+            self.restore(file, allow_legacy=allow_legacy)
 
     def delete_configuration(self, identifier, folder=''):
         with self.catalog_lock:
@@ -551,12 +575,20 @@ class Lab:
                 sync_directory(current.parent)
         return {'id': identifier, 'folder': destination}
 
-    def restore(self, file):
+    def restore(self, file, *, allow_legacy=False, expected_graph=None):
         with self.lock:
             self.require_stopped()
+            if expected_graph is not None and self.graph is not expected_graph:
+                raise RequestError('Стенд изменился во время загрузки архива. Повторите загрузку.', 409)
+            original_graph = self.graph
+            staged_templates = self.templates.copy()
         with tempfile.TemporaryDirectory(dir=self.state, prefix='.import-') as scratch:
             workspace = Path(scratch)
-            graph = stage_archive(file, workspace, archive_graph)
+            try:
+                graph = stage_archive(file, workspace, archive_graph, allow_legacy=allow_legacy,
+                                      templates=staged_templates)
+            except LegacyArchive as exc:
+                raise RequestError(str(exc), 409) from exc
             restore_id = secrets.token_hex(16)
             write_json(workspace / 'restore-id', restore_id)
             # Persist the marker before touching the current runtime directory.
@@ -567,6 +599,8 @@ class Lab:
             sync_directory(workspace)
             with self.lock:
                 self.require_stopped()
+                if self.graph is not original_graph:
+                    raise RequestError('Стенд изменился за время проверки архива. Повторите загрузку.', 409)
                 transaction = self.state / RESTORE
                 if transaction.exists():
                     raise RequestError('Предыдущая загрузка ещё не завершена', 409)
@@ -587,6 +621,7 @@ class Lab:
                     with self.store.transaction() as db:
                         self.store.write(db, 'topology', graph)
                         self.store.write(db, 'restore_id', restore_id)
+                        self.store.write(db, TEMPLATE_KEY, staged_templates)
                 except Exception:
                     try:
                         self.fabric.call(self.fabric.patch([], {}, {}))
@@ -595,6 +630,7 @@ class Lab:
                         self.graph = previous
                     self.patch_fabric()
                     raise
+                self.templates = staged_templates
                 self.runs.clear()
                 self.carriers.clear()
                 self.wake_carrier.set()
@@ -650,9 +686,7 @@ class Lab:
             if kind in SINGLE_PORT and ports != 1:
                 raise RequestError('У этого устройства один Ethernet-порт')
             nodes = self.graph['nodes']
-            slot = self.graph['next_id']
-            if len(nodes) >= MAX_DEVICES or slot > MAX_SLOTS:
-                raise RequestError('Достигнут предел размера этого стенда')
+            (slot,), next_id = self.allocate_slots(1)
             node = {'id': slot, 'name': name, 'kind': kind, 'ports': list(range(1, ports + 1)), 'x': x, 'y': y}
             if kind == 'router':
                 node['model'] = model_id
@@ -670,6 +704,10 @@ class Lab:
                     node['cpus'] = profile['defaultCpus']
             if 'comment' in data:
                 node['comment'] = validate_comment(data['comment'])
+            if 'script' in data:
+                if kind != 'router':
+                    raise RequestError('Скрипт запуска доступен только для CHR')
+                node['script'] = validate_script(data['script'])
             if isinstance(data.get('groupId'), str) and data['groupId']:
                 gid = data['groupId']
                 if not any(g['id'] == gid for g in self.graph.get('groups', [])):
@@ -685,7 +723,7 @@ class Lab:
                 requested_img = data.get('image')
                 if isinstance(requested_img, str) and requested_img.strip():
                     img_id = requested_img.strip()
-                    self.images.get_image_path(img_id)
+                    self.images.get_image_path(img_id, kind=kind)
                     node['image'] = img_id
                 elif default_img := self.images.default_image_id():
                     node['image'] = default_img
@@ -706,7 +744,7 @@ class Lab:
                 requested_img = data.get('image')
                 if isinstance(requested_img, str) and requested_img.strip():
                     img_id = requested_img.strip()
-                    self.images.get_image_path(img_id)
+                    self.images.get_image_path(img_id, kind=kind)
                     node['image'] = img_id
             if kind == 'device':
                 node['model'] = model_id
@@ -721,7 +759,7 @@ class Lab:
                     node[dk] = dv
             if kind == 'pc':
                 node['network'] = PC_NETWORK.copy()
-            self.commit({**self.graph, 'nodes': [*nodes, node], 'next_id': slot + 1})
+            self.commit({**self.graph, 'nodes': [*nodes, node], 'next_id': next_id}, retire_slots=[slot])
             if kind in ('switch', 'nat'):
                 self.patch_fabric()
                 self.wake_carrier.set()
@@ -810,6 +848,10 @@ class Lab:
             if 'script' in data:
                 if node.get('kind', 'router') != 'router':
                     raise RequestError('Скрипт запуска доступен только для CHR')
+                if 'scriptRevision' in data and data['scriptRevision'] != self.script_state(slot)['revision']:
+                    raise RequestError('Скрипт изменился. Скопируйте правки и откройте редактор заново.', 409)
+                if data.get('generated') is True and generate_node_cli(self.graph, slot)['config'] != data['script']:
+                    raise RequestError('Изменились параметры проекта. Заново сгенерируйте конфигурацию.', 409)
                 updated['script'] = validate_script(data['script'])
             if 'image' in data:
                 if node.get('kind', 'router') not in ('router', 'qemu'):
@@ -817,14 +859,12 @@ class Lab:
                 if self.status(slot) not in ('stopped', 'error'):
                     raise RequestError('Остановите устройство перед сменой образа', 409)
                 img_id = data['image']
-                if img_id:
-                    self.images.get_image_path(img_id)
+                if img_id and img_id != node.get('image'):
+                    self.images.get_image_path(img_id, kind=node.get('kind', 'router'))
                 if img_id != node.get('image'):
                     overlay = self.path(slot, 'qcow2')
                     if overlay.exists() and data.get('recreateDisk') is not True:
                         raise RequestError('У этого устройства уже создан диск. Подтвердите пересоздание диска для смены образа.', 409)
-                    for ext in ('pending.qcow2', 'qcow2', 'ready', 'ready.tmp', 'hardware.json'):
-                        self.path(slot, ext).unlink(missing_ok=True)
                     if img_id:
                         updated['image'] = img_id
                     else:
@@ -868,7 +908,10 @@ class Lab:
                         raise RequestError(f'Допустимое число vCPU: {VALID_CPUS}')
                     updated['cpus'] = data['cpus']
             try:
-                design_fields = validate_design_node_fields(data, updated['ports'])
+                design_data = data
+                if 'ports' in data and node.get('patchPairs'):
+                    design_data = {'patchPairs': node['patchPairs'], **data}
+                design_fields = validate_design_node_fields(design_data, updated['ports'])
             except ValueError as exc:
                 raise RequestError(str(exc)) from exc
             for dk, dv in design_fields.items():
@@ -877,9 +920,11 @@ class Lab:
                 else:
                     updated[dk] = dv
             nodes = [updated if item['id'] == slot else item for item in self.graph['nodes']]
-            self.commit({**self.graph, 'nodes': nodes})
-            if (node.get('kind') in ('switch', 'device') and ('ports' in data or 'portPlan' in data)):
+            changed_image = updated.get('image') != node.get('image')
+            self.commit({**self.graph, 'nodes': nodes}, retire_slots=[slot] if changed_image else ())
+            if node.get('kind') in ('switch', 'device') and {'ports', 'portPlan', 'patchPairs', 'model'} & data.keys():
                 self.patch_fabric()
+                self.wake_carrier.set()
 
     def delete_nodes(self, slots):
         with self.lock:
@@ -889,7 +934,7 @@ class Lab:
             nodes = [node for node in self.graph['nodes'] if node['id'] not in selected]
             links = [link for link in self.graph['links']
                      if link['a'][0] not in selected and link['b'][0] not in selected]
-            self.commit({**self.graph, 'nodes': nodes, 'links': links})
+            self.commit({**self.graph, 'nodes': nodes, 'links': links}, retire_slots=selected)
             for slot in selected:
                 self.runs.pop(slot, None)
             self.patch_fabric()
@@ -936,7 +981,14 @@ class Lab:
                 grp['parentGroupId'] = parent_gid
             nodes = [{**preserve_rack_position(n, groups), 'groupId': gid} if n['id'] in selected else n
                      for n in self.graph['nodes']]
-            self.commit({**self.graph, 'groups': [*groups, grp], 'nodes': nodes})
+            graph = {**self.graph, 'groups': [*groups, grp], 'nodes': nodes}
+            if 'rackUnits' in data or data.get('kind') == 'rack':
+                try:
+                    graph, _ = mutate_racks(graph, {**data, 'action': 'create', 'groupId': gid})
+                except ValueError as exc:
+                    raise RequestError(str(exc)) from exc
+                grp = graph['groups'][-1]
+            self.commit(graph)
             return grp
 
     def edit_group(self, gid, data):
@@ -1055,14 +1107,6 @@ class Lab:
     def delete_note(self, nid):
         return delete_note(self, nid)
 
-    def endpoint(self, data):
-        if not isinstance(data, list) or len(data) != 2:
-            raise RequestError('Выберите порт устройства')
-        node = self.lookup(data[0])
-        if type(data[1]) is not int or data[1] not in node['ports']:
-            raise RequestError('У этого устройства нет такого порта')
-        return data
-
     def update_link(self, data, delete=False):
         with self.lock:
             links = self.graph['links']
@@ -1072,22 +1116,36 @@ class Lab:
                     raise RequestError('Соединение уже удалено', 404)
                 links = keep
             else:
-                first, second = self.endpoint(data.get('a')), self.endpoint(data.get('b'))
-                if first[0] == second[0]:
-                    raise RequestError('Выберите порты на двух разных устройствах')
-                if any(first in (link['a'], link['b']) or second in (link['a'], link['b']) for link in links):
-                    raise RequestError('Порт уже подключён. Сначала удалите существующий кабель.', 409)
-                link = {'id': secrets.token_hex(6), 'a': first, 'b': second}
+                link = new_link(self.graph, data, RequestError)
                 links = [*links, link]
             self.commit({**self.graph, 'links': links})
             self.patch_fabric()
             self.wake_carrier.set()
+            return None if delete else link
 
     def status(self, slot):
         run = self.runs.get(slot)
         if not run:
             return 'stopped'
         return run.status
+
+    def script_state(self, slot):
+        with self.lock:
+            node = self.lookup(slot)
+            if node.get('kind', 'router') != 'router':
+                raise RequestError('Скрипт запуска доступен только для CHR')
+            script = node.get('script', '')
+            identity = [self.store.get('restore_id'), slot, node['name'], script]
+            revision = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+            return {'script': script, 'revision': revision}
+
+    def guest_graph(self):
+        with self.lock:
+            snapshot = self.snapshot(include_scripts=False)
+            status = {n['id']: n['status'] for n in snapshot['nodes']}
+            return {**self.graph, 'links': snapshot['links'], 'nodes': [
+                {**node, 'status': status[node['id']]} for node in self.graph['nodes']
+            ]}
 
     def snapshot(self, include_scripts=True):
         with self.lock:
@@ -1098,7 +1156,7 @@ class Lab:
                 slot = node['id']
                 kind = node.get('kind', 'router')
                 if kind not in STARTABLE:
-                    status = nat.get(slot, 'error') if kind == 'nat' else 'running'
+                    status = nat.get(slot, 'error') if kind == 'nat' else ('running' if is_switch(node) else 'passive')
                     result = {**node, 'status': status}
                     if kind == 'nat':
                         result.update(subnet=f'10.78.{slot}.0/24', gateway=f'10.78.{slot}.2')
@@ -1153,7 +1211,10 @@ class Lab:
                     if kind == 'router' and not result.get('image') and default_img:
                         result['effectiveImage'] = default_img
                 nodes.append(result)
-            return {'nodes': nodes, 'links': self.graph['links'], 'groups': list(self.graph.get('groups', [])),
+            attached = {node['id'] for node in nodes if node['status'] == 'running'}
+            wired = wired_endpoints(nodes, self.graph['links'], attached)
+            links = [{**link, 'linkUp': tuple(link['a']) in wired} for link in self.graph['links']]
+            return {'scope': 'shared', 'nodes': nodes, 'links': links, 'groups': list(self.graph.get('groups', [])),
                     'notes': list(self.graph.get('notes', [])), 'uiMode': self.graph.get('uiMode', 'lab'),
                     'captures': captures, 'linkStats': link_stats}
 
@@ -1249,25 +1310,15 @@ class Lab:
         except (ValueError, RuntimeError, OSError) as exc:
             raise RequestError(str(exc), 409) from exc
 
-    @staticmethod
-    def validate_config_name(name):
-        if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_-]+\.rsc', name):
+    def validate_config_name(self, name):
+        if not isinstance(name, str) or not TEMPLATE_NAME.fullmatch(name):
             raise RequestError('Некорректное имя файла шаблона .rsc')
-        path = ASSET / 'configs' / name
-        if not path.is_file():
-            raise RequestError(f'Шаблон {name} не найден в каталоге configs/', 404)
+        if name not in self.templates:
+            raise RequestError(f'Шаблон {name} отсутствует в каталоге RouterOS', 404)
         return name
 
-    @staticmethod
-    def list_configs():
-        cfg_dir = ASSET / 'configs'
-        if not cfg_dir.is_dir():
-            return []
-        items = []
-        for path in sorted(cfg_dir.glob('*.rsc')):
-            if path.is_file():
-                items.append({'name': path.name, 'size': path.stat().st_size})
-        return items
+    def list_configs(self):
+        return [{'name': name, 'size': len(text.encode('utf-8'))} for name, text in sorted(self.templates.items())]
 
     @staticmethod
     def public_ports(slot):
@@ -1292,7 +1343,7 @@ class Lab:
         }
 
     def sync_gateway(self):
-        if not self.gateway.ready:
+        if self.closing.is_set() or not self.gateway.ensure_running():
             return
         active = {}
         with self.lock:
@@ -1354,6 +1405,7 @@ class Lab:
 
     def monitor_management(self):
         last_gw_sync = 0.0
+        pending_sync = None
         while not self.closing.wait(1):
             try:
                 now = time.monotonic()
@@ -1371,9 +1423,12 @@ class Lab:
                         run.last_probe = now
                         run.probing = True
                         self.probes.submit(self.check_management, slot, run)
-                if self.gateway.ready and now - last_gw_sync >= 4.0:
+                if (self.gateway.binary and now - last_gw_sync >= 4.0
+                        and (pending_sync is None or pending_sync.done())):
                     last_gw_sync = now
-                    self.probes.submit(self.sync_gateway)
+                    if pending_sync is not None and pending_sync.exception():
+                        print(f'Gateway sync: {pending_sync.exception()}', flush=True)
+                    pending_sync = self.probes.submit(self.sync_gateway)
             except Exception as exc:
                 print(f'monitor_management error: {exc}', flush=True)
 
@@ -1488,22 +1543,25 @@ class Lab:
 
             img_id = node.get('image')
             profile = VENDOR_MODELS.get(node.get('model') or 'generic-qcow2', {})
-            if not img_id and profile.get('recommendedFeed'):
-                image_path, img_id = self.images.resolve_vendor_for_boot(profile['recommendedFeed'], progress_cb=update_phase)
-            elif img_id:
-                image_path = self.images.get_image_path(img_id)
-            else:
-                raise RuntimeError('Выберите или загрузите .qcow2/.img образ в разделе «Прошивки»')
-
-            with self.lock:
-                if node.get('image') != img_id:
-                    nodes = [{**item, 'image': img_id} if item['id'] == slot else item for item in self.graph['nodes']]
-                    self.commit({**self.graph, 'nodes': nodes})
-
-            if not overlay.is_file():
+            backing = self.backing_path(overlay) if overlay.is_file() else None
+            private_base = self.path(slot, 'base.qcow2')
+            if not overlay.is_file() or (backing is not None and backing != private_base):
+                if not img_id and profile.get('recommendedFeed'):
+                    image_path, img_id = self.images.resolve_vendor_for_boot(profile['recommendedFeed'], progress_cb=update_phase)
+                elif img_id:
+                    image_path = self.images.get_image_path(img_id, kind='qemu')
+                else:
+                    raise RuntimeError('Выберите или загрузите .qcow2/.img образ в разделе «Прошивки»')
+                with self.lock:
+                    if node.get('image') != img_id:
+                        nodes = [{**item, 'image': img_id} if item['id'] == slot else item for item in self.graph['nodes']]
+                        self.commit({**self.graph, 'nodes': nodes})
                 fmt = detect_disk_format(image_path)
-                subprocess.run(['qemu-img', 'create', '-q', '-f', 'qcow2', '-F', fmt,
-                                '-b', str(image_path), str(overlay)], check=True, timeout=30)
+                if backing is None:
+                    subprocess.run(['qemu-img', 'create', '-q', '-f', 'qcow2', '-F', fmt,
+                                    '-b', str(image_path), str(overlay)], check=True, timeout=30)
+                else:
+                    self.check_backing(overlay, image_path, backing, fmt)
 
             for kind in ('serial', 'qmp'):
                 self.path(slot, kind).unlink(missing_ok=True)
@@ -1610,6 +1668,8 @@ class Lab:
                 disk = provisional
                 backing = None
             resolved_image_id = node.get('image')
+            if backing == self.path(slot, 'base.qcow2'):
+                backing = None  # Archive v2 preserves a private base for named snapshots.
             if disk == provisional or backing is not None:
                 image, resolved_image_id = self.select_image(resolved_image_id, progress_cb=update_phase)
                 with self.lock:
@@ -1621,9 +1681,9 @@ class Lab:
                         self.commit({**self.graph, 'nodes': nodes})
                     run.phase = 'Подготовка диска CHR'
             if backing is not None:
-                self.check_backing(overlay, image, backing)
+                self.check_backing(overlay, image, backing, detect_disk_format(image))
             if disk == provisional:
-                subprocess.run(['qemu-img', 'create', '-q', '-f', 'qcow2', '-F', 'raw',
+                subprocess.run(['qemu-img', 'create', '-q', '-f', 'qcow2', '-F', detect_disk_format(image),
                                 '-b', str(image), str(disk)], check=True, timeout=30)
 
             for kind in ('serial', 'qmp'):
@@ -1717,7 +1777,7 @@ class Lab:
                         elif nic_driver == 'e1000':
                             console.wait_for_nics(len(node['ports']) + 1)
                         if fresh:
-                            config = ASSET / 'configs' / node['config'] if node.get('config') else None
+                            config = self.templates[self.validate_config_name(node['config'])] if node.get('config') else None
                             console.provision(node['name'], config, password, ports=len(node['ports']))
                             with self.lock:
                                 if run.cancelled.is_set():
@@ -1795,14 +1855,14 @@ class Lab:
             return Path(info.get('full-backing-filename') or (overlay.parent / info['backing-filename']))
         return None
 
-    def check_backing(self, overlay, image, backing):
+    def check_backing(self, overlay, image, backing, fmt='raw'):
         if backing.name != image.name:
             raise RuntimeError(
                 f'Диск роутера привязан к образу {backing.name}, а выбран {image.name}. '
                 'Используйте смену прошивки с пересозданием диска.'
             )
         if backing.resolve() != image.resolve():
-            subprocess.run(['qemu-img', 'rebase', '-u', '-F', 'raw', '-b', str(image), str(overlay)],
+            subprocess.run(['qemu-img', 'rebase', '-u', '-F', fmt, '-b', str(image), str(overlay)],
                            check=True, timeout=15)
 
     @staticmethod
@@ -1914,6 +1974,7 @@ class Lab:
         self.probes.shutdown(wait=True, cancel_futures=True)
         self.gateway.stop()
         self.real.close()
+        self.notifier.close()
         self.fabric.close()
         self.instance.close()
 
@@ -1947,15 +2008,23 @@ def main():
     parser.add_argument('--default-bind', type=ipaddress.IPv4Address, default=ipaddress.IPv4Address('127.0.0.1'))
     parser.add_argument('--topology', choices=('empty', 'enterprise'), help='Preset for an uninitialized topology')
     parser.add_argument('--legacy-web-settings', type=Path, help='Import the former systemd settings on first run')
-    parser.add_argument('--reset-admin', nargs=2, metavar=('USER', 'PASSWORD'), help='Create or reset an admin account and exit')
+    parser.add_argument('--reset-admin', nargs='+', metavar='USER', help='Reset an admin account with a password prompt')
     args = parser.parse_args()
     os.umask(0o077)
     state = args.state.resolve()
     try:
         store = LabStore(state)
         if args.reset_admin:
-            auth = AuthManager(store)
-            pub = auth.reset_admin_cli(args.reset_admin[0], args.reset_admin[1])
+            with (state / 'lock').open('a') as guard:
+                try:
+                    fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise RuntimeError('Остановите сервис перед восстановлением учётной записи.') from exc
+                auth = AuthManager(store)
+                if len(args.reset_admin) > 2:
+                    parser.error('Укажите имя пользователя для --reset-admin')
+                password = args.reset_admin[1] if len(args.reset_admin) == 2 else getpass('Новый пароль: ')
+                pub = auth.reset_admin_cli(args.reset_admin[0], password)
             print(f'Admin account ready: {pub["username"]} ({pub["role"]})')
             return
         store.seed('web', lambda: initial_web_settings(args.legacy_web_settings, str(args.default_bind)))

@@ -1,5 +1,6 @@
 """Official MikroTik RouterOS v7 Wi-Fi & CAPsMAN (/interface/wifi) helper & presets."""
 
+import re
 import urllib.error
 
 
@@ -13,10 +14,24 @@ def _rest_req(rest_call, slot, user, pw, method, path, body=None):
 
 def get_wifi_state(rest_call, slot, user, pw):
     """Read full official /interface/wifi/* tree + legacy /caps-man status if present."""
-    def safe_get(menu, fallback=None):
-        res = _rest_req(rest_call, slot, user, pw, 'GET', menu)
+    errors = {}
+
+    def safe_get(menu, fallback):
+        try:
+            res = _rest_req(rest_call, slot, user, pw, 'GET', menu)
+        except (OSError, ValueError):
+            res = {'_error': 'connection'}
         if isinstance(res, dict) and '_error' in res:
-            return fallback if fallback is not None else []
+            code = re.search(r'HTTP (\d{3})', str(res['_error']))
+            if menu == 'caps-man/manager' and code and code[1] in ('400', '404'):
+                return None  # Legacy package absent on modern RouterOS.
+            errors[menu] = f'HTTP {code[1]}' if code else 'Ошибка чтения RouterOS'
+            return fallback
+        if isinstance(fallback, dict) and isinstance(res, list):
+            res = res[0] if res else {}
+        if fallback is not None and not isinstance(res, type(fallback)):
+            errors[menu] = 'Неожиданный формат ответа'
+            return fallback
         return res
 
     capsman = safe_get('interface/wifi/capsman', {})
@@ -31,10 +46,11 @@ def get_wifi_state(rest_call, slot, user, pw):
     registrations = safe_get('interface/wifi/registration-table', [])
     bridges = safe_get('interface/bridge', [])
     vlans = safe_get('interface/vlan', [])
-    legacy_capsman = _rest_req(rest_call, slot, user, pw, 'GET', 'caps-man/manager')
-    has_legacy = not (isinstance(legacy_capsman, dict) and '_error' in legacy_capsman)
+    legacy_capsman = safe_get('caps-man/manager', None)
+    has_legacy = legacy_capsman is not None
 
     return {
+        'errors': errors,
         'capsman': capsman if isinstance(capsman, dict) else {},
         'cap': cap if isinstance(cap, dict) else {},
         'security': security if isinstance(security, list) else [],

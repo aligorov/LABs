@@ -630,7 +630,7 @@ function singleNodeActions(node) {
       ['model', 'Модель MikroTik', 'router', canStart],
       ['ports', 'Настроить порты', 'network', canStart],
       ['image', 'Сменить прошивку', 'archive', canStart],
-      ['script', 'Скрипт запуска', 'edit', true],
+      ['script', 'Скрипт запуска', 'edit', workspaceScope === 'shared'],
     ] : []),
     ...(kind === 'switch' ? [['ports', 'Настроить порты', 'network', true]] : []),
     ...(kind === 'pc' ? [
@@ -1025,7 +1025,8 @@ $('#details').addEventListener('click', (event) => {
   const linkToggle = event.target.closest('[data-link-toggle]');
   if (linkToggle) {
     linkToggle.disabled = true;
-    void change(`/api/links/${encodeURIComponent(linkToggle.dataset.linkToggle)}/state`, 'PATCH', {
+    const suffix = workspaceScope === 'personal' ? '' : '/state';
+    void change(`/api/links/${encodeURIComponent(linkToggle.dataset.linkToggle)}${suffix}`, 'PATCH', {
       disabled: linkToggle.dataset.disabled === 'true',
     }).catch(() => renderDetails());
     return;
@@ -1058,7 +1059,7 @@ $('#details').addEventListener('click', (event) => {
     pcapBtn.disabled = true;
     void api(`/api/links/${encodeURIComponent(pcapBtn.dataset.linkId)}/pcap`, 'POST', {
       action: pcapBtn.dataset.linkPcap,
-    }).then(() => poll()).catch((err) => { notify(err.message); renderDetails(); });
+    }).then(() => refreshLab()).catch((err) => { notify(err.message); renderDetails(); });
     return;
   }
   const pkgBtn = event.target.closest('[data-install-pkg]');

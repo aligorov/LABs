@@ -13,11 +13,9 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from graph_schema import (
     MAX_COORD,
     MAX_DEVICES,
-    MAX_SLOTS,
     NAME,
     RequestError,
     validate_comment,
-    validate_script,
 )
 from racks import is_rack
 from routeros import portable_export
@@ -112,10 +110,16 @@ def compare_node_configs(lab, slot_a, slot_b):
     with lab.lock:
         name_a = lab.lookup(slot_a)['name']
         name_b = lab.lookup(slot_b)['name']
-    clean = lambda t: [l for l in t.splitlines() if not l.startswith('# Generated ')]
-    lines_a, lines_b = clean(txt_a), clean(txt_b)
+    # Compare exported configuration only, without local titles, notes or timestamps.
+    def body(text):
+        lines = text.splitlines()
+        for index, line in enumerate(lines):
+            if line.startswith('# Apply on a reset device:'):
+                return lines[index + 1:]
+        return lines
+    lines_a, lines_b = body(txt_a), body(txt_b)
     diff = list(difflib.unified_diff(lines_a, lines_b, fromfile=name_a, tofile=name_b, lineterm='', n=3))
-    return {'aName': name_a, 'bName': name_b, 'identical': len(diff) == 0, 'lines': diff[:800]}
+    return {'aName': name_a, 'bName': name_b, 'identical': not diff, 'truncated': len(diff) > 800, 'lines': diff[:800]}
 
 def add_note(lab, data):
     with lab.lock:
@@ -197,9 +201,7 @@ def clone_lab_group(lab, gid, data):
         tree = lab._group_descendants(gid)
         nodes = list(lab.graph['nodes'])
         src_members = [n for n in nodes if n.get('groupId') in tree]
-        next_id = lab.graph['next_id']
-        if len(nodes) + len(src_members) > MAX_DEVICES or next_id + len(src_members) - 1 > MAX_SLOTS:
-            raise RequestError('Недостаточно свободных слотов для клонирования подкарты', 409)
+        slots, next_id = lab.allocate_slots(len(src_members))
         if len(groups) + len(tree) > MAX_DEVICES:
             raise RequestError('Достигнут предел числа подкарт')
 
@@ -266,7 +268,7 @@ def clone_lab_group(lab, gid, data):
                 **copy.deepcopy(g),
                 'id': new_gid,
                 'name': (raw_new_name if g['id'] == gid else sub_text(g['name']))[:48],
-                'comment': validate_comment(sub_text(g.get('comment', ''))),
+                'comment': validate_comment(g.get('comment', '')),
                 'x': max(0, min(MAX_COORD, g['x'] + dx)),
                 'y': max(0, min(MAX_COORD, g['y'] + dy)),
             }
@@ -278,8 +280,7 @@ def clone_lab_group(lab, gid, data):
 
         slot_map = {}
         cloned_nodes = []
-        cur_slot = next_id
-        for n in src_members:
+        for n, cur_slot in zip(src_members, slots):
             old_slot = n['id']
             slot_map[old_slot] = cur_slot
             cn = {
@@ -291,10 +292,6 @@ def clone_lab_group(lab, gid, data):
                 'y': max(0, min(MAX_COORD, n['y'] + dy)),
                 'groupId': gid_map[n['groupId']],
             }
-            if 'comment' in n:
-                cn['comment'] = validate_comment(sub_text(n['comment']))
-            if cn['kind'] == 'router' and n.get('script'):
-                cn['script'] = validate_script(sub_text(n['script']))
             if 'rackId' in n:
                 rack_id = n['rackId']
                 if isinstance(rack_id, str) and rack_id in cloned_rack_ids:
@@ -303,7 +300,6 @@ def clone_lab_group(lab, gid, data):
                     cn['rackId'] = None
                     cn.pop('rackUnit', None)
             cloned_nodes.append(cn)
-            cur_slot += 1
 
         cloned_links = []
         for l in lab.graph['links']:
@@ -322,8 +318,8 @@ def clone_lab_group(lab, gid, data):
             'nodes': [*nodes, *cloned_nodes],
             'links': [*lab.graph['links'], *cloned_links],
             'groups': new_groups,
-            'next_id': cur_slot,
-        })
+            'next_id': next_id,
+        }, retire_slots=slots)
         if cloned_links or any(n['kind'] in ('switch', 'nat', 'device') for n in cloned_nodes):
             lab.patch_fabric()
             lab.wake_carrier.set()

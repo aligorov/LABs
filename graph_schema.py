@@ -53,6 +53,7 @@ from images import IMAGE_ID_RE, ImageError, ImageManager, detect_disk_format
 from lab_store import LabStore, legacy_json
 from mcp_server import McpServer, run_password_ssh
 from models_catalog import MIKROTIK_MODELS, VENDOR_MODELS
+from template_store import TEMPLATE_NAME
 from racks import MAX_RACK_UNITS, is_rack, validate_rack_metadata
 import queue
 from rsc_adapt import adapt_export_for_hardware
@@ -194,7 +195,7 @@ def pc_network(data):
     return settings
 
 
-def archive_graph(data):
+def archive_graph(data, templates=None):
     if not isinstance(data, dict):
         raise ArchiveError('В архиве отсутствует схема')
     source_nodes, source_links, next_id = (data.get(key) for key in ('nodes', 'links', 'next_id'))
@@ -268,9 +269,9 @@ def archive_graph(data):
                 node['script'] = validate_script(source['script'])
             if 'config' in source:
                 config = source['config']
-                if (not isinstance(config, str) or not re.fullmatch(r'[A-Za-z0-9_-]+\.rsc', config)
-                        or not (ASSET / 'configs' / config).is_file()):
-                    raise ArchiveError('Архив ссылается на отсутствующий шаблон RouterOS')
+                if (not isinstance(config, str) or not TEMPLATE_NAME.fullmatch(config)
+                        or (templates is not None and config not in templates)):
+                    raise ArchiveError(f'Архив ссылается на недоступный шаблон RouterOS {config}')
                 node['config'] = config
             if 'role' in source:
                 role = source['role']

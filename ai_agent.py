@@ -1,11 +1,16 @@
 """Built-in AI assistant client (any OpenAI-compatible provider) wired directly to local MCP tools."""
 
+from copy import deepcopy
 import json
+import secrets
 import threading
+import time
 import urllib.error
 import urllib.request
 
+from ai_changes import EDIT_TOOLS, READ_TOOLS, PendingChanges, revision
 from auth_notify import AuthError
+from design_engine import build_design_bom, run_design_audit
 from mcp_server import TOOLS as MCP_TOOLS, tool_allowed
 
 AI_PROVIDER_PRESETS = {
@@ -63,11 +68,9 @@ AI_PROVIDER_PRESETS = {
 DEFAULT_SYSTEM_PROMPT = (
     'Ты — встроенный сетевой инженер-архитектор NetForge Studio. '
     'Отвечай на русском языке, кратко и по делу. '
-    'У тебя есть инструменты как для виртуального стенда (lab_*), так и для физической Реальной сети '
-    '(real_network_topology, real_snmp_inspect, real_routeros_cli, real_discover_network). '
-    'Для анализа реальных устройств (MikroTik, Ubiquiti UniFi Wi-Fi, Eltex, TP-Link, серверов) активно используй '
-    'real_network_topology и real_snmp_inspect (анализируй sysObjectID, sysDescr, радиомодули UniFi 41112, SSID, '
-    'клиентов Wi-Fi, VLAN и загрузку портов). Перед опасными изменениями кратко поясняй план.'
+    'Работай только с выбранной схемой и доступными локальными данными. '
+    'Если для ответа нужны неизвестные сведения, уточни их у пользователя. '
+    'Изменения общего стенда выполняет пользователь после просмотра предложения.'
 )
 
 MAX_TOOL_CALLS_PER_STEP = 8
@@ -89,6 +92,7 @@ class AiAssistant:
         self.store = store
         self.lab = lab
         self.lock = threading.Lock()
+        self.changes = PendingChanges(lab)
         self.config = self.store.seed('ai_config', self._default_config)
 
     @staticmethod
@@ -151,8 +155,8 @@ class AiAssistant:
             if 'systemPrompt' in data:
                 sp = str(data['systemPrompt'] or '').strip()[:4000]
                 cfg['systemPrompt'] = sp or DEFAULT_SYSTEM_PROMPT
+            self.store.set('ai_config', cfg)
             self.config = cfg
-            self.store.set('ai_config', self.config)
         return self.get_public_config()
 
     def _headers(self, cfg):
@@ -172,6 +176,8 @@ class AiAssistant:
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode('utf-8'))
+        except (ValueError, UnicodeError) as exc:
+            raise RuntimeError('Провайдер ИИ вернул некорректный JSON') from exc
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode('utf-8', errors='replace')[:400]
             raise RuntimeError(f'AI API HTTP {exc.code}: {detail}') from exc
@@ -200,23 +206,56 @@ class AiAssistant:
     def _allowed_tool_names(user_role):
         return {tool['name'] for tool in MCP_TOOLS if tool_allowed(tool['name'], user_role)}
 
-    def _openai_tools_for_role(self, user_role):
-        allowed = self._allowed_tool_names(user_role)
+    def _openai_tools_for_role(self, user_role, scope='shared'):
+        allowed = self._allowed_tool_names(user_role) & (EDIT_TOOLS | READ_TOOLS)
+        if scope == 'personal':
+            allowed &= {'lab_design_audit', 'lab_design_bom', 'lab_topology'}
+        elif scope == 'real':
+            allowed = {name for name in allowed if name.startswith('real_')}
+        elif scope == 'shared':
+            allowed = {name for name in allowed if not name.startswith('real_')}
+        else:
+            raise AuthError('Неизвестное рабочее пространство')
         out = []
         for tool in MCP_TOOLS:
             if tool['name'] not in allowed:
                 continue
-            out.append({
-                'type': 'function',
-                'function': {
-                    'name': tool['name'],
-                    'description': tool.get('description', ''),
-                    'parameters': tool.get('inputSchema') or {'type': 'object', 'properties': {}},
-                },
-            })
+            name = tool['name']
+            schema = deepcopy(tool.get('inputSchema') or {'type': 'object', 'properties': {}})
+            description = tool.get('description', '')
+            if name in ('lab_topology', 'real_network_topology'):
+                description = 'Read the current workspace topology from the local snapshot.'
+                schema = {'type': 'object', 'properties': {}, 'additionalProperties': False}
+            elif name == 'lab_manage_node':
+                schema['properties']['action']['enum'].remove('get_script')
+            out.append({'type': 'function', 'function': {
+                'name': name, 'description': description, 'parameters': schema,
+            }})
         return out
 
-    def chat(self, messages, user_role='viewer'):
+    def _workspace_tool(self, name, args, user_role, scope, user_id):
+        if scope == 'personal':
+            if not user_id:
+                raise AuthError('Для личного графа требуется пользователь', 403)
+            graph = self.lab.ws.get_user_graph(user_id)
+            operations = {'lab_design_audit': run_design_audit, 'lab_design_bom': build_design_bom,
+                          'lab_topology': lambda _: self.lab.ws.snapshot_user_graph(user_id)}
+            return self.lab.mcp._text_result(operations[name](graph))
+        if (scope == 'real') != name.startswith('real_'):
+            raise AuthError('Инструмент недоступен в выбранном графе', 403)
+        if name == 'lab_topology':
+            args = {'include_l3': False}
+        if name == 'real_network_topology':
+            args = {'refresh': False}
+        return self.lab.mcp._call_tool(name, args, user_role=user_role, use_gateway=False)
+
+    def confirm(self, token, user, scope):
+        with self.lock:
+            if not self.config.get('enabled', True) or not self.config.get('useMcpTools', True):
+                raise AuthError('Инструменты ИИ отключены', 403)
+        return self.changes.confirm(token, user, scope)
+
+    def chat(self, messages, user_role='viewer', *, scope='shared', user_id=None, request_id=None):
         if not isinstance(messages, list) or not messages:
             raise AuthError('Передайте непустой список сообщений')
         with self.lock:
@@ -229,17 +268,25 @@ class AiAssistant:
             raise AuthError('Настройте Base URL и модель ИИ-провайдера')
 
         conv = [{'role': 'system', 'content': cfg.get('systemPrompt') or DEFAULT_SYSTEM_PROMPT}]
+        conv[0]['content'] += f'\nТекущий граф: {scope}. Доступны только перечисленные инструменты этого графа.'
         for m in messages[-20:]:
             if isinstance(m, dict) and m.get('role') in ('user', 'assistant') and isinstance(m.get('content'), str):
                 conv.append({'role': m['role'], 'content': m['content'][:8000]})
 
         use_tools = bool(cfg.get('useMcpTools', True))
-        tools = self._openai_tools_for_role(user_role) if use_tools else []
+        tools = self._openai_tools_for_role(user_role, scope) if use_tools else []
         allowed = {tool['function']['name'] for tool in tools}
+        if allowed & EDIT_TOOLS:
+            expected_revision = revision(self.lab)
+            conv[0]['content'] += ' Изменение проекта требует подтверждения. Предлагай одно изменение за раз.'
         max_steps = int(cfg.get('maxSteps') or 6)
         tool_log = []
 
+        deadline = time.monotonic() + 60
         for _ in range(max_steps):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError('Истекло время выполнения запроса ИИ')
             payload = {
                 'model': model,
                 'messages': conv,
@@ -248,12 +295,23 @@ class AiAssistant:
             if tools:
                 payload['tools'] = tools
                 payload['tool_choice'] = 'auto'
-            resp = self._http_json(f'{base}/chat/completions', method='POST', payload=payload, cfg=cfg, timeout=60)
+            resp = self._http_json(f'{base}/chat/completions', method='POST', payload=payload, cfg=cfg, timeout=remaining)
+            if time.monotonic() >= deadline:
+                raise RuntimeError('Истекло время выполнения запроса ИИ')
+            if not isinstance(resp, dict):
+                raise RuntimeError('Некорректный ответ провайдера ИИ')
             choices = resp.get('choices') or []
             if not choices:
                 raise RuntimeError('Провайдер ИИ вернул пустой ответ (choices=[])')
-            msg = choices[0].get('message') or {}
-            tcalls = (msg.get('tool_calls') or [])[:MAX_TOOL_CALLS_PER_STEP] if tools else []
+            if not isinstance(choices, list) or not isinstance(choices[0], dict):
+                raise RuntimeError('Некорректный формат ответа провайдера ИИ')
+            msg = choices[0].get('message')
+            if not isinstance(msg, dict) or not isinstance(msg.get('content') or '', str):
+                raise RuntimeError('Провайдер ИИ вернул некорректное сообщение')
+            calls = (msg.get('tool_calls') or []) if tools else []
+            if not isinstance(calls, list):
+                raise RuntimeError('Некорректный список вызовов инструментов ИИ')
+            tcalls = calls[:MAX_TOOL_CALLS_PER_STEP]
             if not tcalls:
                 return {
                     'reply': msg.get('content') or '',
@@ -268,21 +326,33 @@ class AiAssistant:
                 'tool_calls': tcalls,
             })
             for call in tcalls:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('Истекло время выполнения запроса ИИ')
+                if not isinstance(call, dict) or not isinstance(call.get('function'), dict):
+                    raise RuntimeError('Некорректный вызов инструмента ИИ')
                 cid = call.get('id') or 'call'
-                fn = call.get('function') or {}
-                tname = fn.get('name') or ''
-                raw_args = fn.get('arguments') or '{}'
+                fn = call['function']
+                tname = fn.get('name')
+                if not isinstance(tname, str) or not tname:
+                    raise RuntimeError('Провайдер ИИ не указал имя инструмента')
+                raw_args = fn.get('arguments', '{}')
                 try:
-                    targs = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
-                except ValueError:
-                    targs = {}
+                    targs = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                except ValueError as exc:
+                    raise RuntimeError('Провайдер ИИ вернул некорректные аргументы инструмента') from exc
+                if not isinstance(targs, dict):
+                    raise RuntimeError('Аргументы инструмента ИИ должны быть объектом')
+                if tname in allowed & EDIT_TOOLS and not (tname == 'lab_racks' and targs.get('action') == 'list'):
+                    proposal = self.changes.propose(user_id, request_id or secrets.token_hex(16), expected_revision,
+                                                    tname, targs)
+                    return {'reply': 'Проверьте изменение общего стенда. Оно ещё не применено.',
+                            'proposal': proposal, 'model': model, 'toolCalls': tool_log, 'usage': resp.get('usage', {})}
                 if tname not in allowed:
                     res_text = json.dumps({'error': f'Инструмент {tname} недоступен для роли {user_role}'}, ensure_ascii=False)
                     tool_log.append({'name': tname, 'args': targs, 'ok': False, 'preview': res_text[:200]})
                 else:
                     try:
-                        mcp_res = self.lab.mcp._call_tool(tname, targs if isinstance(targs, dict) else {},
-                                                         user_role=user_role, use_gateway=False)
+                        mcp_res = self._workspace_tool(tname, targs, user_role, scope, user_id)
                         parts = [c.get('text', '') for c in (mcp_res.get('content') or []) if isinstance(c, dict)]
                         res_text = '\n'.join(parts) or json.dumps(mcp_res, ensure_ascii=False)
                         if len(res_text) > 12000:

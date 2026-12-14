@@ -145,9 +145,27 @@ class DesignCatalogAndEngineTests(unittest.TestCase):
         tpl_cli = generate_node_cli(graph, 2)['config']
         self.assertIn('switchport general allowed vlan 10,99 tagged', tpl_cli)
 
+    def test_catalog_cli_matches_platform_or_explicitly_declines(self):
+        for kind, catalog in (('router', MIKROTIK_MODELS), ('qemu', VENDOR_MODELS), ('device', DESIGN_MODELS)):
+            for key, model in catalog.items():
+                with self.subTest(model=key):
+                    hw = model['hardware']
+                    graph = {'nodes': [{'id': 1, 'name': 'N1', 'kind': kind, 'model': key,
+                                        'ports': list(range(1, model['ports'] + 1))}], 'links': []}
+                    vendor = hw['vendor']
+                    if (kind == 'qemu' or vendor == 'infra' or (vendor == 'tplink' and hw['role'] != 'switch')
+                            or (vendor == 'eltex' and hw['role'] == 'ap')):
+                        with self.assertRaisesRegex(ValueError, 'нет CLI-шаблона'):
+                            generate_node_cli(graph, 1)
+                    else:
+                        result = generate_node_cli(graph, 1)
+                        self.assertTrue(result['format'].startswith(vendor + '-'))
+                        self.assertTrue(result['config'])
+
     def test_fabric_8021q_vlan_isolation_and_tagging(self):
         async def run():
             fab = Fabric()
+            self.addCleanup(fab.close)
             # Switch slot 10 has 3 ports connected to (1,1)=access10, (2,1)=trunk10,20, (3,1)=access20
             links = [((10, 1), (1, 1)), ((10, 2), (2, 1)), ((10, 3), (3, 1))]
             switches = {10: [1, 2, 3]}

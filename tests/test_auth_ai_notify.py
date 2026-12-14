@@ -36,6 +36,7 @@ class AuthNotifyWorkspaceAiTests(unittest.TestCase):
         self.ws = WorkspaceShareManager(self.store, notifier=self.notifier)
 
     def tearDown(self):
+        self.notifier.close()
         self.tmp.cleanup()
 
     def test_auth_setup_login_rbac_and_last_admin_guard(self):
@@ -172,6 +173,16 @@ class AuthNotifyWorkspaceAiTests(unittest.TestCase):
         calls = [{'id': f'tc{i}', 'type': 'function',
                   'function': {'name': 'lab_design_audit', 'arguments': '{}'}} for i in range(count)]
         return {'choices': [{'message': {'content': '', 'tool_calls': calls}}]}
+
+    def test_ai_has_one_time_budget_for_all_steps(self):
+        ai = AiAssistant(self.store, _FakeLab())
+        messages = [{'role': 'user', 'content': 'test'}]
+        with mock.patch('ai_agent.time.monotonic', side_effect=[100, 100, 110, 110, 156, 161]), \
+                mock.patch.object(ai, '_http_json', side_effect=[
+                    self._ai_tool_turn(1), {'choices': [{'message': {'content': 'late'}}]}]) as provider:
+            with self.assertRaisesRegex(RuntimeError, 'Истекло'):
+                ai.chat(messages)
+        self.assertEqual([item.kwargs['timeout'] for item in provider.call_args_list], [60, 4])
 
     def test_ai_ignores_tool_calls_when_tools_are_disabled(self):
         lab = _FakeLab()

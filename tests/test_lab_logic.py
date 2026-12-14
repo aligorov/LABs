@@ -35,7 +35,7 @@ class LabLogicTests(unittest.TestCase):
                 'name': 'VM1', 'kind': 'qemu', 'ports': 16, 'x': 10, 'y': 20,
                 'image': 'fixture', 'ram': 2048, 'cpus': 4,
             })
-        image.assert_called_once_with('fixture')
+        image.assert_called_once_with('fixture', kind='qemu')
         self.assertEqual(self.lab.lookup(1)['image'], 'fixture')
         self.assertEqual(self.lab.lookup(1)['ram'], 2048)
         self.assertEqual(self.lab.lookup(1)['cpus'], 4)
@@ -48,10 +48,10 @@ class LabLogicTests(unittest.TestCase):
         process = Mock()
         process.poll.return_value = None
         self.lab.path(1, 'qcow2').touch()
-        fabric = Mock()
-        fabric.call.side_effect = [list(range(10001, 10055)), None]
-        with patch.object(self.lab, 'fabric', fabric), \
-             patch.object(self.lab.images, 'get_image_path', return_value=Path('fixture.qcow2')), \
+        with patch.object(self.lab.fabric, 'listen', return_value=list(range(10001, 10055))), \
+             patch.object(self.lab.fabric, 'open_web_ports', return_value=None), \
+             patch.object(self.lab, 'backing_path', return_value=None), \
+             patch.object(self.lab.images, 'get_image_path', side_effect=AssertionError('autonomous disk')), \
              patch.object(self.lab, 'wait_for'), patch('lab.subprocess.Popen', return_value=process) as popen:
             self.lab.boot_qemu(node, run)
         self.addCleanup(self.lab.children.discard, process)
@@ -116,9 +116,7 @@ class LabLogicTests(unittest.TestCase):
     def test_pc_boot_passes_every_listener_and_mac(self):
         node = {'id': 1, 'name': 'PC1', 'kind': 'pc', 'ports': [1, 3, 4]}
         run = RouterRun(kind='pc')
-        fabric = Mock()
-        fabric.call.return_value = [10101, 10103, 10104]
-        with patch.object(self.lab, 'fabric', fabric), patch('lab.TestPc') as pc:
+        with patch.object(self.lab.fabric, 'listen', return_value=[10101, 10103, 10104]), patch('lab.TestPc') as pc:
             self.lab.boot_pc(node, run)
         self.addCleanup(self.lab.children.discard, run.process)
         self.assertEqual(run.status, 'running')

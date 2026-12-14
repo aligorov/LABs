@@ -4,6 +4,7 @@ import csv
 import io
 import ipaddress
 import re
+import secrets
 
 from design_catalog import DESIGN_MODELS, infer_port_spec
 from models_catalog import MIKROTIK_MODELS, VENDOR_MODELS
@@ -117,6 +118,19 @@ def validate_design_node_fields(data, valid_ports):
             if not isinstance(pd, (int, float)) or not 0 <= float(pd) <= 120:
                 raise ValueError('Потребление PoE должно быть от 0 до 120 Вт')
             out['poeDraw'] = round(float(pd), 1)
+    if 'patchPairs' in data:
+        pairs = data['patchPairs'] or []
+        valid = set(valid_ports)
+        used = set()
+        if not isinstance(pairs, list):
+            raise ValueError('Укажите список пар портов')
+        for pair in pairs:
+            if (not isinstance(pair, list) or len(pair) != 2 or
+                    any(type(port) is not int or port not in valid or port in used for port in pair)
+                    or pair[0] == pair[1]):
+                raise ValueError('Для каждой пары нужны два разных свободных порта панели')
+            used.update(pair)
+        out['patchPairs'] = [list(pair) for pair in pairs] or None
     if 'portPlan' in data:
         raw_plan = data['portPlan']
         if raw_plan is None:
@@ -170,9 +184,37 @@ def validate_design_node_fields(data, valid_ports):
     return out
 
 
-def validate_design_link_fields(data):
+def new_link(graph, data, error):
+    """Check both endpoints against the same graph before reserving either port."""
+    ends = (data.get('a'), data.get('b'))
+    for end in ends:
+        if not isinstance(end, list) or len(end) != 2 or any(type(v) is not int for v in end):
+            raise error('Укажите номер устройства и порта')
+        node = next((n for n in graph['nodes'] if n['id'] == end[0]), None)
+        if node is None:
+            raise error('Устройство не найдено', 404)
+        if end[1] not in node['ports']:
+            raise error('У устройства нет такого порта')
+    if ends[0][0] == ends[1][0]:
+        raise error('Выберите два разных устройства')
+    if any(link[side] in ends for link in graph['links'] for side in ('a', 'b')):
+        raise error('Один из портов уже занят', 409)
+    try:
+        fields = validate_design_link_fields(data, include_state=True)
+    except ValueError as exc:
+        raise error(str(exc)) from exc
+    result = {'id': secrets.token_hex(6), 'a': list(ends[0]), 'b': list(ends[1])}
+    result.update({key: value for key, value in fields.items() if value not in ('auto', None)})
+    return result
+
+
+def validate_design_link_fields(data, *, include_state=False):
     """Validate CAD/cable attributes on a link."""
     out = {}
+    if include_state and 'disabled' in data:
+        if type(data['disabled']) is not bool:
+            raise ValueError('Состояние кабеля должно быть логическим значением')
+        out['disabled'] = data['disabled'] or None
     if 'media' in data:
         m = data['media'] or 'auto'
         if m not in LINK_MEDIA_TYPES:
@@ -191,7 +233,7 @@ def validate_design_link_fields(data):
         if lm is None or lm == '':
             out['lengthM'] = None
         else:
-            if not isinstance(lm, (int, float)) or not 0.1 <= float(lm) <= 50000:
+            if type(lm) not in (int, float) or not 0.1 <= lm <= 50000:
                 raise ValueError('Длина кабеля должна быть от 0.1 до 50000 м')
             out['lengthM'] = round(float(lm), 1)
     if 'label' in data:
@@ -217,14 +259,57 @@ def _effective_link_speed(link, spec_a, spec_b):
     return min(int(link.get('speedMbps') or capacity), capacity)
 
 
-def _port_vlan_membership(plan, fallback_vlans=()):
+def port_vlan_membership(plan, fallback_vlans=()):
     mode = plan.get('mode')
     if mode == 'routed':
         return set(), set()
-    pvid = plan.get('pvid')
+    pvid = plan.get('pvid') or (1 if mode == 'access' else None)
     untagged = {pvid} if pvid else set()
     tagged = set() if mode == 'access' else set(plan.get('vlans') or fallback_vlans) - untagged
     return tagged, untagged
+
+
+def is_switch(node):
+    return node.get('kind') == 'switch' or (
+        node.get('kind') == 'device' and resolve_model_profile(node)['hardware'].get('role') == 'switch'
+    )
+
+
+def patch_routes(nodes):
+    routes = {}
+    for node in nodes:
+        if node.get('kind') != 'device' or resolve_model_profile(node)['hardware'].get('role') != 'patch-panel':
+            continue
+        for first, second in node.get('patchPairs') or []:
+            a, b = (node['id'], first), (node['id'], second)
+            routes[a], routes[b] = b, a
+    return routes
+
+
+def wired_endpoints(nodes, links, attached):
+    """Find complete physical paths, including each cable inside a passive chain."""
+    routes = patch_routes(nodes)
+    peers = {}
+    for link in links:
+        if not link.get('disabled'):
+            a, b = tuple(link['a']), tuple(link['b'])
+            peers[a], peers[b] = b, a
+    wired = set()
+    for start in peers:
+        if start[0] not in attached or start in wired:
+            continue
+        end = start
+        path = set()
+        while end in peers and end not in path:
+            peer = peers[end]
+            path.update((end, peer))
+            if peer[0] in attached:
+                wired.update(path)
+                break
+            if peer not in routes:
+                break
+            end = routes[peer]
+    return wired
 
 
 def _effective_link_media(link, spec_a, spec_b):
@@ -331,8 +416,8 @@ def run_design_audit(graph):
         plan_b = (nb.get('portPlan') or {}).get(str(pb))
         if plan_a and plan_b:
             fallback_vlans = parse_vlan_spec(link.get('vlans'))
-            a_tagged, a_native = _port_vlan_membership(plan_a, fallback_vlans)
-            b_tagged, b_native = _port_vlan_membership(plan_b, fallback_vlans)
+            a_tagged, a_native = port_vlan_membership(plan_a, fallback_vlans)
+            b_tagged, b_native = port_vlan_membership(plan_b, fallback_vlans)
             if (a_tagged, a_native) != (b_tagged, b_native):
                 diff = sorted((a_tagged ^ b_tagged) | (a_native ^ b_native))
                 add('error', 'VLAN_LINK_MISMATCH',
@@ -425,11 +510,13 @@ def build_design_bom(graph):
     nodes = {n['id']: n for n in graph.get('nodes', [])}
     links = graph.get('links', [])
     groups = {g['id']: g['name'] for g in graph.get('groups', [])}
+    inventory = rack_inventory(graph)
+    heights = {item['nodeId']: item['height'] for item in inventory['availableNodes']}
     physical_locations = {
         device['nodeId']: {
             'rackId': rack['id'], 'rackName': rack['name'], 'rackUnit': device['unit'], 'rackLocation': rack['location'],
         }
-        for rack in rack_inventory(graph)['racks']
+        for rack in inventory['racks']
         for device in rack['placements']
     }
 
@@ -466,7 +553,7 @@ def build_design_bom(graph):
         entry['qty'] += 1
         entry['totalPorts'] += len(node.get('ports', []))
         entry['usedPorts'] += used_ports.get(nid, 0)
-        entry['totalRackUnits'] += int(hw.get('rackUnits') or 0)
+        entry['totalRackUnits'] += heights.get(nid, 0)
         pw = float(hw.get('powerWatts') or 0)
         if pw > 0:
             entry['powerWattsTotal'] += pw
@@ -565,6 +652,8 @@ def build_design_bom(graph):
             'devices': sum(e['qty'] for e in equip_map.values()),
             'links': len([c for c in cable_schedule if not c['disabled']]),
             'rackUnits': sum(e['totalRackUnits'] for e in equip_map.values()),
+            'catalogRackUnits': sum(e['rackUnitsEach'] * e['qty'] for e in equip_map.values()),
+            'occupiedRackUnits': sum(rack['usedUnits'] for rack in inventory['racks']),
             'powerWatts': round(sum(e['powerWattsTotal'] for e in equip_map.values()), 1),
             'poeBudgetWatts': round(sum(e['poeBudgetTotal'] for e in equip_map.values()), 1),
         },
@@ -579,8 +668,12 @@ def generate_node_cli(graph, node_id):
         raise ValueError('Узел не найден')
     prof = resolve_model_profile(node)
     hw = prof.get('hardware') or {}
-    vendor = hw.get('vendor', 'mikrotik')
+    vendor = hw.get('vendor')
     role = hw.get('role', 'switch')
+    if (vendor not in ('mikrotik', 'tplink', 'eltex', 'unifi')
+            or node.get('kind', 'router') not in ('router', 'device')
+            or (vendor == 'tplink' and role != 'switch') or (vendor == 'eltex' and role == 'ap')):
+        raise ValueError('Для этой модели нет CLI-шаблона. Используйте паспорт или кабельный журнал.')
     model_id = (prof.get('id') or '').lower()
 
     # Collect neighbors per port
@@ -743,7 +836,7 @@ def generate_node_cli(graph, node_id):
                 lines.append(f'/interface ethernet set [ find default-name={pname} ] comment="{cmt}"')
             if (nb or pe) and pe.get('mode') != 'routed':
                 lines.append(f'/interface bridge port add bridge=br-main interface={pname} pvid={pvid}')
-        memberships = {p: _port_vlan_membership(plan.get(str(p)) or {}, link_vlans.get(p) or [])
+        memberships = {p: port_vlan_membership(plan.get(str(p)) or {}, link_vlans.get(p) or [])
                        for p in node.get('ports', [])}
         management_vlan = node.get('mgmtVlan') if node.get('mgmtIp') else None
         for vid in all_vids:

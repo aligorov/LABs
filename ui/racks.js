@@ -135,7 +135,7 @@ function rackPlacements(rack) {
     <td>${rackNum(placement.height, 1)}U</td><td>${rackPowerLabel(placement.powerW)}</td>
     <td class="rack-row-actions">${rackCanEdit() ? `<button type="button" class="button light" data-rack-move="${rackEsc(placement.nodeId)}">Переместить</button><button type="button" class="button light" data-rack-unmount="${rackEsc(placement.nodeId)}">Снять</button>` : '—'}</td>
   </tr>`).join('');
-  return `<section class="rack-placement-panel"><div class="rack-section-head"><h3>Оборудование в шкафу</h3><span class="form-note">${rackNum(rack.placements?.length)} позиции</span></div>${rows ? `<div class="rack-table-scroll"><table class="rack-table"><thead><tr><th>Устройство</th><th>U</th><th>Высота</th><th>Питание</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : '<p class="rack-empty">В шкафу пока нет оборудования.</p>'}</section>`;
+  return `<section class="rack-placement-panel"><div class="rack-section-head"><h3>Оборудование в шкафу</h3><span class="form-note">Устройств: ${rackNum(rack.placements?.length)}</span></div>${rows ? `<div class="rack-table-scroll"><table class="rack-table"><thead><tr><th>Устройство</th><th>U</th><th>Высота</th><th>Питание</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : '<p class="rack-empty">В шкафу пока нет оборудования.</p>'}</section>`;
 }
 
 function rackConflicts(rack) {

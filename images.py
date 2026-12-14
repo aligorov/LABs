@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
+import secrets
 import shutil
 import threading
 import time
@@ -12,6 +13,7 @@ import urllib.request
 from zipfile import BadZipFile, ZipFile
 import zlib
 
+from archive_store import sync_directory
 from lab_store import LabStore, legacy_json, sha256_file
 
 VERSION_RE = re.compile(r'^[0-9]+\.[0-9]+(?:\.[0-9]+|(?:rc|beta|alpha)[0-9]+)?$')
@@ -123,6 +125,7 @@ class ImageManager:
         self.feeds_fetched_at = 0.0
         self.feeds_error = ''
         self.requested_image = requested_image
+        self._default_id_cache = None
         self._bootstrap_existing()
 
     @staticmethod
@@ -140,6 +143,7 @@ class ImageManager:
 
     def _write_settings(self, data):
         self.store.set('image_settings', data)
+        self._default_id_cache = None
 
     def _image_path(self, image_id):
         for ext in ('.img', '.qcow2'):
@@ -150,9 +154,50 @@ class ImageManager:
 
     def _write_metadata(self, image_id, meta):
         self.store.set(f'image:{image_id}', meta)
+        self._default_id_cache = None
+
+    @staticmethod
+    def _vendor(image_id, meta):
+        return meta.get('vendor') or ('chr' if image_id.startswith('chr-') else 'custom')
+
+    def _publish_image(self, tmp_img, final_img, meta):
+        image_id = meta['id']
+        with self.lock:
+            self._recover_deletions()
+            if self._image_path(image_id).exists():
+                raise ImageError(f'Образ {image_id} уже существует', 409)
+            tmp_img.replace(final_img)
+            try:
+                with self.store.transaction() as db:
+                    self.store.write(db, f'image:{image_id}', meta)
+                    settings = self.store.read(db, 'image_settings', {})
+                    current = settings.get('default')
+                    if self._vendor(image_id, meta) == 'chr' and (not current or not self._image_path(current).is_file()):
+                        self.store.write(db, 'image_settings', {**settings, 'default': image_id})
+            except Exception:
+                final_img.replace(tmp_img)
+                raise
+            self._default_id_cache = None
+
+    def _recover_deletions(self):
+        # The metadata row is the commit marker. A crash before the SQLite
+        # transaction commits must leave the original file available on restart.
+        for pending in self.directory.glob('.*.removing'):
+            original = pending.with_name(pending.name[1:-len('.removing')])
+            if original.suffix not in ('.img', '.qcow2') or not IMAGE_ID_RE.fullmatch(original.stem):
+                continue
+            if self.store.get(f'image:{original.stem}') is None:
+                pending.unlink()
+            elif original.exists():
+                raise ImageError(f'Конфликт восстановления образа {original.name}')
+            else:
+                pending.rename(original)
+            sync_directory(self.directory)
+            self._default_id_cache = None
 
     def _bootstrap_existing(self):
         with self.lock:
+            self._recover_deletions()
             candidates = [
                 self.state / 'chr-7.25.2.img',
                 Path.home() / '.local/share/mikrotik-lab/chr-7.25.2.img',
@@ -206,10 +251,12 @@ class ImageManager:
                 stale.unlink(missing_ok=True)
 
             settings = self._read_settings()
-            default_id = settings.get('default')
-            images = self.list_images()
-            if images and (not default_id or not any(item['id'] == default_id for item in images)):
-                settings['default'] = images[0]['id']
+            candidates = [i['id'] for i in self.list_images() if i['vendor'] == 'chr']
+            if settings.get('default') not in candidates:
+                if candidates:
+                    settings['default'] = candidates[0]
+                else:
+                    settings.pop('default', None)
                 self._write_settings(settings)
 
     def list_images(self):
@@ -221,7 +268,7 @@ class ImageManager:
                     continue
                 meta = self.store.get(f'image:{image_id}', {})
                 stat = img.stat()
-                vendor = meta.get('vendor') or ('chr' if image_id.startswith('chr-') else 'custom')
+                vendor = self._vendor(image_id, meta)
                 result.append({
                     'id': image_id,
                     'filename': img.name,
@@ -238,59 +285,71 @@ class ImageManager:
             return result
 
     def default_image_id(self):
-        now = time.monotonic()
-        cached = getattr(self, '_default_id_cache', None)
-        if cached and now - cached[0] < 4.0:
-            return cached[1]
         with self.lock:
+            now = time.monotonic()
+            cached = self._default_id_cache
+            if cached and now - cached[0] < 4.0:
+                return cached[1]
             default_id = self._read_settings().get('default')
-            if default_id and self._image_path(default_id).is_file():
-                val = default_id
-            else:
-                images = [i for i in self.list_images() if i.get('vendor', 'chr') == 'chr']
-                val = images[0]['id'] if images else None
-            self._default_id_cache = (now, val)
-            return val
+            try:
+                self.get_image_path(default_id, kind='router')
+            except ImageError:
+                default_id = next((i['id'] for i in self.list_images() if i['vendor'] == 'chr'), None)
+            self._default_id_cache = (now, default_id)
+            return default_id
 
     def set_default(self, image_id):
-        if not isinstance(image_id, str) or not IMAGE_ID_RE.fullmatch(image_id):
-            raise ImageError('Некорректный идентификатор образа')
         with self.lock:
-            if not self._image_path(image_id).is_file():
-                raise ImageError('Образ не найден', 404)
-            settings = self._read_settings()
-            settings['default'] = image_id
-            self._write_settings(settings)
-            self._default_id_cache = (time.monotonic(), image_id)
+            self.get_image_path(image_id, kind='router')
+            self._write_settings({**self._read_settings(), 'default': image_id})
             return image_id
 
-    def get_image_path(self, image_id):
-        if not isinstance(image_id, str) or not IMAGE_ID_RE.fullmatch(image_id):
-            raise ImageError('Некорректный идентификатор образа')
-        path = self._image_path(image_id)
-        if not path.is_file():
-            raise ImageError(f'Образ прошивки {image_id} не найден. Скачайте его в разделе «Прошивки».', 404)
-        return path
-
-    def delete_image(self, image_id, used_images=()):
+    def get_image_path(self, image_id, *, kind=None):
         if not isinstance(image_id, str) or not IMAGE_ID_RE.fullmatch(image_id):
             raise ImageError('Некорректный идентификатор образа')
         with self.lock:
-            if image_id in used_images:
-                raise ImageError('Образ используется одним из роутеров в топологии', 409)
             path = self._image_path(image_id)
             if not path.is_file():
-                raise ImageError('Образ не найден', 404)
-            path.unlink()
-            self.store.delete(f'image:{image_id}')
+                raise ImageError(f'Образ прошивки {image_id} не найден. Скачайте его в разделе «Прошивки».', 404)
+            if kind is not None:
+                vendor = self._vendor(image_id, self.store.get(f'image:{image_id}', {}))
+                if kind != ('router' if vendor == 'chr' else 'qemu'):
+                    raise ImageError(f'Образ {image_id} несовместим с этим типом устройства')
+            return path
+
+    def delete_image(self, image_id, used_images=()):
+        with self.lock:
+            self._recover_deletions()
+            path = self.get_image_path(image_id)
+            if image_id in used_images:
+                raise ImageError('Образ используется одним из устройств в топологии', 409)
             settings = self._read_settings()
             if settings.get('default') == image_id:
-                remaining = self.list_images()
+                remaining = [i['id'] for i in self.list_images() if i['id'] != image_id and i['vendor'] == 'chr']
                 if remaining:
-                    settings['default'] = remaining[0]['id']
+                    settings['default'] = remaining[0]
                 else:
                     settings.pop('default', None)
-                self._write_settings(settings)
+            if self.store.get(f'image:{image_id}') is None:
+                self._write_metadata(image_id, {'id': image_id, 'filename': path.name})
+            pending = path.with_name(f'.{path.name}.removing')
+            path.replace(pending)
+            try:
+                sync_directory(self.directory)
+                with self.store.transaction() as db:
+                    db.execute('DELETE FROM lab_state WHERE key = ?', (f'image:{image_id}',))
+                    self.store.write(db, 'image_settings', settings)
+            except Exception:
+                pending.replace(path)
+                sync_directory(self.directory)
+                raise
+            self._default_id_cache = None
+            try:
+                pending.unlink(missing_ok=True)
+                sync_directory(self.directory)
+            except OSError:
+                # The deletion is committed. Retry cleanup at startup or before the next write.
+                pass
 
     def fetch_feeds(self, force=False):
         with self.lock:
@@ -471,8 +530,7 @@ class ImageManager:
                 raise ImageError(f'Ошибка SHA-256 распакованного диска CHR {version}')
             verify_disk_image(tmp_img)
 
-            tmp_img.replace(final_img)
-            self._write_metadata(image_id, {
+            self._publish_image(tmp_img, final_img, {
                 'id': image_id,
                 'filename': final_img.name,
                 'version': version,
@@ -480,14 +538,10 @@ class ImageManager:
                 'source': 'official',
                 'url': url,
                 'sha256': raw_hash,
-                'size': final_img.stat().st_size,
+                'size': tmp_img.stat().st_size,
                 'created': datetime.now(timezone.utc).isoformat(),
             })
             with self.lock:
-                settings = self._read_settings()
-                if not settings.get('default') or not self._image_path(settings['default']).is_file():
-                    settings['default'] = image_id
-                    self._write_settings(settings)
                 state['status'] = 'done'
                 state['phase'] = 'Готово'
                 self.downloads.pop(image_id, None)
@@ -579,8 +633,9 @@ class ImageManager:
             if any((self.directory / f'{image_id}{e}').is_file() for e in ('.img', '.qcow2')):
                 raise ImageError(f'Образ {image_id} уже существует', 409)
 
-        tmp_upload = self.directory / f'.upload-{image_id}.part'
-        tmp_img = self.directory / f'.upload-{image_id}.img.tmp'
+        upload_id = secrets.token_hex(12)
+        tmp_upload = self.directory / f'.upload-{upload_id}.part'
+        tmp_img = self.directory / f'.upload-{upload_id}.img.tmp'
         try:
             remaining = size
             with tmp_upload.open('wb') as out:
@@ -612,9 +667,6 @@ class ImageManager:
                 )
             )
             with self.lock:
-                if final_img.exists():
-                    raise ImageError(f'Образ {image_id} уже существует', 409)
-                tmp_img.replace(final_img)
                 meta = {
                     'id': image_id,
                     'filename': final_img.name,
@@ -623,14 +675,10 @@ class ImageManager:
                     'channel': 'uploaded',
                     'source': 'upload',
                     'sha256': raw_hash,
-                    'size': final_img.stat().st_size,
+                    'size': tmp_img.stat().st_size,
                     'created': datetime.now(timezone.utc).isoformat(),
                 }
-                self._write_metadata(image_id, meta)
-                settings = self._read_settings()
-                if vendor == 'chr' and (not settings.get('default') or not self._image_path(settings['default']).is_file()):
-                    settings['default'] = image_id
-                    self._write_settings(settings)
+                self._publish_image(tmp_img, final_img, meta)
                 return meta
         finally:
             tmp_upload.unlink(missing_ok=True)
@@ -697,8 +745,7 @@ class ImageManager:
             ext = '.qcow2' if fmt == 'qcow2' else '.img'
             final_img = self.directory / f'{image_id}{ext}'
             raw_hash = file_sha256(tmp_img)
-            tmp_img.replace(final_img)
-            self._write_metadata(image_id, {
+            self._publish_image(tmp_img, final_img, {
                 'id': image_id,
                 'filename': final_img.name,
                 'vendor': feed['vendor'],
@@ -707,7 +754,7 @@ class ImageManager:
                 'source': 'official',
                 'url': feed['url'],
                 'sha256': raw_hash,
-                'size': final_img.stat().st_size,
+                'size': tmp_img.stat().st_size,
                 'created': datetime.now(timezone.utc).isoformat(),
             })
             with self.lock:
@@ -770,7 +817,7 @@ class ImageManager:
         with self.lock:
             target_id = image_id or self.default_image_id()
             if target_id:
-                return self.get_image_path(target_id), target_id
+                return self.get_image_path(target_id, kind='router'), target_id
             # No images downloaded yet: auto-download latest stable or pinned 7.25.2
             feeds, _ = self.fetch_feeds(force=False)
             version = next((f['version'] for f in feeds if f['channel'] == 'stable'), DEFAULT_VERSION)
@@ -792,13 +839,15 @@ class ImageManager:
 
         if state['status'] != 'done':
             raise RuntimeError(state['error'] or f'Не удалось скачать CHR {version}')
-        return self.get_image_path(target_id), target_id
+        return self.get_image_path(target_id, kind='router'), target_id
 
     def resolve_vendor_for_boot(self, feed_id, progress_cb=None):
         with self.lock:
             try:
-                return self.get_image_path(feed_id), feed_id
-            except ImageError:
+                return self.get_image_path(feed_id, kind='qemu'), feed_id
+            except ImageError as exc:
+                if exc.status != 404:
+                    raise
                 self.start_vendor_download(feed_id)
                 state = self.downloads.get(feed_id)
         while state and not state['done'].wait(0.5):
@@ -807,7 +856,7 @@ class ImageManager:
                 progress_cb(pub['phase'] if pub['total'] <= 0 else f"Скачивание {feed_id}: {pub['percent']}%")
         if state and state['status'] != 'done':
             raise RuntimeError(state['error'] or f'Не удалось скачать образ {feed_id}')
-        return self.get_image_path(feed_id), feed_id
+        return self.get_image_path(feed_id, kind='qemu'), feed_id
 
     def list_extra_packages(self):
         out = {}

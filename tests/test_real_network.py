@@ -25,6 +25,7 @@ class RealNetworkTests(unittest.TestCase):
 
     def tearDown(self):
         self.real.close()
+        self.notifier.close()
         self.tmp.cleanup()
 
     def test_snmp_ber_oid_roundtrip_and_packet(self):
@@ -295,6 +296,8 @@ class RealNetworkTests(unittest.TestCase):
                 self.store = store
                 self.real = real
                 self.state = Path(state_dir)
+                from threading import RLock
+                self.lock = RLock()
                 self.graph = {
                     'nodes': [
                         {'id': 1, 'name': 'CORE1', 'kind': 'router', 'ports': [1, 2], 'portNames': {'1': 'ether1', '2': 'ether2'}},
@@ -343,7 +346,7 @@ class RealNetworkTests(unittest.TestCase):
                  '/ip address\nadd address=10.30.0.1/24 interface=vlan30-DMZ',
                  '/ip dhcp-server network\nadd address=10.30.0.0/24 gateway=10.30.0.1',
              ]):
-            res_ssh = mcp._call_tool('lab_sync_from_router', {'router': 'CORE1'})
+            res_ssh = mcp._call_tool('lab_sync_from_router', {'router': 'CORE1', 'replace_vlans': True})
         self.assertFalse(res_ssh.get('isError'))
         self.assertEqual(flab.graph['nodes'][0]['vlans'], [{'id': 30, 'name': 'vlan30-DMZ', 'comment': 'DMZ', 'subnet': '10.30.0.0/24'}])
 

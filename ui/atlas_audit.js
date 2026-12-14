@@ -942,7 +942,8 @@ $('#diff-run')?.addEventListener('click', async () => {
           : (line.startsWith('@@') ? 'diff-hunk' : ''));
         return `<div class="diff-line ${cls}">${escapeText(line)}</div>`;
       }).join('');
-      $('#diff-body').innerHTML = `<div class="diff-view">${html}</div>`;
+      const warning = res.truncated ? `<p class="failure">Показаны только первые ${res.lines.length} строк сравнения.</p>` : '';
+      $('#diff-body').innerHTML = `${warning}<div class="diff-view">${html}</div>`;
     }
   } catch (err) {
     $('#diff-body').innerHTML = `<p class="failure">${escapeText(err.message)}</p>`;

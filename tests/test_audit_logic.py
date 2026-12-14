@@ -109,11 +109,146 @@ class HttpAuditTests(unittest.TestCase):
         self.csrf = res['csrfToken']
 
     def test_initial_setup_and_gateway_status(self):
-        self.assertEqual(self.api('/api/health'), (200, {'ok': True, 'setupRequired': True, 'gatewayReady': False}))
+        code, health = self.api('/api/health')
+        self.assertEqual(code, 200)
+        self.assertTrue(health['ok'] and health['setupRequired'])
+        self.assertFalse(health['gatewayReady'])
+        self.assertEqual(health.get('revision'), self.lab.build.get('revision'))
+        self.assertEqual(health.get('gatewaySha256'), self.lab.build.get('gatewaySha256'))
         self.setup_admin()
         self.assertFalse(self.api('/api/health')[1]['setupRequired'])
         self.assertTrue(self.api('/api/models')[1]['models'])
         self.assertIn('token', self.api('/api/mcp')[1])
+
+    def test_stale_script_editor_cannot_overwrite_newer_script(self):
+        self.setup_admin()
+        self.lab.add_node({'name': 'R1', 'ports': 1, 'x': 0, 'y': 0})
+        self.lab.edit_node(1, {'script': '# original\n'})
+        snap = self.api('/api/lab')[1]
+        self.assertEqual(snap['scope'], 'shared')
+        self.assertNotIn('script', snap['nodes'][0])
+        code, script = self.api('/api/nodes/1/script')
+        self.assertEqual((code, script['script']), (200, '# original\n'))
+        body = {'script': '# changed\n', 'scriptRevision': script['revision']}
+        self.assertEqual(self.api('/api/nodes/1/settings', 'PATCH', body)[0], 200)
+        body['script'] = ''
+        self.assertEqual(self.api('/api/nodes/1/settings', 'PATCH', body)[0], 409)
+        self.assertEqual(self.lab.lookup(1)['script'], '# changed\n')
+
+    def test_stale_generated_configuration_cannot_overwrite_script(self):
+        self.setup_admin()
+        self.lab.add_node({'name': 'R1', 'ports': 1, 'x': 0, 'y': 0})
+        generate = '/api/nodes/1/generate-config'
+        _, initial = self.api(generate)
+        self.lab.edit_node(1, {'portPlan': {'1': {'mode': 'access', 'pvid': 35}}})
+        _, current = self.api(generate)
+        self.assertNotEqual(initial['config'], current['config'])
+        for result, expected in [(initial, 409), (current, 200)]:
+            body = dict(script=result['config'], scriptRevision=result['scriptRevision'], generated=True)
+            self.assertEqual(self.api('/api/nodes/1/settings', 'PATCH', body)[0], expected)
+        self.assertEqual(self.lab.lookup(1)['script'], current['config'])
+
+    def test_non_shared_projects_never_target_the_lab(self):
+        self.setup_admin()
+        saved = self.lab.save_configuration('Before')
+        self.lab.add_node({'name': 'Keep', 'ports': 1, 'x': 0, 'y': 0})
+        for scope in ('personal', 'real'):
+            headers = {'X-Workspace': scope}
+            for path, method, body in (
+                ('/api/configurations', 'GET', None),
+                ('/api/configurations', 'POST', {'name': 'Wrong'}),
+                (f"/api/configurations/{saved['id']}/load", 'POST', {}),
+                ('/api/lab/archive', 'GET', None),
+                ('/api/lab/archive', 'POST', {}),
+            ):
+                with self.subTest(scope=scope, path=path):
+                    self.assertEqual(self.api(path, method, body, headers)[0], 403)
+            self.assertEqual(self.api('/api/lab', headers=headers)[1]['scope'], scope)
+        self.assertEqual(self.lab.lookup(1)['name'], 'Keep')
+        self.assertEqual(len(self.lab.list_configurations()['configurations']), 1)
+
+    def test_ai_does_not_dispatch_shared_writes_from_other_workspaces(self):
+        self.setup_admin()
+        self.lab.add_node({'name': 'Keep', 'ports': 1, 'x': 0, 'y': 0})
+        call = {'id': 'first', 'type': 'function', 'function': {
+            'name': 'lab_manage_node', 'arguments': json.dumps({
+                'action': 'update', 'node': 1, 'data': {'comment': 'Wrong'}})}}
+        for scope in ('personal', 'real'):
+            turns = [{'choices': [{'message': {'tool_calls': [call]}}]},
+                     {'choices': [{'message': {'content': 'OK'}}]}]
+            with patch.object(self.lab.ai, '_http_json', side_effect=turns) as provider:
+                code, res = self.api('/api/ai/chat', 'POST', {
+                    'messages': [{'role': 'user', 'content': 'test'}]}, {'X-Workspace': scope})
+                self.assertEqual(code, 200, res)
+                catalog = provider.call_args_list[0].kwargs['payload'].get('tools', [])
+                self.assertNotIn('lab_manage_node', [tool['function']['name'] for tool in catalog])
+                self.assertNotIn('comment', self.lab.lookup(1))
+
+    def test_ai_invalid_response_and_stale_power_preview(self):
+        self.setup_admin()
+        self.lab.add_node({'name': 'PC1', 'kind': 'pc', 'ports': 1, 'x': 0, 'y': 0})
+        body = {'messages': [{'role': 'user', 'content': 'test'}], 'requestId': 'power'}
+
+        def chat(name, args):
+            call = {'function': {'name': name, 'arguments': args}}
+            with patch.object(self.lab.ai, '_http_json', return_value={'choices': [{'message': {'tool_calls': [call]}}]}):
+                return self.api('/api/ai/chat', 'POST', body)
+
+        for choices in ('bad', [None], [{'message': 1}], [{'message': {'tool_calls': ['oops']}}]):
+            with patch.object(self.lab.ai, '_http_json', return_value={'choices': choices}):
+                self.assertEqual(self.api('/api/ai/chat', 'POST', body)[0], 502)
+        self.assertEqual(chat('lab_manage_node', '{bad json')[0], 502)
+        self.assertEqual(chat('lab_manage_node', dict(action='get_script', node=1))[0], 403)
+        self.assertEqual(chat('lab_manage_node', dict(action='delete', node=99))[0], 400)
+        code, result = chat('lab_node_power', dict(action='start', node=1))
+        self.assertEqual(code, 200, result)
+        with patch.object(self.lab, 'status', return_value='running'), patch.object(self.lab, 'start') as start:
+            confirm = {'id': result['proposal']['id']}
+            self.assertEqual(self.api('/api/ai/confirm', 'POST', confirm)[0], 409)
+            start.assert_not_called()
+
+    def test_ai_failed_mcp_operation_can_never_be_repeated(self):
+        from mcp_server import McpError
+        self.setup_admin()
+        call = {'function': {'name': 'lab_manage_node', 'arguments': dict(action='add', data={'name': 'tmp'})}}
+        with patch.object(self.lab.ai, '_http_json', return_value={'choices': [{'message': {'tool_calls': [call]}}]}):
+            code, result = self.api('/api/ai/chat', 'POST', {'messages': [{'role': 'user', 'content': 'test'}]})
+            self.assertEqual(code, 200, result)
+        with patch.object(self.lab.mcp, '_call_tool', side_effect=McpError(-32602, 'failed')) as execute:
+            confirm = {'id': result['proposal']['id']}
+            self.assertEqual(self.api('/api/ai/confirm', 'POST', confirm)[0], 400)
+            self.assertEqual(self.api('/api/ai/confirm', 'POST', confirm)[0], 409)
+            execute.assert_called_once()
+        self.assertFalse(self.lab.graph['nodes'])
+
+    def test_ai_change_preview_is_scoped_current_and_idempotent(self):
+        self.setup_admin()
+        self.lab.add_node({'name': 'Keep', 'ports': 1, 'x': 0, 'y': 0})
+        call = {'id': 'c1', 'type': 'function', 'function': {
+            'name': 'lab_manage_node', 'arguments': json.dumps({
+                'action': 'update', 'node': 1, 'data': {'comment': 'Confirmed'}})}}
+        body = {'messages': [{'role': 'user', 'content': 'test'}], 'requestId': 'first'}
+        with patch.object(self.lab.ai, '_http_json', return_value={'choices': [{'message': {'tool_calls': [call]}}]}):
+            code, result = self.api('/api/ai/chat', 'POST', body)
+            self.assertEqual(code, 200, result)
+            preview = result['proposal']
+            self.assertEqual(preview['before'], {'comment': None})
+            self.assertEqual(preview['target'], 'Keep (#1)')
+            confirm = {'id': preview['id']}
+            self.assertEqual(self.api('/api/ai/confirm', 'POST', confirm, {'X-Workspace': 'personal'})[0], 403)
+            self.assertNotIn('comment', self.lab.lookup(1))
+            self.lab.edit_node(1, {'name': 'Changed'})
+            self.assertEqual(self.api('/api/ai/confirm', 'POST', confirm)[0], 409)
+            body['requestId'] = 'second'
+            code, result = self.api('/api/ai/chat', 'POST', body)
+            self.assertEqual(code, 200, result)
+            confirm = {'id': result['proposal']['id']}
+            with patch.object(self.lab, 'edit_node', wraps=self.lab.edit_node) as write:
+                self.assertFalse(self.api('/api/ai/confirm', 'POST', confirm)[1]['duplicate'])
+                self.assertTrue(self.api('/api/ai/confirm', 'POST', confirm)[1]['duplicate'])
+                self.assertEqual(self.api('/api/ai/chat', 'POST', body)[0], 409)
+                write.assert_called_once()
+            self.assertEqual(self.lab.lookup(1)['comment'], 'Confirmed')
 
     def test_personal_graph_rejects_shared_runtime_routes(self):
         self.setup_admin()

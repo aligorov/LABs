@@ -113,8 +113,8 @@ class NotificationManager:
         self.queue = queue.Queue(maxsize=128)
         self.config = self.store.seed('notifications', self._default_config)
         self.history = self.store.seed('notification_history', lambda: [])
-        self.worker = threading.Thread(target=self._worker_loop, daemon=True)
-        self.worker.start()
+        self.worker = None
+        self.closed = False
 
     @staticmethod
     def _default_config():
@@ -203,8 +203,8 @@ class NotificationManager:
                     if k in data['events']:
                         ev[k] = bool(data['events'][k])
                 cfg['events'] = ev
+            self.store.set('notifications', cfg)
             self.config = cfg
-            self.store.set('notifications', self.config)
         return self.get_public_config()
 
     def _record_history(self, channel, event, ok, detail):
@@ -314,15 +314,38 @@ class NotificationManager:
                 if now - self.cooldowns.get(dedup_key, 0.0) < cooldown_sec:
                     return
                 self.cooldowns[dedup_key] = now
-        try:
-            self.queue.put_nowait((event_key, title, message))
-        except queue.Full:
-            pass
+            if self.closed:
+                return
+            if self.worker is None:
+                self.worker = threading.Thread(target=self._worker_loop, daemon=True)
+                self.worker.start()
+            try:
+                self.queue.put_nowait((event_key, title, message))
+            except queue.Full:
+                pass
+
+    def close(self):
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            if self.worker is None:
+                return
+            try:
+                self.queue.put_nowait(None)
+            except queue.Full:
+                pass  # The worker checks closed before draining a full queue.
+        self.worker.join(timeout=22)
 
     def _worker_loop(self):
         while True:
-            event_key, title, message = self.queue.get()
+            task = self.queue.get()
+            if task is None:
+                break
+            event_key, title, message = task
             with self.lock:
+                if self.closed:
+                    break
                 smtp_cfg = dict(self.config.get('smtp', {}))
                 tg_cfg = dict(self.config.get('telegram', {}))
             if smtp_cfg.get('enabled'):
@@ -572,6 +595,8 @@ class AuthManager:
             if not target:
                 raise AuthError('Пользователь не найден', 404)
             active_admins = [u for u in self.users if u['role'] == 'admin' and not u.get('disabled')]
+            target = dict(target)
+            sessions = self.sessions
             if 'role' in data:
                 new_role = data['role']
                 if new_role not in ROLES:
@@ -585,9 +610,7 @@ class AuthManager:
                     raise AuthError('Нельзя заблокировать последнего активного администратора', 409)
                 target['disabled'] = dis
                 if dis:
-                    for sid in [k for k, s in self.sessions.items() if s['userId'] == uid]:
-                        self.sessions.pop(sid, None)
-                    self._save_sessions_locked()
+                    sessions = {key: value for key, value in self.sessions.items() if value['userId'] != uid}
             if 'displayName' in data:
                 target['displayName'] = str(data['displayName'] or target['username']).strip()[:64]
             if 'email' in data:
@@ -597,7 +620,12 @@ class AuthManager:
                 target['email'] = em[:128]
             if data.get('password'):
                 target['passwordHash'] = hash_password(data['password'])
-            self._save_users_locked()
+            users = [target if u['id'] == uid else u for u in self.users]
+            with self.store.transaction() as db:
+                self.store.write(db, 'auth_users', users)
+                if sessions is not self.sessions:
+                    self.store.write(db, 'auth_sessions', sessions)
+            self.users, self.sessions = users, sessions
             pub = self._public_user(target)
         self.record_audit(actor_user['username'], 'user_update', f"{pub['username']} ({pub['role']})", ip=ip)
         if self.notifier:
